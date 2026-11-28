@@ -30,6 +30,7 @@ from extras.box_change import (
     BoxChangeEngine,
 )
 from extras.box_gcode import read_metadata
+from extras.box_api import CFSAPI
 from extras.box_catalog import resolve_material
 from extras.motion_limits import saved_motion, set_service_motion
 
@@ -456,18 +457,29 @@ class BoxStore:
         )
         if reserve:
             clean["rfid_reserve"] = reserve
-        # A spool is only in one place: the newest link wins.
+        # Stage all changes so failed persistence leaves readers unchanged.
+        slots = {
+            key: dict(value) if isinstance(value, dict) else value
+            for key, value in self.data["slots"].items()
+        }
         unlinked = []
         if clean["spoolman_id"] is not None:
-            for other, value in self.data["slots"].items():
+            for other, value in slots.items():
                 if (
                     other != str(key)
+                    and isinstance(value, dict)
                     and value.get("spoolman_id") == clean["spoolman_id"]
                 ):
                     value["spoolman_id"] = None
                     unlinked.append(other)
-        self.data["slots"][str(key)] = clean
-        self.save()
+        slots[str(key)] = clean
+        previous = self.data["slots"]
+        self.data["slots"] = slots
+        try:
+            self.save()
+        except Exception:
+            self.data["slots"] = previous
+            raise
         return unlinked
 
     def clear_profile(self, key):
@@ -787,6 +799,8 @@ class Box:
             self.printer.register_event_handler(
                 event, lambda *args: self._report_tail_after_print(False)
             )
+
+        self.api = CFSAPI(self)
 
     # ------------------------------------------------------------------
     # Lifecycle and public status
@@ -2671,7 +2685,7 @@ class Box:
             self.spoolman_tokens.get(slot_key, 0) + 1
         )
 
-    def _apply_rfid_record(self, slot, record, fields):
+    def _apply_rfid_record(self, slot, record, fields, on_resolved=None):
         record = record.rstrip("\x00")
         if len(record) != 40 or not record.strip():
             return False
@@ -2679,8 +2693,10 @@ class Box:
         requested_id = _spool_id_from_reserve(fields.get("reserve"))
         if requested_id is not None:
             self._request_spoolman_profile(
-                slot, requested_id, record, dict(fields)
+                slot, requested_id, record, dict(fields), on_resolved
             )
+            if on_resolved is not None:
+                on_resolved("pending")
             return True
         self._invalidate_spoolman(slot)
         raw_code = self._clean_rfid(fields.get("mat_id")).upper()
@@ -2689,6 +2705,8 @@ class Box:
             self._record_unknown_rfid(
                 slot, normalized, raw_code, record, fields
             )
+            if on_resolved is not None:
+                on_resolved("unmapped")
             return True
         profile = self._apply_rfid_profile(slot, fields)
         if profile is not None:
@@ -2701,6 +2719,8 @@ class Box:
                     self._clean_rfid(fields.get("mat_id")),
                 ),
             )
+        if on_resolved is not None:
+            on_resolved("applied" if profile is not None else "invalid")
         return True
 
     def _apply_new_mapping(self, code):
@@ -2756,7 +2776,9 @@ class Box:
         self._mirror_rfid_remaining(address, self.drivers[address], 1 << local)
         return "record"
 
-    def _force_rfid_results(self, address, driver, mask, reason):
+    def _force_rfid_results(
+        self, address, driver, mask, reason, on_result=None, validate=None
+    ):
         selected = tuple(
             local for local in range(SLOTS_PER_BOX) if mask & (1 << local)
         )
@@ -2773,10 +2795,14 @@ class Box:
         self._require_reply(
             driver.force_rfid_read(mask), "box %d forced RFID read" % address
         )
+        if validate is not None:
+            validate()
         after = self._require_reply(
             driver.query_rfid_records(mask, timeout=0.5),
             "box %d post-RFID query" % address,
         )
+        if validate is not None:
+            validate()
         applied = set()
         for local, slot in zip(selected, tools):
             name = box_protocol.RFID_SLOT_NAMES[local]
@@ -2786,9 +2812,18 @@ class Box:
                 _klog(
                     "%s forced RFID result was invalid", self.slot_label(slot)
                 )
+                if on_result is not None:
+                    outcome = (
+                        "no_tag" if record.lower() == "none" else "invalid"
+                    )
+                    on_result(slot, outcome)
                 continue
-            if self._apply_rfid_record(slot, record, fields):
+            resolved = (None if on_result is None else
+                        lambda outcome, slot=slot: on_result(slot, outcome))
+            if self._apply_rfid_record(slot, record, fields, resolved):
                 applied.add(slot)
+            elif on_result is not None:
+                on_result(slot, "invalid")
             self._clear_rfid_watch(slot)
         if applied:
             self._mirror_rfid_remaining(
@@ -2864,7 +2899,9 @@ class Box:
             EXTERNAL_PROFILE_KEY, event["record_ascii"], event["fields"]
         )
 
-    def _request_spoolman_profile(self, slot, requested_id, record, fields):
+    def _request_spoolman_profile(
+        self, slot, requested_id, record, fields, on_resolved=None
+    ):
         slot_key = self._runtime_slot_key(slot)
         display_slot = self._runtime_slot(slot_key)
         token = self.spoolman_tokens.get(slot_key, 0) + 1
@@ -2882,7 +2919,7 @@ class Box:
             except Exception:
                 spool = None
 
-            def complete(eventtime):
+            def resolve(eventtime):
                 if (
                     generation != self.spoolman_generation
                     or self.spoolman_tokens.get(slot_key) != token
@@ -2892,7 +2929,7 @@ class Box:
                         "%s: Spoolman ID %d result discarded; slot changed"
                         % (self.slot_label(display_slot), requested_id),
                     )
-                    return
+                    return "stale"
 
                 try:
                     spool_id = int(spool["id"])
@@ -2928,7 +2965,7 @@ class Box:
                             ),
                         ),
                     )
-                    return
+                    return "applied" if applied is not None else "unmapped"
                 vendor = filament.get("vendor")
                 vendor = vendor if isinstance(vendor, dict) else {}
                 reserve = self._clean_rfid(fields.get("reserve")).upper()
@@ -2959,6 +2996,15 @@ class Box:
                 )
                 if self.snapshot.loaded_slot == display_slot:
                     self.activate_spool(display_slot)
+                return "applied"
+
+            def complete(eventtime):
+                outcome = "failed"
+                try:
+                    outcome = resolve(eventtime)
+                finally:
+                    if on_resolved is not None:
+                        on_resolved(outcome)
 
             self.reactor.register_async_callback(complete)
 
@@ -3884,6 +3930,10 @@ class Box:
             and not self.pause_resume.is_paused
         ):
             raise BoxError("Pause requested during box operation")
+
+        api = getattr(self, "api", None)
+        if api is not None:
+            api.check_cancelled()
 
     # ------------------------------------------------------------------
     # Coherent live state and budgeted polling
