@@ -433,3 +433,35 @@ class CFSPipelineTests(unittest.TestCase):
         request.target = 3
         engine._commit_print_tool(request)
         self.assertEqual(engine.tool_map, {0: 2, 1: 1})
+
+    def test_initial_file_state_failure_preserves_mapping_and_retry(self):
+        engine = self.box.change_engine
+        engine.mapping_filename = 'synthetic.gcode'
+        engine.tool_map = {0: 1}
+        engine.active_tool, engine.active_slot = 0, 0
+        self.box.path_owner = 0
+        self.box.path_conflict = None
+        self.box.read_live_state = mock.Mock(
+            side_effect=box.BoxError('fresh state timed out'))
+        self.box.pause_print = mock.Mock()
+        self.printer.objects['print_stats'].state = 'printing'
+        self.printer.objects['virtual_sdcard'].is_cmd_from_sd = lambda: True
+        command = mock.Mock(error=RuntimeError)
+        command.get_int.return_value = 1
+        self.assertFalse(engine.select_tool(command, 0))
+        self.box.pause_print.assert_called_once()
+        self.assertEqual(engine.tool_map, {0: 1})
+        self.assertEqual(engine.pending.target, 1)
+        self.assertEqual(engine.pending.target_tool, 0)
+        self.assertTrue(engine.resume_recovery.automatic)
+        self.assertEqual(engine.resume_recovery.target, 1)
+        self.assertEqual(self.controller.stages, [])
+
+    def test_initial_console_state_failure_does_not_create_print_recovery(self):
+        self.box.read_live_state = mock.Mock(
+            side_effect=box.BoxError('fresh state timed out'))
+        command = mock.Mock(error=RuntimeError)
+        with self.assertRaisesRegex(RuntimeError, 'Unable to read CFS state'):
+            self.box.change_engine.change(command, 0)
+        self.assertIsNone(self.box.change_engine.pending)
+        self.assertIsNone(self.box.change_engine.resume_recovery)
