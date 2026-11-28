@@ -4878,8 +4878,10 @@ class Box:
                 if (
                     allow_extruder_retract
                     and live.filament_detected is not False
-                    and self._extruder_can_move()
                 ):
+                    if not self._extruder_can_move():
+                        raise BoxError(
+                            "Heat the extruder before releasing CFS filament")
                     self.gcode.run_script_from_command(
                         "SAVE_GCODE_STATE NAME=_box_unload_retract"
                     )

@@ -1668,14 +1668,18 @@ class BoxChangeEngine:
         can_cut = not sensor_clear and self._cutter_ready()
         # The unload itself turns it back on once the path is clear.
         with self.box.printhead_sensor_off(after="leave"):
-            if not sensor_clear and request.retracted_source != source:
-                request.last_step = "retract"
+            if not sensor_clear and (
+                request.retracted_source != source
+                or request.extruder_released_source != source
+            ):
                 self._start_heat_home_and_wait(
                     gcmd,
                     self._purge_temperature(source, None),
                     fault_generation,
                     request,
                 )
+            if not sensor_clear and request.retracted_source != source:
+                request.last_step = "retract"
                 self._op_step("cut")
                 self.box.retract_for_cut(
                     self.retract_length, fault_generation=fault_generation

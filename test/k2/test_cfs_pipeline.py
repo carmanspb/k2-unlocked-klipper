@@ -377,6 +377,7 @@ class CFSPipelineTests(unittest.TestCase):
                                 cut_source=0)
         live = box.BoxSnapshot(loaded_slot=0, filament_detected=True)
         engine._remember_hotend_filament = mock.Mock()
+        engine._start_heat_home_and_wait = mock.Mock()
         engine._cutter_ready = lambda: True
         engine._move_to_wastebin = mock.Mock()
         engine._clear_active_spool = mock.Mock()
@@ -399,6 +400,7 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertEqual(request.extruder_released_source, 0)
         engine._unload_physical(None, request, live, self.box.fault_generation)
         self.assertEqual(calls, [True, True, False])
+        self.assertEqual(engine._start_heat_home_and_wait.call_count, 2)
 
 
     def test_cutter_lift_and_return_use_gcode_coordinates(self):
@@ -510,3 +512,11 @@ class CFSPipelineTests(unittest.TestCase):
         self.controller.state_status = 0
         self.assertTrue(self.box.physical_load(0))
         self.assertTrue(self.box.hotend_feed_pending(0))
+
+
+    def test_cold_extruder_cannot_be_skipped_before_cfs_path_pull(self):
+        self.box.physical_load(0)
+        self.box._extruder_can_move = lambda: False
+        with self.assertRaisesRegex(box.BoxError, 'Heat the extruder'):
+            self.box.physical_unload()
+        self.assertEqual(self.controller.unload_requests, [])
