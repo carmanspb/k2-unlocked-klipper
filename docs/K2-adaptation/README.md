@@ -107,3 +107,6 @@ establish compatibility with any printer model or controller firmware.
 Hardware qualification must record the model, board, controller versions and
 the operations exercised. The existing mixed Cartographer/PRTouch workflow
 is outside this port.
+
+See [K2 Plus Z alignment](z-alignment.md) for bottom-switch preparation,
+reference frames and controller requirements.

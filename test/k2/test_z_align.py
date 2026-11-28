@@ -1,0 +1,250 @@
+# K2 Z alignment protocol and state regression tests.
+# This file may be distributed under the terms of the GNU GPLv3 license.
+import sys
+import configparser
+import tempfile
+from pathlib import Path
+from unittest import mock
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'klippy'))
+from extras import z_align
+from configfile import ConfigWrapper
+from pins import PrinterPins
+from test_motor_control import Printer, Reactor
+import test_managed_homing as managed
+
+
+class ZAlignTests(unittest.TestCase):
+    def setUp(self):
+        self.align = align = z_align.ZAlign.__new__(z_align.ZAlign)
+        align.printer = Printer()
+        align.reactor = Reactor()
+        align.gcode = mock.Mock()
+        align._toolhead = None
+        align._ensure_ready = mock.Mock()
+        align._homing_session_aborted = lambda: False
+        align._step_distance = .01
+        align._toggles_per_step = 2
+        align._settle_attempt = 1
+        align.retries = 2
+        align.retry_tolerance = 10
+        align.zmax = 350.
+        align.rise_distance = 340.
+        align._phase_deadline = 130.
+        align._state = 'mcu_wait'
+        align._z_align_force_stop_cmd = mock.Mock()
+        align._oidz = 7
+        align._request_homing_abort = mock.Mock()
+        align._z_steppers = lambda: [align.printer.steppers[axis]
+                                    for axis in ('z', 'z1')]
+        align.printer.objects['motor_control'] = mock.Mock()
+
+    def test_success_applies_only_prepared_reference(self):
+        align = self.align
+        align._z_align_status = {'flag': 1, 'deltaError1': 8}
+        self.assertEqual(align._poll_mcu_z_align(100.), align.reactor.NEVER)
+        self.assertEqual(align._state, 'prepared')
+        self.assertEqual(align._prepared_zmax, 350.)
+        self.assertEqual(align._target_z, 10.)
+        self.assertEqual(align._last_retry_delta_mm, .04)
+
+    def test_photoelectric_failure_retries_then_fails(self):
+        align = self.align
+        align._z_align_status = {'flag': 2, 'deltaError1': 0}
+        align._poll_mcu_z_align(100.)
+        self.assertEqual(align._state, 'mcu_start')
+        align._poll_mcu_z_align(100.)
+        self.assertEqual(align._state, 'error')
+        align._request_homing_abort.assert_called_once()
+
+    def test_timeout_stops_controller_and_aborts(self):
+        align = self.align
+        align._z_align_status = {}
+        align._poll_mcu_z_align(131.)
+        align._z_align_force_stop_cmd.send.assert_called_once_with([7])
+        self.assertEqual(align._state, 'error')
+        align._request_homing_abort.assert_called_once()
+
+    def test_unknown_or_incomplete_status_never_prepares(self):
+        for status in ({'flag': 3, 'deltaError1': 0}, {'flag': 1}):
+            with self.subTest(status=status):
+                self.align._state = 'mcu_wait'
+                self.align._z_align_status = status
+                self.align._poll_mcu_z_align(100.)
+                self.assertEqual(self.align._state, 'error')
+
+    def test_toggle_units_follow_step_mode(self):
+        align = self.align
+        align._main_mcu = mock.Mock()
+        align._main_mcu.get_constant_float.return_value = 1000000.
+        for mode in (1, 2):
+            align._toggles_per_step = mode
+            self.assertEqual(align._calc_distance_steps(10.), 1000 * mode)
+            self.assertEqual(align._calc_speed_ticks(10.), 1000 // mode)
+
+
+class ZHomingIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        managed.HomingTests.setUp(self)
+        self.align = mock.Mock()
+        self.printer.objects['z_align'] = self.align
+        self.align.needs_prep.return_value = True
+
+    def test_g28_prepares_and_rises_before_final_z_home(self):
+        calls = []
+        self.align.start_prepare.side_effect = lambda: calls.append('prepare')
+        self.align.wait_prepare_complete.side_effect = lambda: calls.append(
+            'wait')
+        self.align.perform_blocking_rise.side_effect = lambda: calls.append(
+            'rise')
+        self.kin.home.side_effect = lambda state: calls.append(
+            tuple(state.get_axes()))
+        self.phoming.cmd_G28(self.gcmd)
+        self.assertEqual(calls, ['prepare', (0, 1), 'wait', 'rise', (2,)])
+
+    def test_failed_preparation_prevents_rise_and_final_home(self):
+        self.align.wait_prepare_complete.side_effect = RuntimeError('switch')
+        with self.assertRaisesRegex(RuntimeError, 'switch'):
+            self.phoming.cmd_G28(self.gcmd)
+        self.align.perform_blocking_rise.assert_not_called()
+        self.assertEqual(self.kin.home.call_count, 1)
+        self.align.abort_internal.assert_called_once()
+
+    def test_known_z_keeps_upstream_rehoming_path(self):
+        self.align.needs_prep.return_value = False
+        self.phoming.cmd_G28(self.gcmd)
+        self.align.start_prepare.assert_not_called()
+        self.kin.home.assert_called_once()
+
+
+class ZConfigTests(unittest.TestCase):
+    def build(self, directory):
+        printer = Printer()
+        printer.config_error = RuntimeError
+        printer.get_start_args = lambda: {
+            'config_file': str(Path(directory) / 'printer.cfg')}
+        parser = configparser.RawConfigParser()
+        parser.read_dict({
+            'z_align': {}, 'printer': {'kinematics': 'corexy'},
+            'stepper_z': {'step_pin': 'PA1', 'dir_pin': '!PA2'},
+            'stepper_z1': {'step_pin': 'PA3', 'dir_pin': 'PA4'}})
+        config = ConfigWrapper(printer, parser, {}, 'z_align')
+        mcu = printer.objects['mcu']
+        printer.objects['pins'] = PrinterPins()
+        printer.objects['pins'].register_chip('mcu', mcu)
+        mcu.create_oid.return_value = 7
+        steppers = [printer.steppers[axis] for axis in ('z', 'z1')]
+        for stepper in steppers:
+            stepper.get_step_dist.return_value = .01
+            stepper.get_pulse_duration.return_value = (.000002, False)
+        kin = printer.objects['toolhead'].get_kinematics()
+        kin.get_steppers.return_value = steppers
+        rail = mock.Mock()
+        rail.get_steppers.return_value = steppers
+        kin.rails = [None, None, rail]
+        printer.objects['motor_control'] = mock.Mock(
+            kinematic_axes=('x', 'y', 'z', 'z1'))
+        return z_align.ZAlign(config), printer
+
+    def test_upstream_subscription_and_reconnect_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            align, printer = self.build(directory)
+            align._build_config()
+            self.assertEqual(
+                printer.objects['mcu'].add_config_cmd.call_count, 3)
+            align._handle_connect()
+            mcu = printer.objects['mcu']
+            mcu.register_serial_response.assert_called_with(
+                align._handle_z_align_status,
+                'z_align_status oid=%c flag=%i deltaError1=%i', 7)
+            subscription = align._status_subscription
+            align._handle_connect()
+            subscription.unregister.assert_called_once()
+            self.assertEqual(align._read_toggles_per_step(), 2)
+            self.assertEqual(align.tilt_bias_file,
+                             str(Path(directory) / 'z_align_tilt_bias.json'))
+
+    def test_restored_pin_levels_only_touch_z_motors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            align, printer = self.build(directory)
+            align._handle_connect()
+            printer.steppers['z1'].get_last_dir_level.return_value = 1
+            align._restore_z_stepper_pins()
+            manager = printer.objects['motor_control'].pin_manager
+            manager._schedule_sequence.assert_called_once_with([
+                ('motor_z_step', 0), ('motor_z_dir', 0),
+                ('motor_z1_step', 0), ('motor_z1_dir', 1)])
+
+    def test_enable_deadline_precedes_immediate_mcu_motion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            align, printer = self.build(directory)
+            align._handle_connect()
+            align._toolhead.get_last_move_time.return_value = 100.25
+            enable = printer.objects['stepper_enable']
+            enable.set_motors_enable.return_value = True
+            self.assertEqual(align._enable_z_align_steppers(), 100.25)
+            self.assertEqual(enable.set_motors_enable.call_args_list,
+                             [mock.call(['stepper_z'], True),
+                              mock.call(['stepper_z1'], True)])
+
+    def test_unmatched_step_distance_rejects_connection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            align, printer = self.build(directory)
+            printer.steppers['z1'].get_step_dist.return_value = .02
+            with self.assertRaisesRegex(RuntimeError, 'equal step distance'):
+                align._handle_connect()
+
+
+class ZRiseTests(unittest.TestCase):
+    def setUp(self):
+        ZAlignTests.setUp(self)
+        align = self.align
+        align._toolhead = toolhead = mock.Mock()
+        toolhead.get_position.return_value = [100., 100., 0., 0.]
+        kin = toolhead.get_kinematics()
+        rail = mock.Mock()
+        rail.get_range.return_value = (0., 352.)
+        kin.rails = [None, None, rail]
+        kin.max_z_velocity = 20.
+        kin.max_z_accel = 50.
+        align._is_toolhead_z_homed = lambda: False
+        align._ensure_ready = mock.Mock()
+        align._homing_session_aborted = lambda: False
+        align._z_protection_active = lambda: False
+        align._consume_startup_rise_prime = lambda: False
+        align._get_z_home_endstops = lambda: []
+        align._record_bottom_anchor = mock.Mock()
+        align._apply_tilt_bias = lambda: False
+        align._state = 'prepared'
+        align._prepared_zmax = 350.
+        align._target_z = 10.
+        align.rise_speed = 50.
+        align.temp_rise_max_z_accel = 200.
+        align._tilt_bias = 0.
+        align._z_tilt = None
+
+    def test_monitored_rise_restores_limits(self):
+        move = mock.Mock(triggered_endstops=())
+        with mock.patch('extras.homing.HomingMove', return_value=move):
+            self.assertTrue(self.align.perform_blocking_rise())
+        move.homing_move.assert_called_once_with(
+            [100., 100., 10., 0.], 50., triggered=True, check_triggered=False)
+        kin = self.align._toolhead.get_kinematics()
+        self.assertEqual((kin.max_z_velocity, kin.max_z_accel), (20., 50.))
+
+    def test_safety_trigger_invalidates_z_and_restores_limits(self):
+        move = mock.Mock(triggered_endstops=('probe',))
+        with mock.patch('extras.homing.HomingMove', return_value=move):
+            with self.assertRaisesRegex(RuntimeError, 'safety stop'):
+                self.align.perform_blocking_rise()
+        kin = self.align._toolhead.get_kinematics()
+        kin.clear_homing_state.assert_called_with('z')
+        self.assertEqual((kin.max_z_velocity, kin.max_z_accel), (20., 50.))
+
+    def test_invalid_rise_target_does_not_move(self):
+        with mock.patch('extras.homing.HomingMove') as move:
+            for target in (-1., 353., float('nan')):
+                with self.assertRaisesRegex(RuntimeError, 'Invalid targeted'):
+                    self.align.perform_blocking_rise(target_z=target)
+            move.assert_not_called()
