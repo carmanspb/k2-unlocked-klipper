@@ -4611,6 +4611,22 @@ class Box:
             )
         return driver, address, local
 
+    @contextmanager
+    def _cleanup_failed_load(self, driver, local):
+        try:
+            yield
+        except Exception:
+            # Stage 4 may already be feeding even when its ACK was lost.
+            # Stop inside the caller's transport session before releasing it.
+            try:
+                reply = driver.load_stage(local, 6, timeout=1.0)
+                if reply is None or reply.status != 0:
+                    self._warn("Unable to verify CFS feed stop after failure")
+            except Exception:
+                _klog("failed stopping CFS feed", level=logging.exception)
+                self._warn("Unable to deliver CFS feed stop after failure")
+            raise
+
     def physical_load(self, slot, fault_generation=None):
         if not self.is_physical_slot(slot):
             raise BoxError("Physical load requires an online CFS slot")
@@ -4701,7 +4717,10 @@ class Box:
             )
             self.check_operation_abort(fault_generation)
 
-            with driver.load_session() as load_driver:
+            with (
+                driver.load_session() as load_driver,
+                self._cleanup_failed_load(load_driver, local),
+            ):
                 stage4 = load_driver.load_stage(local, 4, timeout=1.0)
                 if stage4 is not None and stage4.status != 0x00:
                     raise BoxError(box_protocol.status_detail(stage4.status))
@@ -4776,17 +4795,9 @@ class Box:
                     self.reactor.pause(self.reactor.monotonic() + STAGE5_POLL)
 
                 if not sensor_confirmed:
-                    try:
-                        timeout_reply = load_driver.load_stage(
-                            local, 6, timeout=5.0
-                        )
-                        self._record_command_fault(
-                            timeout_reply, "load timeout stop"
-                        )
-                    finally:
-                        raise BoxError(
-                            "Load timed out before printhead sensor arrival"
-                        )
+                    raise BoxError(
+                        "Load timed out before printhead sensor arrival"
+                    )
 
                 self.check_operation_abort(fault_generation)
                 self._require_reply(

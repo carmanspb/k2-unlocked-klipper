@@ -131,3 +131,9 @@ Missing controllers remain eligible for reclaim; unverified state blocks resume.
 New controllers are deferred while a job or loaded path owns the topology.
 Reconnect after that session ends to adopt them. A different UID at a retained
 address requests shutdown rather than silently rebinding the job.
+
+Exceptional exits after load feed starts attempt a stage-6 stop inside the
+reserved transport session, including sensor failure and host cancellation.
+Stop delivery is best effort: an unreachable controller is reported, the original
+failure is retained and the hotend-feed checkpoint remains pending. This does
+not replace independent controller protection when communication is lost.
