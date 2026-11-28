@@ -1,0 +1,83 @@
+# K2 motor control
+
+`klippy/extras/motor_control.py`, `motor_map.json` and `motion_limits.py` were
+ported from [Jacob10383/kalico at ae3c05e](https://github.com/Jacob10383/kalico/tree/ae3c05e7449bfa6343ae26e9a7fe59dafed14350).
+The GPLv3 notices are retained. The bundled motor source is maintained in this
+repository; importing a newer reference version requires reviewing its local
+adaptations and dependencies.
+
+## Hardware and configuration contract
+
+The mainboard bus uses the named `[serial_485 serial485]` transport. The
+extruder is reached through `[mcu nozzle_mcu]` using the controller's
+`config_transparent`, `transparent_send` and `transparent_response` protocol.
+This requires compatible Creality controller firmware. Upstream MCU firmware
+does not supply these commands; this port does not flash controllers.
+
+The `[motor_control]` section selects the closed-loop axes with `motor_axes`.
+The Plus layout uses `x,y,z,z1`; the reference Pro layout uses `x,y` and has a
+different Z driver. The extruder is managed separately. STEP/DIR straps come
+from the corresponding `[stepper_*]` sections, including pin inversion.
+Stall inputs default to the reference Plus layout and can be overridden with
+`motor_<axis>_stall`. The profile must permit the intentional sharing of
+stall inputs with homing endstops. Board pin mappings require qualification.
+
+`mcu_temperature_sensors` selects managed axes to expose as temperature
+objects, or `none`. Optional `<axis>_<parameter>` settings request live RAM
+overrides. These are read back after application. The map contains parameter
+definitions and reference values, not a reference printer's calibration.
+Factory calibration IDs `0x09`, `0x0a` and `0x19` cannot be startup overrides.
+Profiles, macros and tuning values belong in `k2-unlocked-config`.
+
+## Startup and readiness
+
+After `serial_485:ready`, startup straps the mainboard motor addresses,
+broadcasts the wake command and probes the selected axes. It restores strap
+outputs on failure, discovers the extruder's runtime address, sets normal
+protection modes, clears and rechecks latched faults, applies explicit RAM
+overrides and verifies calibration readbacks.
+
+The `motor_control` status object's `motor_ready` remains false until these
+steps succeed. Missing motors, persistent protection errors, failed overrides
+or unreadable/invalid calibration prevent readiness. Startup retries are
+bounded and failures are reported through `MOTOR_STATUS` and the console.
+Neither loading the module nor ordinary startup saves controller flash.
+The reference's automatic extruder flash-default repair was excluded.
+
+Temperature sampling and periodic protection queries begin after readiness.
+Stall input events request immediate protection verification. Kinematic motor
+faults stop the printer; extruder faults pause an active print and attempt a
+verified clear. Warning codes are reported separately from error codes.
+A shared-bus I/O failure clears readiness and requests printer shutdown.
+
+## Upstream adaptations
+
+- Transparent responses use upstream `register_serial_response()` and its
+  subscription's `unregister()` method. Requests retain the reference's
+  timestamp filter and single-send behavior while waiting for a response.
+- Homing move events reject motion before motor readiness. On upstream
+  Klipper without managed homing, a motor fault during homing uses shutdown
+  rather than waiting for a cleanup that cannot abort the active move.
+  Coordinated homing modes and abort are a separate integration layer.
+- Klipper disconnect/shutdown stops motor timers and clears readiness.
+- `serial_485:disconnect` conveys transport loss to dependent hardware drivers.
+
+`MOTOR_STATUS`, `MOTOR_QUERY_FAULTS` and `MOTOR_READ_PARAM` provide diagnostics.
+`MOTOR_FLASH_PARAM` without `COMMIT=1` changes RAM; `COMMIT=1` explicitly saves
+nonvolatile settings. Motor calibration commands may also change saved
+controller calibration. These are service operations, not startup or update
+hooks, and need a separate supervised hardware procedure. Cutter calibration
+additionally requires the CFS and service-motion integration.
+
+## Validation and remaining qualification
+
+Run `python3 -m unittest discover -s test/k2 -v` in the Klipper environment.
+The motor tests exercise the actual registry, startup sequence, configuration
+parser, packet client and transparent adapter with simulated controllers.
+They cover missing devices, malformed replies, mode acknowledgment, RAM-only
+overrides, calibration rejection, transport loss and runtime fault policy.
+
+No motor movement, calibration, heating or controller flashing was performed
+for this port. Qualify the exact Plus model/board, MCU command dictionaries,
+motor firmware, address straps, pin polarity and fault latency on hardware.
+Do not treat `motor_ready` as proof of model-wide hardware compatibility.

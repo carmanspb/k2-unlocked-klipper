@@ -6,6 +6,11 @@ belong in [k2-unlocked-config](https://github.com/carmanspb/k2-unlocked-config).
 OS services, UART permissions and runtime dependencies belong in the platform
 package. Interfaces consume Klipper status through Moonraker.
 
+## Components
+
+- [Motor control](motor-control.md): startup, parameters, faults and upstream
+  controller compatibility.
+
 ## Source references
 
 The primary reference is
