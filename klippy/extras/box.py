@@ -4042,7 +4042,8 @@ class Box:
         )
         self.snapshot = snap
         if strict and sensor_error:
-            raise BoxError("Unable to verify printhead sensor: %s" % sensor_error)
+            raise BoxError(
+                "Unable to verify printhead sensor: %s" % sensor_error)
         if strict and unverified:
             raise BoxError("Unable to verify fresh CFS state for box %s" %
                            ", ".join(map(str, sorted(unverified))))
@@ -4234,6 +4235,10 @@ class Box:
         Resume retries the slot, which needs the box back online.
         """
         slot = snap.loaded_slot
+        if not self.is_physical_slot(slot):
+            # Ownership survives an unverified read; it identifies the box
+            # whose loss needs recovery, without claiming live filament state.
+            slot = self.path_owner
         if not self.is_physical_slot(slot):
             return
         address, _local = self._address_slot(slot)
@@ -4806,7 +4811,8 @@ class Box:
         return True
 
     def physical_unload(
-        self, allow_extruder_retract=True, fault_generation=None
+        self, allow_extruder_retract=True, fault_generation=None,
+        extruder_released=None,
     ):
         if fault_generation is None:
             fault_generation = self.fault_generation
@@ -4893,6 +4899,10 @@ class Box:
                         "RESTORE_GCODE_STATE NAME=_box_unload_retract MOVE=0"
                     )
                     saved_gcode = False
+                    retract_toolhead.wait_moves()
+                    self.check_operation_abort(fault_generation)
+                    if extruder_released is not None:
+                        extruder_released()
                 path_total = self.path_length(address)
                 for attempt in range(2):
                     operation = self.change_engine.running_operation()

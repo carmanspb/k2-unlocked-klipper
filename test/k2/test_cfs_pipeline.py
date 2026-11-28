@@ -348,3 +348,45 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertEqual(self.controller.stages, [])
         self.assertEqual(self.controller.tracking_requests, [])
         self.assertFalse(self.box.snapshot.data_ready)
+
+    def test_offline_loaded_box_uses_retained_owner(self):
+        self.box.path_owner = 0
+        self.box._box_online = lambda address: False
+        self.box.pause_print = mock.Mock()
+        self.printer.objects['print_stats'].state = 'printing'
+        self.box._watch_loaded_box_offline(box.BoxSnapshot(loaded_slot=None))
+        self.box.pause_print.assert_called_once()
+        self.assertIsNotNone(self.box.change_engine.resume_recovery)
+        self.box._watch_loaded_box_offline(box.BoxSnapshot(loaded_slot=None))
+        self.box.pause_print.assert_called_once()
+
+    def test_unload_retry_requires_independent_release_checkpoint(self):
+        from extras.box_change import ChangeRequest
+        engine = self.box.change_engine
+        request = ChangeRequest(target=1, source=0, flush=False,
+                                print_context=False, retracted_source=0,
+                                cut_source=0)
+        live = box.BoxSnapshot(loaded_slot=0, filament_detected=True)
+        engine._remember_hotend_filament = mock.Mock()
+        engine._cutter_ready = lambda: True
+        engine._move_to_wastebin = mock.Mock()
+        engine._clear_active_spool = mock.Mock()
+        self.box.tail_loaded = lambda snapshot: False
+        calls = []
+
+        def unload(**kwargs):
+            calls.append(kwargs['allow_extruder_retract'])
+            if len(calls) == 1:
+                raise box.BoxError('tracking timeout before release')
+            kwargs['extruder_released']()
+            if len(calls) == 2:
+                raise box.BoxError('path pull timeout after release')
+
+        self.box.physical_unload = unload
+        for message in ('tracking timeout', 'path pull timeout'):
+            with self.assertRaisesRegex(box.BoxError, message):
+                engine._unload_physical(None, request, live,
+                                        self.box.fault_generation)
+        self.assertEqual(request.extruder_released_source, 0)
+        engine._unload_physical(None, request, live, self.box.fault_generation)
+        self.assertEqual(calls, [True, True, False])

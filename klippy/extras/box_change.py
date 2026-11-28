@@ -68,6 +68,7 @@ class ChangeRequest:
     kind: str = "normal"
     retracted_source: object = None
     cut_source: object = None
+    extruder_released_source: object = None
     flush_done: bool = False
     prepared_filament: bool = False
     last_step: str = None
@@ -586,6 +587,10 @@ class BoxChangeEngine:
                     if inherited_recovery
                     else None
                 ),
+                extruder_released_source=(
+                    inherited_recovery.extruder_released_source
+                    if inherited_recovery else None
+                ),
                 cut_source=(
                     inherited_recovery.cut_source
                     if inherited_recovery
@@ -1000,6 +1005,8 @@ class BoxChangeEngine:
                     "flush": request.flush,
                     "retracted_source": request.retracted_source,
                     "cut_source": request.cut_source,
+                    "extruder_released_source": (
+                        request.extruder_released_source),
                     "flush_done": request.flush_done,
                     "prepared_filament": request.prepared_filament,
                     "pre_box_target": request.pre_box_target,
@@ -1657,9 +1664,6 @@ class BoxChangeEngine:
             return
         self._remember_hotend_filament(source)
         sensor_clear = live.filament_detected is False
-        source_prepared = (
-            request.retracted_source == source and request.cut_source == source
-        )
         can_cut = not sensor_clear and self._cutter_ready()
         # The unload itself turns it back on once the path is clear.
         with self.box.printhead_sensor_off(after="leave"):
@@ -1693,8 +1697,10 @@ class BoxChangeEngine:
             self._check_abort(fault_generation)
             self.box.physical_unload(
                 allow_extruder_retract=not sensor_clear
-                and not source_prepared,
+                and request.extruder_released_source != source,
                 fault_generation=fault_generation,
+                extruder_released=lambda: setattr(
+                    request, "extruder_released_source", source),
             )
             self._clear_active_spool(source)
 
