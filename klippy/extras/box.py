@@ -4632,6 +4632,9 @@ class Box:
                 self.activate_tracking(slot)
                 return True
 
+            # Persist before any feed can partially succeed. A later timeout
+            # must not turn sensor arrival into a fully primed hotend.
+            self.mark_hotend_feed_pending(slot)
             # Only a load into an empty path measures the whole path.
             clean_load = live.loaded_slot == -1
             self._set_tracking(driver, address, None, "disable CFS tracking")
@@ -4802,7 +4805,6 @@ class Box:
                 )
             self.runout_active = False
             self.runout_origin = None
-            self.mark_hotend_feed_pending(slot)
         fed = self._report_encoder_delta(driver, load_encoder_start, "fed")
         if fed is not None:
             self.change_engine.op_progress(fed, max(fed, path_total or 0.0))
