@@ -232,3 +232,68 @@ class HomingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CancellationTests(unittest.TestCase):
+    setUp = HomingTests.setUp
+    make_move = HomingTests.make_move
+    modes = HomingTests.modes
+    def test_preflight_abort_prevents_kinematic_home(self):
+        original = self.control.recover_kinematic_faults_for_homing_start
+
+        def recover(**kwargs):
+            result = original(**kwargs)
+            self.phoming.request_homing_abort("preflight stop")
+            return result
+
+        self.control.recover_kinematic_faults_for_homing_start = recover
+        with self.assertRaisesRegex(RuntimeError, "preflight stop"):
+            self.phoming.cmd_G28(self.gcmd)
+        self.kin.home.assert_not_called()
+
+    def test_abort_during_mode_change_restores_normal_mode(self):
+        original = self.control.set_homing_stall_mode
+
+        def set_mode(mode):
+            if mode == 1:
+                self.phoming.request_homing_abort("mode stop")
+            return original(mode)
+
+        self.control.set_homing_stall_mode = set_mode
+        with self.assertRaisesRegex(RuntimeError, "mode stop"):
+            self.phoming.cmd_G28(self.gcmd)
+        self.assertEqual(self.modes()[-2:], [(0x82, 2), (0x81, 2)])
+        self.kin.home.assert_not_called()
+
+    def test_postflight_abort_is_reported_as_failure(self):
+        original = self.phoming._query_kinematic_protection
+        called = False
+
+        def query(**kwargs):
+            nonlocal called
+            result = original(**kwargs)
+            if not called:
+                called = True
+                self.phoming.request_homing_abort("postflight stop")
+            return result
+
+        self.phoming._query_kinematic_protection = query
+        with self.assertRaisesRegex(RuntimeError, "postflight stop"):
+            self.phoming.cmd_G28(self.gcmd)
+
+    def test_repeated_standalone_moves_get_independent_abort_results(self):
+        results = []
+        for number in range(2):
+            move, endstop = self.make_move()
+
+            def drip(*args):
+                result = self.phoming.request_homing_abort("stop %d" % number)
+                results.append(result)
+                self.assertTrue(move.force_stop_requested)
+
+            self.toolhead.drip_move.side_effect = drip
+            with self.assertRaisesRegex(RuntimeError, "stop %d" % number):
+                move.homing_move([1., 0., 0., 0.], 1.)
+            endstop.home_wait.assert_called_once()
+        self.assertEqual([item['reason'] for item in results],
+                         ['stop 0', 'stop 1'])

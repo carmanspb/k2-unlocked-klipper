@@ -405,6 +405,7 @@ class PrinterHoming(ManagedHomingMixin):
             if session_owned:
                 self._start_managed_homing_session(
                     ''.join('XYZ'[axis] for axis in axes))
+            self._check_homing_cancelled()
             kin.home(homing_state)
             if self._session_aborted:
                 raise self.printer.command_error(

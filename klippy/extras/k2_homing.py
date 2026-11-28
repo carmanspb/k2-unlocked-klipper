@@ -17,6 +17,7 @@ class ManagedHomingMixin:
     def _init_k2_homing(self, config):
         self.config = config
         self.active_hmove = None
+        self._standalone_session = False
         self.motor_fault_abort_reason = None
         self._session_active = False
         self._session_axes = ()
@@ -94,6 +95,12 @@ class ManagedHomingMixin:
             return
         self._session_stall_mode_active = True
         self._set_homing_stall_mode(1)
+        if self._session_aborted:
+            # An abort may have restored mode while this multi-axis request
+            # yielded. Restore again after its final command has completed.
+            self._session_stall_mode_active = True
+            self._restore_homing_stall_mode()
+            self._check_homing_cancelled()
 
     def _restore_homing_stall_mode(self):
         if not self._session_stall_mode_active:
@@ -129,8 +136,25 @@ class ManagedHomingMixin:
         return motor.recover_kinematic_faults_for_homing_start(
             query_data=query_data, clear_data=clear_data, timeout=timeout)
 
+    def _check_homing_cancelled(self):
+        if self._session_aborted or self.is_homing_abort_in_progress():
+            raise self.printer.command_error(
+                self.motor_fault_abort_reason or "Homing aborted")
+
     def _set_active_hmove(self, hmove):
+        if self._standalone_session and self.active_hmove is None:
+            self._check_standalone_cleanup()
+            self.end_homing_session()
+        self._check_homing_cancelled()
+        hmove._owns_homing_session = not self._session_active
+        if hmove._owns_homing_session:
+            self.begin_homing_session()
+            self._standalone_session = True
         self.active_hmove = hmove
+
+    def _check_standalone_cleanup(self):
+        if self.is_homing_abort_in_progress():
+            raise self.printer.command_error("Homing abort cleanup pending")
 
     def _clear_active_hmove(self, hmove):
         if self.active_hmove is hmove:
@@ -141,6 +165,9 @@ class ManagedHomingMixin:
                     self._finish_homing_abort()
                 finally:
                     self._abort_in_progress = False
+            if (getattr(hmove, "_owns_homing_session", False)
+                    and not self._session_aborted):
+                self.end_homing_session()
 
     def _normalize_session_axes(self, axes):
         if axes is None:
@@ -184,6 +211,7 @@ class ManagedHomingMixin:
         return True
 
     def end_homing_session(self):
+        self._standalone_session = False
         self._session_active = False
         self._session_axes = ()
         self._session_z_align = False
@@ -354,6 +382,7 @@ class ManagedHomingMixin:
                 raise self.printer.command_error(
                     "Motor protection recovery failed before homing: %s"
                     % (err,))
+            self._check_homing_cancelled()
             persistent = recovery.get("persistent_errors", {})
             if persistent:
                 reason = (
@@ -379,16 +408,17 @@ class ManagedHomingMixin:
     def _finish_managed_homing_session(self):
         if not self._session_active:
             return
-        if self._session_aborted or self._abort_in_progress:
-            return
+        self._check_homing_cancelled()
         protection = {}
         persistent = {}
         try:
             protection = self._query_kinematic_protection(
                 data=11, timeout=MOTOR_COMMAND_TIMEOUT)
+            self._check_homing_cancelled()
             persistent = self._collect_active_errors(protection)
         finally:
             self._restore_homing_stall_mode()
+        self._check_homing_cancelled()
         if persistent:
             reason = (
                 "Motor protection fault still active at homing end (%s)"
