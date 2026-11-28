@@ -941,6 +941,14 @@ class Box:
         if (generation != self._connection_generation
                 or self.printer.is_shutdown()):
             return
+        stats = self.printer.lookup_object("print_stats", None)
+        preserve_topology = self.klippy_ready and (
+            self.path_owner is not None
+            or self.change_engine.mapping_filename is not None
+            or self.change_engine.pending is not None
+            or (stats is not None and stats.state in ("printing", "paused"))
+        )
+        retained_ids = dict(self.box_ids) if preserve_topology else None
         self._invalidate_tracking_session(preserve_path=self.klippy_ready)
         self.serial = self.printer.lookup_object("serial_485 serial485")
         client = box_protocol.AutoAddressClient(self.serial)
@@ -956,18 +964,32 @@ class Box:
         self.address_errors = tuple(result.errors)
         if ADDRESS_WEDGE_WARNING in self.address_errors:
             self._warn(ADDRESS_WEDGE_WARNING)
+        if retained_ids is not None:
+            for address, uid in retained_ids.items():
+                if address in result.online and result.online[address] != uid:
+                    self.drivers_ready = False
+                    self.printer.invoke_shutdown(
+                        "CFS identity changed during an active job")
+                    return
         # Legacy profiles belong to the box persisted at that address when they
         # were written; the online box only claims addresses with no record.
         owners = dict(result.online)
         owners.update(self.store.known_addresses)
         self.store.migrate_slot_profiles(owners)
         self.store.set_known_addresses(result.known)
-        self.box_ids = dict(result.online)
+        if retained_ids is not None:
+            if set(result.online).difference(retained_ids):
+                self._warn(
+                    "Ignoring new CFS controllers during the active job; "
+                    "reconnect after it ends.")
+            self.box_ids = retained_ids
+        else:
+            self.box_ids = dict(result.online)
         self.drivers = {
             address: box_protocol.BoxDriver(
                 self.serial, address, on_bad_crc=self._observe_crc_error
             )
-            for address in sorted(result.online)
+            for address in sorted(self.box_ids)
         }
         self.drivers_ready = False
         self._initialize_rfid()
@@ -4878,8 +4900,10 @@ class Box:
                 if (
                     allow_extruder_retract
                     and live.filament_detected is not False
-                    and self._extruder_can_move()
                 ):
+                    if not self._extruder_can_move():
+                        raise BoxError(
+                            "Heat the extruder before releasing CFS filament")
                     self.gcode.run_script_from_command(
                         "SAVE_GCODE_STATE NAME=_box_unload_retract"
                     )

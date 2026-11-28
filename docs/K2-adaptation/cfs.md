@@ -124,3 +124,10 @@ context. It preserves Klipper's ready state so a later transport-ready event can
 restart enumeration and polling. A full Klipper shutdown/disconnect clears the
 terminal session instead. The shared motor-bus driver may also request shutdown
 on reader/writer errors; a CFS pause does not override that shutdown policy.
+
+Reconnect enumeration retains a job's controller identities and slot topology,
+including missing controllers, so a physical target cannot become External.
+Missing controllers remain eligible for reclaim; unverified state blocks resume.
+New controllers are deferred while a job or loaded path owns the topology.
+Reconnect after that session ends to adopt them. A different UID at a retained
+address requests shutdown rather than silently rebinding the job.
