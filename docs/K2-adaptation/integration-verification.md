@@ -28,7 +28,7 @@ python klippy/klippy.py --import-test
 git diff --check
 ```
 
-At the integration-compatibility snapshot, all 191 focused tests passed on
+At the integration-compatibility snapshot, all 193 focused tests passed on
 Python 3.10 and Python 3.14. All 38 upstream host test files also passed using
 `scripts/test_klippy.py` and MCU dictionaries from upstream commit
 `7558e8c2f6f3f2ca4b5ff1ddd85d2b82f0c3881d`. The Python 3.10 test environment used CFFI 1.15.1; the Python 3.14
