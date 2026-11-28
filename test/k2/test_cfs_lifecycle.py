@@ -232,3 +232,50 @@ class CFSLifecycleTests(unittest.TestCase):
         self.assertEqual(self.box._poll_deferred_runout(104.),
                          self.printer.reactor.NEVER)
         self.assertEqual(self.printer.gcode.run_script.call_count, 1)
+
+    def test_transport_loss_pauses_without_erasing_job_recovery(self):
+        engine = self.box.change_engine
+        engine.mapping_filename = 'synthetic.gcode'
+        engine.tool_map = {0: 2}
+        engine.active_tool, engine.active_slot = 0, 2
+        self.box.drivers = {1: mock.Mock()}
+        self.box.path_owner = 2
+        self.box.runout_active, self.box.runout_origin = True, 2
+        self.box.klippy_ready = True
+        self.box.pause_print = mock.Mock()
+        self.printer.objects['print_stats'] = SimpleNamespace(state='printing')
+        self.printer.send_event('serial_485:disconnect', 'reader_error')
+        self.box.pause_print.assert_called_once()
+        self.assertEqual(engine.tool_map, {0: 2})
+        self.assertEqual(self.box.path_owner, 2)
+        self.assertEqual(self.box.runout_origin, 2)
+        self.assertTrue(self.box.klippy_ready)
+        self.assertFalse(self.box.drivers_ready)
+        self.assertIsNotNone(engine.resume_recovery)
+        self.assertEqual(engine.resume_recovery.target, 2)
+        self.assertTrue(engine.resume_recovery.automatic)
+
+    def test_transport_recovery_restarts_polling_without_new_klippy_ready(self):
+        self.box.klippy_ready = True
+        self.box.path_owner = 2
+        self.printer.send_event('serial_485:disconnect', 'test')
+        self.box.address_manager.enumerate = mock.Mock(return_value=(
+            SimpleNamespace(errors=(), online={}, known={})))
+        self.box._initialize_rfid = mock.Mock()
+        self.printer.send_event('serial_485:ready')
+        self.printer.reactor.callbacks[-1](100.)
+        self.assertTrue(self.box.drivers_ready)
+        self.assertTrue(self.box.klippy_ready)
+        self.assertEqual(self.box.path_owner, 2)
+        self.assertNotEqual(
+            self.printer.reactor.timers[self.box.poll_timer],
+            self.printer.reactor.NEVER)
+
+    def test_klipper_disconnect_still_clears_terminal_state(self):
+        self.box.klippy_ready = True
+        self.box.path_owner = 2
+        self.box.change_engine.tool_map = {0: 2}
+        self.printer.send_event('klippy:disconnect')
+        self.assertFalse(self.box.klippy_ready)
+        self.assertIsNone(self.box.path_owner)
+        self.assertEqual(self.box.change_engine.tool_map, {})
