@@ -180,3 +180,30 @@ class PRTouchTests(unittest.TestCase):
             self.wrapper.cmd_PRTOUCH_SCRUB(gcmd)
         self.printer.gcode.run_script_from_command.assert_not_called()
         self.printer.objects['toolhead'].manual_move.assert_not_called()
+
+    def test_current_xy_contact_command_requires_known_xyz(self):
+        toolhead = self.printer.objects['toolhead']
+        toolhead.get_status.return_value = {'homed_axes': 'xy'}
+        command = mock.Mock(error=RuntimeError)
+        with self.assertRaisesRegex(RuntimeError, 'must home XYZ'):
+            self.wrapper._cmd_PRTOUCH_HOME(command, current_xy=True)
+        toolhead.manual_move.assert_not_called()
+        toolhead.set_position.assert_not_called()
+
+    def test_current_xy_contact_uses_zero_without_home_xy_travel(self):
+        wrapper = self.wrapper
+        wrapper._check_operation = mock.Mock()
+        wrapper.position_endstop = 1.25
+        wrapper._multi_sample_probe_z = mock.Mock(
+            return_value=(.3, [.29, .3, .31], [.29, .3, .31]))
+        toolhead = self.printer.objects['toolhead']
+        toolhead.get_status.return_value = {'homed_axes': 'xyz'}
+        toolhead.get_position.side_effect = lambda: [120., 130., 5., 0.]
+        command = mock.Mock(error=RuntimeError)
+        command.get_float.side_effect = lambda key, default=None, **kw: default
+        wrapper._cmd_PRTOUCH_HOME(command, current_xy=True)
+        rewritten = toolhead.set_position.call_args.args[0]
+        self.assertAlmostEqual(rewritten[2], 4.7)
+        for call in toolhead.manual_move.call_args_list:
+            self.assertEqual(call.args[0][:2], [None, None])
+        wrapper._multi_sample_probe_z.assert_called_once_with(command)
