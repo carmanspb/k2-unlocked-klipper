@@ -43,6 +43,12 @@ or unreadable/invalid calibration prevent readiness. Startup retries are
 bounded and failures are reported through `MOTOR_STATUS` and the console.
 Neither loading the module nor ordinary startup saves controller flash.
 The reference's automatic extruder flash-default repair was excluded.
+Discovery and startup retry require an idle motion queue and disabled motors;
+printing, paused jobs, active homing and pending fault cleanup block them.
+Position is invalidated before address strapping so subsequent motion must
+establish a fresh reference. Calibration and parameter writes use the same
+idle checks. Cutter calibration permits enabled motors while idle because
+it performs its own controlled movement.
 
 Temperature sampling and periodic protection queries begin after readiness.
 Stall input events request immediate protection verification. Kinematic motor

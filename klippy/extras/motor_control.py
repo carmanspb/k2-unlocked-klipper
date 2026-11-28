@@ -1743,7 +1743,12 @@ class MotorControlDebugSurfaceMixin:
             raise gcmd.error(str(exc))
 
     def cmd_MOTOR_RETRY_STARTUP(self, gcmd):
-        self._begin_startup(force=True, allow_auto_retry=False)
+        try:
+            self._require_service_idle()
+            self._invalidate_axes_homing(self.kinematic_axes, strict=True)
+            self._begin_startup(force=True, allow_auto_retry=False)
+        except Exception as exc:
+            raise gcmd.error(str(exc))
         gcmd.respond_info("motor control startup retry scheduled")
 
     def cmd_MOTOR_CONTROL(self, gcmd):
@@ -1754,6 +1759,8 @@ class MotorControlDebugSurfaceMixin:
             op = (gcmd.get("OP", "query") or "query").strip().lower()
             if op not in ("query", "disable"):
                 raise RuntimeError("OP must be query or disable")
+            if op == "disable":
+                self._require_service_idle(require_disabled=False)
             target = self.axes.target(axes[0])
             if op == "disable":
                 # No reply comes back; the query below confirms it.
@@ -3904,6 +3911,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         )
 
     def _startup_discover_serial_targets(self):
+        self._require_service_idle()
+        self._invalidate_axes_homing(self.kinematic_axes, strict=True)
         try:
             self.pin_manager.set_motor_pin_dir()
             prepared = self.axes.prepare_serial_bus()
@@ -4547,6 +4556,25 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             "abort_in_progress": bool(homing.is_homing_abort_in_progress()),
         }
 
+    def _require_service_idle(self, require_disabled=True):
+        if self.printer.is_shutdown():
+            raise RuntimeError("Motor service is unavailable after shutdown")
+        if self._is_homing_context_active() or self._fault_cleanup_pending:
+            raise RuntimeError("Motor service is unavailable during homing")
+        now = self.reactor.monotonic()
+        stats = self.printer.lookup_object("print_stats", None)
+        if stats is not None and stats.get_status(now).get("state") in (
+                "printing", "paused"):
+            raise RuntimeError("Motor service is unavailable during a print")
+        toolhead = self.printer.lookup_object("toolhead")
+        print_time, estimated, empty = toolhead.check_busy(now)
+        if not empty or print_time > estimated:
+            raise RuntimeError("Motor service requires an idle motion queue")
+        toolhead.flush_step_generation()
+        enabled = self.printer.lookup_object("stepper_enable").get_status(now)
+        if require_disabled and any(enabled["steppers"].values()):
+            raise RuntimeError("Disable motors before motor service")
+
     def _is_homing_context_active(self) -> bool:
         session = self._get_homing_session_state()
         return bool(
@@ -4556,7 +4584,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             or session["abort_in_progress"]
         )
 
-    def _invalidate_axes_homing(self, axes):
+    def _invalidate_axes_homing(self, axes, strict=False):
         if not axes:
             return
         axes = set(axes)
@@ -4576,6 +4604,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                 sorted(axes),
                 level=logging.exception,
             )
+            if strict:
+                raise
 
     def _set_homing_move_active(self, active: bool):
         self.is_homing = bool(active)
@@ -5478,6 +5508,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                 )
                 self._respond_param_readbacks(gcmd, label, result)
                 return result
+            self._require_service_idle()
             flash_requested = gcmd.get_int("COMMIT", 0) != 0
             result = self._write_param_with_verification(
                 param,
@@ -5528,10 +5559,12 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             raise gcmd.error(str(exc))
 
     def cmd_CALIBRATE_CUT_POS(self, gcmd):
+        self._require_service_idle(require_disabled=False)
         return self.cut_calibration.run_gcode(gcmd)
 
     def cmd_MOTOR_CALIBRATE(self, gcmd):
         try:
+            self._require_service_idle()
             raw_detail = self._gcmd_raw_detail(gcmd)
             axes = self._parse_axis_selection(gcmd.get("AXIS", None))
             stage = gcmd.get("STAGE", None)

@@ -179,6 +179,11 @@ class Printer:
         self.objects["homing"] = object()
         self.objects["pause_resume"] = mock.Mock()
         self.objects["buttons"] = mock.Mock()
+        self.objects["toolhead"] = mock.Mock()
+        self.objects["toolhead"].check_busy.return_value = (0., 100., True)
+        self.objects["stepper_enable"] = mock.Mock()
+        self.objects["stepper_enable"].get_status.return_value = {
+            "steppers": {"stepper_x": False, "extruder": False}}
         self.objects["pins"] = mock.Mock()
         self.objects["pins"].parse_pin.side_effect = (
             lambda desc, **kw: {"invert": desc.startswith("!")})
@@ -509,6 +514,40 @@ class HostTests(unittest.TestCase):
             side_effect=RuntimeError("truncated protection response"))
         self.control._process_protection_poll()
         self.assertIsNotNone(self.printer.shutdown)
+        self.assertFalse(self.control.is_ready)
+
+    def test_startup_retry_rejects_prints_motion_and_enabled_motors(self):
+        self.start()
+        gcmd = mock.Mock()
+        gcmd.error = RuntimeError
+        count = len(self.printer.firmware.requests)
+        for state in ("printing", "paused"):
+            stats = self.printer.objects["print_stats"] = mock.Mock()
+            stats.get_status.return_value = {"state": state}
+            with self.assertRaisesRegex(RuntimeError, "during a print"):
+                self.control.cmd_MOTOR_RETRY_STARTUP(gcmd)
+        del self.printer.objects["print_stats"]
+        toolhead = self.printer.objects["toolhead"]
+        for busy in ((101., 100., True), (0., 100., False)):
+            toolhead.check_busy.return_value = busy
+            with self.assertRaisesRegex(RuntimeError, "idle motion queue"):
+                self.control.cmd_MOTOR_RETRY_STARTUP(gcmd)
+        toolhead.check_busy.return_value = (0., 100., True)
+        enable = self.printer.objects["stepper_enable"]
+        enable.get_status.return_value = {"steppers": {"extruder": True}}
+        with self.assertRaisesRegex(RuntimeError, "Disable motors"):
+            self.control.cmd_MOTOR_RETRY_STARTUP(gcmd)
+        self.assertTrue(self.control.is_ready)
+        self.assertEqual(len(self.printer.firmware.requests), count)
+
+    def test_startup_retry_invalidates_homing_before_strapping(self):
+        self.start()
+        gcmd = mock.Mock()
+        gcmd.error = RuntimeError
+        kin = self.printer.objects["toolhead"].get_kinematics()
+        kin.clear_homing_state.reset_mock()
+        self.control.cmd_MOTOR_RETRY_STARTUP(gcmd)
+        kin.clear_homing_state.assert_called_once_with("xyz")
         self.assertFalse(self.control.is_ready)
 
 
