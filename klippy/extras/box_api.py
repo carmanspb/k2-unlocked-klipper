@@ -293,7 +293,11 @@ class CFSAPI:
             state=state, terminal=state in TERMINAL, result=result, error=error
         )
         operation = self.box.change_engine.operation
-        if operation is not None and operation is not record["native_before"]:
+        if (
+            record["started"]
+            and operation is not None
+            and operation is not record["native_before"]
+        ):
             record["progress"] = operation.status(self.reactor.monotonic())
 
     def check_cancelled(self):

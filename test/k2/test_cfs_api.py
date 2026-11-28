@@ -165,6 +165,9 @@ class CFSAPITests(unittest.TestCase):
     def test_context_is_revalidated_before_execution(self):
         request = self.request()
         self.api.submit(request)
+        self.engine.operation = SimpleNamespace(
+            state="waiting", status=lambda time: dict(step="unrelated")
+        )
         self.box._connection_generation += 1
         self.callbacks.pop()(100.0)
         result = self.api.result(
@@ -172,6 +175,7 @@ class CFSAPITests(unittest.TestCase):
         )["operation"]
         self.assertEqual(result["error"]["code"], "stale_topology")
         self.assertFalse(result["started"])
+        self.assertIsNone(result["progress"])
         self.engine.select_slot.assert_not_called()
 
     def test_fault_generation_is_captured_at_acceptance(self):
