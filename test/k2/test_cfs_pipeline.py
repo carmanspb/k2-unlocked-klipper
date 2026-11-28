@@ -122,7 +122,7 @@ class CFSPipelineTests(unittest.TestCase):
         self.controller.stage6_status = protocol.STATUS_BUFFER_NOT_FULL
         with self.assertRaises(box.BoxError):
             self.box.physical_load(0)
-        self.assertEqual(self.controller.stages, [0, 4, 5, 6])
+        self.assertEqual(self.controller.stages, [0, 4, 5, 6, 6])
         self.assertEqual(self.controller.tracking_requests, [False])
 
     def test_missing_printhead_arrival_times_out_without_tracking(self):
@@ -137,7 +137,7 @@ class CFSPipelineTests(unittest.TestCase):
         self.controller.on_feed = self.box._disconnect
         with self.assertRaisesRegex(box.BoxError, 'not ready'):
             self.box.physical_load(0)
-        self.assertEqual(self.controller.stages, [0, 4, 5])
+        self.assertEqual(self.controller.stages, [0, 4, 5, 6])
         self.assertFalse(self.box.drivers_ready)
         self.assertEqual(self.controller.tracking_requests, [False])
 
@@ -229,7 +229,7 @@ class CFSPipelineTests(unittest.TestCase):
         engine.change(command, 0, flush=False)
         self.assertIsNone(engine.pending)
         self.assertEqual(self.box.last_loaded_slot, 0)
-        self.assertEqual(self.controller.stages, [0, 4, 5, 6, 6])
+        self.assertEqual(self.controller.stages, [0, 4, 5, 6, 6, 6])
 
     def configure_hotend(self):
         heater = SimpleNamespace(
@@ -557,3 +557,36 @@ class CFSPipelineTests(unittest.TestCase):
         self.box._reconnect_lost_boxes(101.)
         self.assertEqual(
             self.box.address_manager.reclaim.call_args.args[1], {1: uid})
+
+
+    def test_load_sensor_failure_attempts_stop_before_returning_error(self):
+        self.box.get_filament_sensor_state = lambda: (None, 'sensor offline')
+        with self.assertRaisesRegex(box.BoxError, 'sensor offline'):
+            self.box.physical_load(0)
+        self.assertEqual(self.controller.stages, [0, 4, 6])
+        self.assertTrue(self.box.hotend_feed_pending(0))
+
+    def test_load_host_abort_attempts_stop_and_preserves_original_error(self):
+        check = self.box.check_operation_abort
+
+        def abort(generation):
+            if 4 in self.controller.stages:
+                raise box.BoxError('host abort')
+            check(generation)
+
+        self.box.check_operation_abort = abort
+        self.box._warn = mock.Mock()
+        request = self.controller.cmd_send_data_with_response
+
+        def fail_stop(data, timeout):
+            if data[3] == protocol.CMD_LOAD and data[5] == 6:
+                self.controller.stages.append(6)
+                raise RuntimeError('stop unreachable')
+            return request(data, timeout)
+
+        self.controller.cmd_send_data_with_response = fail_stop
+        with self.assertRaisesRegex(box.BoxError, 'host abort'):
+            self.box.physical_load(0)
+        self.assertEqual(self.controller.stages, [0, 4, 6])
+        self.box._warn.assert_called_with(
+            'Unable to deliver CFS feed stop after failure')
