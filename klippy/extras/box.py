@@ -3316,12 +3316,15 @@ class Box:
         current = toolhead.get_position()[2]
         if current >= CUT_SAFE_Z:
             return None
+        gcode_move = self.printer.lookup_object("gcode_move")
+        gcode_z = gcode_move.get_status()["gcode_position"][2]
+        clearance_z = gcode_z + CUT_SAFE_Z - current
         self.gcode.run_script_from_command("G90")
         self.gcode.run_script_from_command(
-            "G0 Z%.3f F%.0f" % (CUT_SAFE_Z, self.z_velocity)
+            "G0 Z%.3f F%.0f" % (clearance_z, self.z_velocity)
         )
         toolhead.wait_moves()
-        return current
+        return gcode_z
 
     def _wait_cut_return(self, timeout):
         deadline = self.reactor.monotonic() + timeout

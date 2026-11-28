@@ -273,6 +273,7 @@ class CFSPipelineTests(unittest.TestCase):
         self.box.cut_sensor_state = True
         self.box.service_zone.widened_x_min.side_effect = (
             lambda x: nullcontext())
+        self.printer.objects['gcode_move'] = mock.Mock()
         toolhead = self.printer.objects['toolhead']
         toolhead.get_position.return_value = [10., 200., 5., 0.]
         toolhead.get_status.return_value = {
@@ -311,6 +312,8 @@ class CFSPipelineTests(unittest.TestCase):
     def test_cut_z_restore_failure_does_not_report_success(self):
         toolhead = self.configure_cutter()
         toolhead.get_position.return_value = [10., 200., 1., 0.]
+        self.printer.objects['gcode_move'].get_status.return_value = {
+            'gcode_position': [10., 200., 1., 0.]}
 
         def command(text):
             if text.startswith('G0 Z1.'):
@@ -390,3 +393,19 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertEqual(request.extruder_released_source, 0)
         engine._unload_physical(None, request, live, self.box.fault_generation)
         self.assertEqual(calls, [True, True, False])
+
+
+    def test_cutter_lift_and_return_use_gcode_coordinates(self):
+        for offset in (.5, -.25, 0.):
+            toolhead = self.configure_cutter()
+            toolhead.get_position.return_value = [10., 200., 1., 0.]
+            self.printer.objects['gcode_move'].get_status.return_value = {
+                'gcode_position': [10., 200., 1. - offset, 0.]}
+            self.printer.gcode.run_script_from_command.reset_mock()
+            self.box.cut_filament(force=True)
+            calls = self.printer.gcode.run_script_from_command.call_args_list
+            commands = [call.args[0] for call in calls]
+            self.assertIn('G0 Z%.3f F%.0f' % (
+                box.CUT_SAFE_Z - offset, self.box.z_velocity), commands)
+            self.assertIn('G0 Z%.3f F%.0f' % (
+                1. - offset, self.box.z_velocity), commands)
