@@ -520,3 +520,40 @@ class CFSPipelineTests(unittest.TestCase):
         with self.assertRaisesRegex(box.BoxError, 'Heat the extruder'):
             self.box.physical_unload()
         self.assertEqual(self.controller.unload_requests, [])
+
+    def test_missing_reconnect_box_retains_physical_target_identity(self):
+        uid = self.box.box_ids[1]
+        engine = self.box.change_engine
+        engine.mapping_filename, engine.tool_map = 'synthetic.gcode', {0: 0}
+        engine.active_tool, engine.active_slot = 0, 0
+        self.box.path_owner = 0
+        self.box.klippy_ready = True
+        self.controller.sensor = self.controller.path_present = True
+        self.controller.tracking = True
+        self.box.pause_print = mock.Mock()
+        self.printer.objects['print_stats'].state = 'printing'
+        self.printer.send_event('serial_485:disconnect', 'test')
+        self.box.address_manager.enumerate = mock.Mock(return_value=(
+            SimpleNamespace(errors=(), online={}, known={1: uid})))
+        self.box._initialize_rfid = mock.Mock()
+        self.printer.objects['serial_485 serial485'] = self.controller
+        self.printer.send_event('serial_485:ready')
+        self.printer.reactor.callbacks[-1](100.)
+        self.assertEqual(self.box.box_ids, {1: uid})
+        self.assertEqual(self.box.external_slot, 4)
+        self.assertTrue(self.box.is_physical_slot(0))
+        del self.box.read_live_state
+        self.controller.drop_state = True
+        self.printer.objects['print_stats'].state = 'paused'
+        self.printer.objects['pause_resume'].is_paused = True
+        command = mock.Mock(error=RuntimeError)
+        with self.assertRaises(RuntimeError):
+            engine.resume_check(command, retry=True)
+        self.assertIsNotNone(engine.resume_recovery)
+        self.assertEqual(engine.tool_map, {0: 0})
+        self.assertEqual(self.controller.stages, [])
+        self.box.address_manager.reclaim = mock.Mock(return_value=(None, ()))
+        self.box._homing = lambda: False
+        self.box._reconnect_lost_boxes(101.)
+        self.assertEqual(
+            self.box.address_manager.reclaim.call_args.args[1], {1: uid})

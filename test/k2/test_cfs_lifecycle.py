@@ -279,3 +279,32 @@ class CFSLifecycleTests(unittest.TestCase):
         self.assertFalse(self.box.klippy_ready)
         self.assertIsNone(self.box.path_owner)
         self.assertEqual(self.box.change_engine.tool_map, {})
+
+    def test_job_enumeration_does_not_rebind_external_to_a_new_box(self):
+        self.box.klippy_ready = True
+        self.box.change_engine.mapping_filename = 'external.gcode'
+        self.box.change_engine.tool_map = {0: 0}
+        uid = bytes(range(1, 13))
+        self.box.address_manager.enumerate = mock.Mock(return_value=(
+            SimpleNamespace(errors=(), online={1: uid}, known={1: uid})))
+        self.box._initialize_rfid = mock.Mock()
+        self.box._serial_ready()
+        self.printer.reactor.callbacks[-1](100.)
+        self.assertEqual(self.box.external_slot, 0)
+        self.assertEqual(self.box.drivers, {})
+
+    def test_job_enumeration_rejects_controller_identity_replacement(self):
+        self.box.klippy_ready = True
+        self.box.change_engine.mapping_filename = 'synthetic.gcode'
+        self.box.box_ids = {1: bytes(range(1, 13))}
+        self.box.drivers = {1: mock.Mock()}
+        replacement = bytes(range(13, 25))
+        self.box.address_manager.enumerate = mock.Mock(return_value=(
+            SimpleNamespace(errors=(), online={1: replacement},
+                            known={1: replacement})))
+        self.box._initialize_rfid = mock.Mock()
+        self.box._serial_ready()
+        self.printer.reactor.callbacks[-1](100.)
+        self.assertIn('CFS identity changed', self.printer.shutdown)
+        self.assertFalse(self.box.drivers_ready)
+        self.box._initialize_rfid.assert_not_called()
