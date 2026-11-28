@@ -76,3 +76,13 @@ loss of either controller, cancellation during arming, repeatability, thermal
 compensation and scrub behavior. Check the exact profile's existing primary
 probe and mixed workflow after enabling the secondary driver.
 No live contact probing, cleaning, deployment or flashing was performed.
+
+## Existing Cartographer command contract
+
+`PRTOUCH_HOME_Z` supports the existing `k2-unlocked-cartographer` macro contract:
+it samples nozzle contact at the current X/Y position and sets that contact to
+Z zero. XYZ must already be homed. It uses the same detector, bounded sampling
+and managed homing cancellation as `PRTOUCH_HOME`, without travel to `home_xy`.
+`PRTOUCH_HOME` retains its configured `home_xy` and `z_offset` behavior.
+The existing Cartographer reference-calibration and scan workflow stays in its
+configuration repository; this command does not select or calibrate Cartographer.

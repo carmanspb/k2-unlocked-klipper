@@ -12,6 +12,13 @@ package. Interfaces consume Klipper status through Moonraker.
   controller compatibility.
 - [Managed homing](homing.md): motor protection modes, coordinated abort and
   endstop cleanup.
+- [Z alignment](z-alignment.md): bottom alignment and monitored rise.
+- [PRTouch](prtouch.md): upstream probe API and existing macro compatibility.
+- [Thermal supervision](thermal-supervision.md): fan and chamber interlocks.
+- [CFS](cfs.md): filament operations, runout and recovery.
+- [Accelerometer](accelerometer.md): modern and legacy sampling protocols.
+- [Hardware qualification](hardware-qualification.md): operator checks and
+  acceptance evidence required before hardware claims.
 
 ## Source references
 

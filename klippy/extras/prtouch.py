@@ -341,6 +341,9 @@ class PRTouchEndstopWrapper:
         )
 
         self.gcode.register_command(
+            "PRTOUCH_HOME_Z", self.cmd_PRTOUCH_HOME_Z,
+            desc="Set nozzle contact Z zero at the current X/Y position")
+        self.gcode.register_command(
             "PRTOUCH_HOME",
             self.cmd_PRTOUCH_HOME,
             desc=self.cmd_PRTOUCH_HOME_help,
@@ -991,14 +994,20 @@ class PRTouchEndstopWrapper:
         temp, _target = heater.get_temp(self.reactor.monotonic())
         return float(temp)
 
+    def cmd_PRTOUCH_HOME_Z(self, gcmd):
+        return self._managed_home(gcmd, current_xy=True)
+
     def cmd_PRTOUCH_HOME(self, gcmd):
+        return self._managed_home(gcmd)
+
+    def _managed_home(self, gcmd, current_xy=False):
         homing = self.printer.lookup_object("homing")
         owned = not homing._session_active
         try:
             if owned:
                 homing._start_managed_homing_session("Z")
             homing._check_homing_cancelled()
-            result = self._cmd_PRTOUCH_HOME(gcmd)
+            result = self._cmd_PRTOUCH_HOME(gcmd, current_xy=current_xy)
             homing._check_homing_cancelled()
             if owned:
                 homing._finish_managed_homing_session()
@@ -1015,13 +1024,16 @@ class PRTouchEndstopWrapper:
                     if not homing.is_homing_abort_in_progress():
                         homing.end_homing_session()
 
-    def _cmd_PRTOUCH_HOME(self, gcmd):
+    def _cmd_PRTOUCH_HOME(self, gcmd, current_xy=False):
         toolhead = self.printer.lookup_object("toolhead")
         curtime = self.reactor.monotonic()
         homed = toolhead.get_status(curtime)["homed_axes"]
         if "x" not in homed or "y" not in homed:
             raise gcmd.error("prtouch: must home X/Y before PRTOUCH_HOME")
 
+        if current_xy and "z" not in homed:
+            raise gcmd.error("prtouch: must home XYZ before PRTOUCH_HOME_Z")
+        contact_z = 0.0 if current_xy else self.position_endstop
         travel_speed = gcmd.get_float(
             "TRAVEL_SPEED", self.home_travel_speed, above=0.0
         )
@@ -1050,9 +1062,10 @@ class PRTouchEndstopWrapper:
             self._check_operation()
             toolhead.manual_move([None, None, pos[2] + z_hop], travel_speed)
             self._check_operation()
-            toolhead.manual_move(
-                [self.home_xy[0], self.home_xy[1], None], travel_speed
-            )
+            if not current_xy:
+                toolhead.manual_move(
+                    [self.home_xy[0], self.home_xy[1], None], travel_speed
+                )
             toolhead.wait_moves()
 
             trigger_z, collected, best = self._multi_sample_probe_z(gcmd)
@@ -1060,7 +1073,7 @@ class PRTouchEndstopWrapper:
             pos = toolhead.get_position()
             # Contact becomes z_offset - thermal_comp so hotter print tip
             # lands at z_offset after nozzle growth.
-            pos[2] = pos[2] - trigger_z + self.position_endstop - thermal_comp
+            pos[2] = pos[2] - trigger_z + contact_z - thermal_comp
         finally:
             if z_was_unhomed:
                 toolhead.get_kinematics().clear_homing_state("z")
@@ -1081,7 +1094,7 @@ class PRTouchEndstopWrapper:
             % (
                 pos[0],
                 pos[1],
-                self.position_endstop - thermal_comp,
+                contact_z - thermal_comp,
                 trigger_z,
                 _sample_range(best),
                 len(collected),
