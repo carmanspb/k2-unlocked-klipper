@@ -166,6 +166,15 @@ class ZConfigTests(unittest.TestCase):
             self.assertEqual(align.tilt_bias_file,
                              str(Path(directory) / 'z_align_tilt_bias.json'))
 
+    def test_direct_alignment_compensates_each_motor_direction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            align, printer = self.build(directory)
+            align._build_config()
+            commands = [call.args[0] for call in
+                        printer.objects['mcu'].add_config_cmd.call_args_list]
+            self.assertIn('zd_up=0', commands[1])
+            self.assertIn('zd_up=1', commands[2])
+
     def test_restored_pin_levels_only_touch_z_motors(self):
         with tempfile.TemporaryDirectory() as directory:
             align, printer = self.build(directory)

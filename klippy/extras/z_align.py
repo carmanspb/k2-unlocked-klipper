@@ -189,6 +189,10 @@ class ZAlign:
     def _build_config(self):
         config_z_align = "config_z_align oid=%d" % (self._oidz,)
         self._main_mcu.add_config_cmd(config_z_align)
+        pins = self.printer.lookup_object("pins")
+        reference_dir = pins.parse_pin(
+            self.config.getsection("stepper_z").get("dir_pin"),
+            can_invert=True)["invert"]
         for stepper_index, endstop_pin in enumerate(self.endstop_pin_z):
             section_name = (
                 "stepper_z"
@@ -207,6 +211,7 @@ class ZAlign:
             if parsed[0]["invert"]:
                 raise self.printer.config_error(
                     "z_align requires non-inverted STEP pins")
+            direction = self.zd_up ^ reference_dir ^ parsed[1]["invert"]
             step_pin, dir_pin, endstop_pin = [pin["pin"] for pin in parsed]
             config_z_align_add = (
                 "config_z_align_add oid=%d z_indx=%d zs_pin=%s zd_pin=%s "
@@ -216,7 +221,7 @@ class ZAlign:
                     stepper_index,
                     step_pin,
                     dir_pin,
-                    self.zd_up,
+                    direction,
                     endstop_pin,
                     self.zes_untrig,
                 )
@@ -229,7 +234,7 @@ class ZAlign:
                 stepper_index,
                 step_pin,
                 dir_pin,
-                self.zd_up,
+                direction,
                 endstop_pin,
                 self.zes_untrig,
             )

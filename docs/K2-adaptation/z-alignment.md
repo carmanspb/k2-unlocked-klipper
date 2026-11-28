@@ -14,6 +14,9 @@ matching step distance and pulse mode, and `motor_control` managing Z and Z1.
 Both optical switches and both motors must be on the main MCU. STEP pins must
 be non-inverted. The default switch pins are PA15 and PA8; the companion
 printer profile must establish their physical polarity and direction.
+`zd_up` describes the physical away-from-switch DIR level for `stepper_z`.
+The secondary motor's level is adjusted for its relative `dir_pin` inversion,
+so opposite DIR polarities do not make the two sides travel against each other.
 
 When G28 requests an unknown Z position, a managed homing session starts the
 MCU bottom-switch routine. Requested X/Y homing can run while it settles.
