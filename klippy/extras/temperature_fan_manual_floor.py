@@ -9,6 +9,7 @@
 # allowing a separate command path, such as M106 P3, to request filtration.
 import logging
 import math
+from .temperature_fan import ControlBangBang
 
 MAX_FAN_TIME = 5.0
 MANUAL_UPDATE_DELAY = 0.100
@@ -50,8 +51,7 @@ class TemperatureFanManualFloor:
     def _handle_ready(self):
         obj_name = "temperature_fan %s" % (self.temperature_fan_name,)
         self.temperature_fan = self.printer.lookup_object(obj_name)
-        control_type = self.temperature_fan.control.get_type()
-        if control_type != "watermark":
+        if not isinstance(self.temperature_fan.control, ControlBangBang):
             raise self.printer.config_error(
                 "%s requires control: watermark on [%s]; change it back to "
                 "watermark or remove [temperature_fan_manual_floor %s]"

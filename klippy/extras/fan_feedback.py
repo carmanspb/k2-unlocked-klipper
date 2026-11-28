@@ -230,10 +230,14 @@ class FanFeedback:
 
             elif is_pause or is_warn:
                 last = self._last_warn_eventtime[label]
-                if last == 0.0 or (eventtime - last) >= self.repeat_warn_secs:
+                printing = is_pause and self._is_printing()
+                pause_needed = (printing
+                                and not self.pause_resume.pause_command_sent)
+                if (pause_needed or last == 0.0
+                        or (eventtime - last) >= self.repeat_warn_secs):
                     self._last_warn_eventtime[label] = eventtime
                     name = self._fan_display_name(label)
-                    if is_pause and self._is_printing():
+                    if printing:
                         self._warn(
                             "STALL on %s for %.0fs — pausing print"
                             % (name, stalled)

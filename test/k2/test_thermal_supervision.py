@@ -11,6 +11,7 @@ from configfile import ConfigWrapper
 from extras import fan_feedback, ptc_power_limiter
 from extras import chamber_heater_circulation_fan as circulation
 from extras import temperature_fan_manual_floor as manual_floor
+from extras import temperature_fan
 from test_managed_homing import EventPrinter
 
 
@@ -72,6 +73,22 @@ class FanFeedbackTests(unittest.TestCase):
         self.feedback._poll(100.)
         self.feedback._poll(1000.)
         self.assertIsNone(self.printer.shutdown)
+
+    def test_idle_warning_does_not_delay_pause_when_print_starts(self):
+        feedback = self.feedback
+        feedback.shutdown_fans.clear()
+        feedback.pause_fans.add('heater_fan chamber_heater_fan')
+        stats = self.printer.objects['print_stats']
+        stats.get_status.return_value = {'state': 'standby'}
+        feedback.pause_resume.pause_command_sent = False
+        self.printer.reactor.register_async_callback = mock.Mock()
+        feedback._poll(100.)
+        feedback._poll(120.)
+        feedback.pause_resume.send_pause_command.assert_not_called()
+        stats.get_status.return_value['state'] = 'printing'
+        feedback._poll(121.)
+        feedback.pause_resume.send_pause_command.assert_called_once()
+        self.printer.reactor.register_async_callback.assert_called_once()
 
     def test_overlapping_policies_are_rejected(self):
         self.options['pause_fans'] = 'heater_fan chamber_heater_fan'
@@ -143,7 +160,8 @@ class ManualFloorTests(unittest.TestCase):
     def setUp(self):
         self.printer = printer = EventPrinter()
         self.fan = fan = mock.Mock()
-        fan.control.get_type.return_value = 'watermark'
+        fan.control = temperature_fan.ControlBangBang(
+            fan, config_for(printer, 'temperature_fan chamber'))
         fan.get_max_speed.return_value = 1.
         fan.min_speed = .1
         fan.target_temp = 35.
@@ -176,3 +194,10 @@ class ManualFloorTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'finite'):
             self.floor.cmd_SET_TEMPERATURE_FAN_MANUAL_SPEED(command)
         self.assertEqual(self.floor.manual_speed, 0.)
+
+    def test_non_watermark_controller_is_rejected(self):
+        self.fan.control = temperature_fan.ControlPID.__new__(
+            temperature_fan.ControlPID)
+        self.printer.config_error = RuntimeError
+        with self.assertRaisesRegex(RuntimeError, 'watermark'):
+            self.floor._handle_ready()
