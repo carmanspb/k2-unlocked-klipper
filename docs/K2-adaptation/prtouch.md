@@ -51,7 +51,12 @@ height. X/Y must already be homed. Failure invalidates the homing state and
 runs coordinated cleanup. Nozzle-contact coordinates, travel and temperatures
 must come from the qualified printer profile.
 
-`PRTOUCH_SCRUB` retains Jacob's contact-based scrub implementation. Its contact
+`PRTOUCH_SCRUB` retains Jacob's contact-based scrub implementation. It requires
+an `[extended_zone_transform]` profile section, loaded during configuration.
+The companion helper routes service travel through the configured X corridor
+before crossing the standard Y boundary; unsafe targets and unsafe extruding
+crossings are rejected. The helper also retains Jacob's service-position,
+mesh/skew-aware travel and temporary cutter-envelope interfaces. Its contact
 thresholds, tab geometry and allowed deflection require physical qualification.
 It must not be invoked by an unqualified update or startup hook.
 

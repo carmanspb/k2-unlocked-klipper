@@ -258,6 +258,10 @@ class PRTouchEndstopWrapper:
 
         # Set by load_config when register_as_probe is true.
         self._printer_probe = None
+        self._extended_zone = None
+        if config.has_section("extended_zone_transform"):
+            self._extended_zone = self.printer.load_object(
+                config, "extended_zone_transform")
 
         self.pres_cs_pins = []
         for i in range(8):
@@ -1106,9 +1110,11 @@ class PRTouchEndstopWrapper:
         toolhead.manual_move([None, None, pos[2] + retract], lift_speed)
 
     def _zone_manual_move(self, coord, speed):
-        self.printer.lookup_object("extended_zone_transform").manual_move(
-            coord, speed
-        )
+        if self._extended_zone is None:
+            raise self.printer.command_error(
+                "PRTOUCH_SCRUB requires [extended_zone_transform]")
+        self._check_operation()
+        self._extended_zone.manual_move(coord, speed)
 
     def _scrub_probe(self, probe_gcmd, hold_ratio=1.0):
         previous = self._pres_hold_ratio
@@ -1176,6 +1182,8 @@ class PRTouchEndstopWrapper:
     )
 
     def cmd_PRTOUCH_SCRUB(self, gcmd):
+        if self._extended_zone is None:
+            raise gcmd.error("PRTOUCH_SCRUB requires [extended_zone_transform]")
         self.gcode.run_script_from_command("HOME_IF_NEEDED AXIS=XYZ")
         toolhead = self.printer.lookup_object("toolhead")
         probe_gcmd = self.gcode.create_gcode_command(

@@ -172,3 +172,11 @@ class PRTouchTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'sample stop'):
             wrapper.cmd_PRTOUCH_HOME(gcmd)
         toolhead.set_position.assert_not_called()
+
+    def test_scrub_requires_configured_service_zone_before_motion(self):
+        gcmd = mock.Mock()
+        gcmd.error = RuntimeError
+        with self.assertRaisesRegex(RuntimeError, 'extended_zone_transform'):
+            self.wrapper.cmd_PRTOUCH_SCRUB(gcmd)
+        self.printer.gcode.run_script_from_command.assert_not_called()
+        self.printer.objects['toolhead'].manual_move.assert_not_called()
