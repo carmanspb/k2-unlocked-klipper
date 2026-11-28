@@ -162,6 +162,35 @@ class CFSAPITests(unittest.TestCase):
             self.api.info()["next_request_id"], next_request["request_id"]
         )
 
+    def test_cancel_or_disconnect_while_waiting_for_mutex_never_executes(self):
+        for disconnect in (False, True):
+            request = self.request()
+            self.api.submit(request)
+            original_enter = self.mutex.__enter__
+
+            def acquire_after_yield():
+                original_enter()
+                if disconnect:
+                    self.api._connection_lost()
+                else:
+                    self.api.cancel(
+                        dict(api_version=1, request_id=request["request_id"])
+                    )
+
+            with mock.patch.object(
+                Mutex, "__enter__", side_effect=acquire_after_yield
+            ):
+                self.callbacks.pop()(100.0)
+            result = self.api.submit(request)["operation"]
+            self.assertEqual(
+                result["state"], "failed" if disconnect else "cancelled"
+            )
+            self.assertTrue(result["terminal"])
+            self.assertFalse(result["started"])
+            self.assertIsNone(result["progress"])
+            self.assertIsNone(self.api.active)
+            self.engine.select_slot.assert_not_called()
+
     def test_context_is_revalidated_before_execution(self):
         request = self.request()
         self.api.submit(request)

@@ -320,6 +320,9 @@ class CFSAPI:
             return
         try:
             with self.gcode.get_mutex():
+                # Acquiring the reactor mutex can yield to cancel/disconnect.
+                if record["state"] != "accepted":
+                    return
                 self._context(record)
                 self._available()
                 record.update(state="running", started=True)
