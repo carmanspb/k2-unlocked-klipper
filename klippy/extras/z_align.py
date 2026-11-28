@@ -39,6 +39,7 @@
 # travel allowed past the switch (at most MAX_PAST_SWITCH).
 #
 import json
+from contextlib import ExitStack
 import logging
 import math
 import os
@@ -134,6 +135,15 @@ class ZAlign:
         self._main_mcu = mcu.get_printer_mcu(self.printer, "mcu")
         self._oidz = self._main_mcu.create_oid()
         self._main_mcu.register_config_callback(self._build_config)
+        self._safety_endstop = None
+        safety_pin = config.get("safety_endstop_pin", None)
+        if safety_pin is not None:
+            if safety_pin.startswith("prtouch:"):
+                self.printer.load_object(config, "prtouch")
+            self._safety_endstop = self.printer.lookup_object("pins").setup_pin(
+                "endstop", safety_pin)
+            self.printer.register_event_handler(
+                "klippy:mcu_identify", self._attach_safety_steppers)
         self._step_distance = None
         self._z_align_status = {}
         self._status_subscription = None
@@ -293,7 +303,29 @@ class ZAlign:
         )
         return 1 if both_edges else 2
 
+    def _attach_safety_steppers(self):
+        toolhead = self.printer.lookup_object("toolhead")
+        endstop = self._safety_endstop
+        for stepper in toolhead.get_kinematics().get_steppers():
+            if stepper.is_active_axis("z"):
+                if stepper not in endstop.get_steppers():
+                    endstop.add_stepper(stepper)
+
+    def _check_monitor_support(self):
+        if getattr(self, "_safety_endstop", None) is not None:
+            return
+        from .probe import HomingViaProbeHelper
+        endstops = self._toolhead.get_kinematics().rails[2].get_endstops()
+        if any(isinstance(endstop, HomingViaProbeHelper)
+               for endstop, name in endstops):
+            pprobe = self.printer.lookup_object("probe")
+            if not callable(getattr(pprobe, "start_endstop_monitoring", None)):
+                raise self.printer.config_error(
+                    "z_align needs a probe with endstop monitoring or an "
+                    "explicit safety_endstop_pin")
+
     def _handle_ready(self):
+        self._check_monitor_support()
         self._toggles_per_step = self._read_toggles_per_step()
         try:
             self._install_tilt_learning()
@@ -684,14 +716,29 @@ class ZAlign:
             ))
         manager._schedule_sequence(sequence)
 
-    def _get_z_home_endstops(self):
+    def _get_z_home_endstops(self, cleanup):
+        if getattr(self, "_safety_endstop", None) is not None:
+            return [(self._safety_endstop, "z_safety")]
         kin = self._toolhead.get_kinematics()
         rails = getattr(kin, "rails", None)
         if rails is None or len(rails) < 3:
             raise self.printer.command_error(
                 "Z prep requires Z rail endstops for safety-monitored rise"
             )
-        return rails[2].get_endstops()
+        endstops = rails[2].get_endstops()
+        from .probe import HomingViaProbeHelper
+        if any(isinstance(endstop, HomingViaProbeHelper)
+               for endstop, name in endstops):
+            pprobe = self.printer.lookup_object("probe")
+            monitor = getattr(pprobe, "start_endstop_monitoring", None)
+            if monitor is None:
+                raise self.printer.command_error(
+                    "The configured probe must support endstop monitoring "
+                    "for a safety-monitored Z rise")
+            gcmd = self.gcode.create_gcode_command("Z_ALIGN_RISE", "", {})
+            endstop = cleanup.enter_context(monitor(gcmd))
+            return [(endstop, "probe")]
+        return endstops
 
     def _get_z_limit_snapshot(self):
         kin = self._toolhead.get_kinematics()
@@ -983,6 +1030,7 @@ class ZAlign:
             raise self.printer.command_error("Invalid targeted Z rise")
         run_startup_prime = self._consume_startup_rise_prime()
         z_limit_snapshot = None
+        monitor_cleanup = ExitStack()
         try:
             self._state = "blocking_rise"
             self._toolhead.get_last_move_time()
@@ -990,7 +1038,7 @@ class ZAlign:
             from .homing import HomingMove
 
             if monitored:
-                endstops = self._get_z_home_endstops()
+                endstops = self._get_z_home_endstops(monitor_cleanup)
             else:
                 kin = self._toolhead.get_kinematics()
                 z_steppers = [
@@ -1085,11 +1133,9 @@ class ZAlign:
             raise
         finally:
             try:
+                monitor_cleanup.close()
+            finally:
                 self._restore_z_limits(z_limit_snapshot)
-            except Exception:
-                _klog(
-                    "failed to restore Z rise limits", level=logging.exception
-                )
 
     def perform_unmonitored_rise(self):
         """Rise through the null-endstop reference-frame path."""

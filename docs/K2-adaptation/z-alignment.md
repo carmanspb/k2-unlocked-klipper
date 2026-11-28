@@ -24,6 +24,13 @@ rehoming directly. XY travel, probe selection and nozzle cleaning remain with
 the existing printer workflows; this module does not replace mixed
 Cartographer/PRTouch behavior.
 
+For an upstream virtual probe, the rise uses `start_endstop_monitoring()` to
+activate and stow the physical probe around bounded travel. A third-party
+probe can implement that interface. Alternatively, `safety_endstop_pin` selects
+an independent physical monitor, such as `prtouch:z_virtual_endstop` when
+PRTouch is configured separately from the primary probe. Unsupported virtual
+probe combinations are rejected at startup before bottom alignment.
+
 The MCU owns Z pulses during bottom alignment. Ordinary Z movement must not
 run concurrently. `start_prepare()` requires an active managed session,
 verified motor readiness and completed prior motion. It invalidates logical Z

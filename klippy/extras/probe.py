@@ -4,6 +4,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging
+from contextlib import contextmanager
 import pins
 from . import manual_probe
 
@@ -629,6 +630,20 @@ class PrinterProbe:
         return self.cmd_helper.get_status(eventtime)
     def start_probe_session(self, gcmd):
         return self.probe_session.start_probe_session(gcmd)
+    @contextmanager
+    def start_endstop_monitoring(self, gcmd):
+        # Monitor bounded travel with the same deployment and stowing lifecycle
+        # as a probe session, without forcing a descent to the probe minimum.
+        session = self.mcu_probe.start_probe_session(gcmd)
+        try:
+            self.mcu_probe._probe_prepare()
+            try:
+                yield self.mcu_probe.mcu_endstop
+            finally:
+                self.mcu_probe._probe_finish()
+        finally:
+            session.end_probe_session()
+
 
 def load_config(config):
     return PrinterProbe(config)

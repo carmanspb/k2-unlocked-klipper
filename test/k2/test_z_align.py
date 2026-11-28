@@ -2,13 +2,14 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import sys
 import configparser
+from contextlib import ExitStack
 import tempfile
 from pathlib import Path
 from unittest import mock
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'klippy'))
-from extras import z_align
+from extras import z_align, probe
 from configfile import ConfigWrapper
 from pins import PrinterPins
 from test_motor_control import Printer, Reactor
@@ -213,7 +214,7 @@ class ZRiseTests(unittest.TestCase):
         align._homing_session_aborted = lambda: False
         align._z_protection_active = lambda: False
         align._consume_startup_rise_prime = lambda: False
-        align._get_z_home_endstops = lambda: []
+        align._get_z_home_endstops = lambda cleanup: []
         align._record_bottom_anchor = mock.Mock()
         align._apply_tilt_bias = lambda: False
         align._state = 'prepared'
@@ -248,3 +249,36 @@ class ZRiseTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'Invalid targeted'):
                     self.align.perform_blocking_rise(target_z=target)
             move.assert_not_called()
+
+
+class VirtualProbeMonitoringTests(unittest.TestCase):
+    def test_virtual_probe_uses_physical_monitor_and_cleans_up(self):
+        printer = Printer()
+        align = z_align.ZAlign.__new__(z_align.ZAlign)
+        align.printer = printer
+        align.gcode = printer.gcode
+        align._toolhead = printer.objects['toolhead']
+        rail = mock.Mock()
+        virtual = probe.HomingViaProbeHelper.__new__(probe.HomingViaProbeHelper)
+        rail.get_endstops.return_value = [(virtual, 'z')]
+        align._toolhead.get_kinematics().rails = [None, None, rail]
+        pprobe = probe.PrinterProbe.__new__(probe.PrinterProbe)
+        pprobe.mcu_probe = mock.Mock()
+        printer.objects['probe'] = pprobe
+        hardware_session = pprobe.mcu_probe.start_probe_session.return_value
+        with ExitStack() as cleanup:
+            endstops = align._get_z_home_endstops(cleanup)
+            self.assertEqual(endstops,
+                             [(pprobe.mcu_probe.mcu_endstop, 'probe')])
+            pprobe.mcu_probe._probe_prepare.assert_called_once()
+            pprobe.mcu_probe._probe_finish.assert_not_called()
+        pprobe.mcu_probe._probe_finish.assert_called_once()
+        hardware_session.end_probe_session.assert_called_once()
+
+    def test_independent_safety_endstop_preserves_primary_probe(self):
+        align = z_align.ZAlign.__new__(z_align.ZAlign)
+        align._safety_endstop = mock.Mock()
+        with ExitStack() as cleanup:
+            self.assertEqual(align._get_z_home_endstops(cleanup),
+                             [(align._safety_endstop, 'z_safety')])
+        align._check_monitor_support()
