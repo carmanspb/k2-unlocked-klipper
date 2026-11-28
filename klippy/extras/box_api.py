@@ -295,6 +295,7 @@ class CFSAPI:
         operation = self.box.change_engine.operation
         if (
             record["started"]
+            and record["request"]["operation"] in ("load", "unload")
             and operation is not None
             and operation is not record["native_before"]
         ):
@@ -515,6 +516,7 @@ class CFSAPI:
         if (
             not record["terminal"]
             and record["started"]
+            and record["request"]["operation"] in ("load", "unload")
             and operation is not None
             and operation is not record["native_before"]
         ):

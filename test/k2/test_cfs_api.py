@@ -485,6 +485,22 @@ class CFSAPITests(unittest.TestCase):
         self.assertEqual(result["state"], "succeeded")
         self.box._force_rfid_results.assert_called_once()
 
+    def test_rfid_metadata_never_claims_unrelated_native_motion_progress(self):
+        self.prepare_rfid(asynchronous=True)
+        request = self.request("rfid_refresh")
+        self.run_request(request)
+        self.engine.operation = SimpleNamespace(
+            state="running",
+            status=lambda time: dict(kind="unload", step="cutting"),
+        )
+        result = self.api.submit(request)["operation"]
+        self.assertEqual(result["state"], "resolving_metadata")
+        self.assertIsNone(result["progress"])
+        self.resolved(0, "applied")
+        result = self.api.submit(request)["operation"]
+        self.assertEqual(result["state"], "succeeded")
+        self.assertIsNone(result["progress"])
+
     def test_async_cancel_and_disconnect_ignore_late_metadata(self):
         for disconnect in (False, True):
             self.prepare_rfid(asynchronous=True)

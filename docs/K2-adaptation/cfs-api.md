@@ -86,7 +86,9 @@ Inspect native state and recovery before requesting another action.
 
 Each operation includes `terminal`, `started`, `cancel_requested`,
 `uncertain`, `progress`, `result` and `error`. Native operation progress is
-correlated while that operation is active. Terminal records retain the
+correlated for load/unload while that operation is active. RFID progress
+remains null, including while metadata resolves and unrelated native
+G-code operations can run. Terminal records retain the
 last available progress; a successful native operation can already have
 cleared its progress object. `waiting_for_user` ends this API request but
 may leave native recovery pending. Resume/recovery remains a native user
