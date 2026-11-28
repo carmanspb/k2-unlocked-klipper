@@ -64,7 +64,7 @@ class Printer:
     def register_event_handler(self, event, callback):
         self.handlers[event] = callback
 
-    def send_event(self, event):
+    def send_event(self, event, *args):
         self.events.append(event)
 
     def is_shutdown(self):
@@ -377,7 +377,8 @@ class RequestTests(unittest.TestCase):
         self.assertTrue(self.bus.get_status(0.)["connected"])
         self.bus._handle_disconnect()
         self.bus._ready_timer_handler(0.)
-        self.assertEqual(self.printer.events, ["serial_485:ready"])
+        self.assertEqual(self.printer.events,
+                         ["serial_485:ready", "serial_485:disconnect"])
 
 
 class RealReactorTests(unittest.TestCase):

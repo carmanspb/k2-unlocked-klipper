@@ -393,6 +393,7 @@ class Serial_485_Wrapper:
 
     def _disconnect(self, reason):
         with self._connect_lock:
+            was_connected = self._connected
             _klog("disconnect begin reason=%s", reason)
             self._accept_requests = False
             self._set_ready_timer_async(self.reactor.NEVER)
@@ -424,6 +425,10 @@ class Serial_485_Wrapper:
         if self._reader_thread is reader and (
                 reader is None or not reader.is_alive()):
             self._reader_thread = None
+        if was_connected:
+            self.reactor.register_async_callback(
+                lambda eventtime: self.printer.send_event(
+                    "serial_485:disconnect", reason))
 
     def _ensure_connected(self):
         if not self._connected or self._serial is None:

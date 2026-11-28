@@ -46,7 +46,7 @@ struct stepcompress {
     struct list_head *msg_queue;
     uint32_t oid;
     int32_t queue_step_msgtag, set_next_step_dir_msgtag;
-    int sdir, invert_sdir;
+    int sdir, invert_sdir, last_dir_level;
     // Step+dir+step filter
     uint64_t next_step_clock;
     int next_step_dir;
@@ -322,6 +322,14 @@ stepcompress_get_step_dir(struct stepcompress *sc)
     return sc->next_step_dir;
 }
 
+// Physical DIR level after all generated steps have executed. Track it
+// independently of host direction inversion and clear it on homing stop.
+int __visible
+stepcompress_get_last_dir_level(struct stepcompress *sc)
+{
+    return sc->last_dir_level;
+}
+
 // Determine the "print time" of the last_step_clock
 static void
 calc_last_step_print_time(struct stepcompress *sc)
@@ -418,6 +426,7 @@ set_next_step_dir(struct stepcompress *sc, int sdir)
     if (ret)
         return ret;
     sc->sdir = sdir;
+    sc->last_dir_level = sdir ^ sc->invert_sdir;
     uint32_t msg[3] = {
         sc->set_next_step_dir_msgtag, sc->oid, sdir ^ sc->invert_sdir
     };
@@ -562,6 +571,8 @@ stepcompress_reset(struct stepcompress *sc, uint64_t last_step_clock)
         return ret;
     sc->last_step_clock = last_step_clock;
     sc->sdir = -1;
+    // The homing trigger resets the MCU DIR pin to zero in stepper_stop().
+    sc->last_dir_level = 0;
     calc_last_step_print_time(sc);
     return 0;
 }

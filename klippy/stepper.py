@@ -141,6 +141,10 @@ class MCU_stepper:
         self._step_dist = rotation_dist / self._steps_per_rotation
         self.set_trapq(self._trapq)
         self._set_mcu_position(mcu_pos)
+    def get_last_dir_level(self):
+        # Caller must first flush step generation and await completed motion.
+        ffi_main, ffi_lib = chelper.get_ffi()
+        return ffi_lib.stepcompress_get_last_dir_level(self._stepqueue)
     def get_dir_inverted(self):
         return self._invert_dir, self._orig_invert_dir
     def set_dir_inverted(self, invert_dir):
