@@ -3174,7 +3174,7 @@ class Box:
                 self.gcode.run_script_from_command(
                     "G4 P%d" % self.snap_fan_dwell_ms
                 )
-                self.gcode.run_script_from_command("M83")
+                self.gcode.run_script_from_command("M83\nM221 S100")
                 self.gcode.run_script_from_command(
                     "G1 E-%.1f F%.0f"
                     % (SNAP_RETRACT_MM, self.retract_velocity)
@@ -4857,7 +4857,7 @@ class Box:
                         "SAVE_GCODE_STATE NAME=_box_unload_retract"
                     )
                     saved_gcode = True
-                    self.gcode.run_script_from_command("M83")
+                    self.gcode.run_script_from_command("M83\nM221 S100")
                     retract_toolhead = self.printer.lookup_object("toolhead")
                     self._buffer_retract(driver, "before extruder retract")
                     total = 0.0
@@ -5033,7 +5033,7 @@ class Box:
                 "SAVE_GCODE_STATE NAME=_box_retract_cut"
             )
             try:
-                self.gcode.run_script_from_command("M83")
+                self.gcode.run_script_from_command("M83\nM221 S100")
                 self._set_tracking(
                     driver, address, None, "disable CFS tracking"
                 )

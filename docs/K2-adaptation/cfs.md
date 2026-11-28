@@ -110,3 +110,10 @@ Measure that latency and verify independent stall/stop behavior during loading,
 unloading and RFID reads. Loss of UART communication alone cannot prove an
 already running CFS motor stopped; qualify the firmware watchdog and recovery.
 No CFS hardware, cutter, heater or printer was operated for this port.
+
+Service feed, purge and external-spool extrusion are divided at the active
+extruder's `max_extrude_only_distance`; the upstream 50 mm default is supported.
+Saved service states normalize `M221` to 100 percent so physical filament lengths
+and purge volumes do not inherit a print's flow override. The original multiplier
+is restored with the saved state. Tests use upstream G-code coordinate handling
+and the native extruder move validator for this boundary.

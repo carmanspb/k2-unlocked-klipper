@@ -265,7 +265,9 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertFalse(self.box.hotend_feed_pending(0))
         scripts = [item.args[0] for item in
                    self.printer.gcode.run_script_from_command.call_args_list]
-        self.assertTrue(any(line.startswith('G1 E63.') for line in scripts))
+        self.assertIn('G1 E50.0000 F498.9', scripts)
+        self.assertTrue(any(line.startswith('G1 E13.') for line in scripts))
+        self.assertIn('M83\nM221 S100', scripts)
         self.assertIn('M104 S0', scripts)
 
     def configure_cutter(self):
@@ -409,3 +411,25 @@ class CFSPipelineTests(unittest.TestCase):
                 box.CUT_SAFE_Z - offset, self.box.z_velocity), commands)
             self.assertIn('G0 Z%.3f F%.0f' % (
                 1. - offset, self.box.z_velocity), commands)
+
+    def test_runout_replacement_persists_for_later_logical_tool_selection(self):
+        from extras.box_change import ChangeRequest
+        engine = self.box.change_engine
+        engine.mapping_filename = 'synthetic.gcode'
+        engine.tool_map = {0: 0, 1: 1}
+        engine.active_tool, engine.active_slot = 0, 0
+        request = ChangeRequest(target=2, source=0, target_tool=0,
+                                source_tool=0, flush=False, print_context=True,
+                                runout_recovery=True)
+        engine._commit_print_tool(request)
+        self.assertEqual(engine.tool_map, {0: 2, 1: 1})
+        self.assertEqual(engine.mapping_checkpoint()['map'], {'0': 2, '1': 1})
+        engine.change = mock.Mock(return_value=True)
+        command = mock.Mock()
+        command.get_int.return_value = 1
+        engine.select_tool(command, 0)
+        engine.change.assert_called_once_with(command, 2, True, logical_tool=0)
+        request.runout_recovery = False
+        request.target = 3
+        engine._commit_print_tool(request)
+        self.assertEqual(engine.tool_map, {0: 2, 1: 1})

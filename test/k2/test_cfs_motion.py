@@ -33,3 +33,60 @@ class ServiceMotionTests(unittest.TestCase):
             with saved_motion(self.printer, self.printer.gcode, 'test_service'):
                 raise ValueError('original operation error')
         self.assertIn('restore service motion', self.printer.shutdown)
+
+    def test_service_extrusion_uses_native_limits_and_restores_flow(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from extras.box_change import BoxChangeEngine
+        from extras.gcode_move import GCodeMove
+        from gcode import GCodeCommand
+        from kinematics.extruder import PrinterExtruder
+
+        for flow in (.5, 1.5):
+            native = GCodeMove.__new__(GCodeMove)
+            native.last_position = [0.] * 4
+            native.base_position = [0.] * 4
+            native.homing_position = [0.] * 4
+            native.absolute_coord = native.allow_absolute_extrude = True
+            native.extrude_factor = flow
+            native.speed_factor, native.speed = 1. / 60., 25.
+            native.saved_states = {}
+            native.axis_map = dict(zip('XYZE', range(4)))
+            extruder = PrinterExtruder.__new__(PrinterExtruder)
+            extruder.printer = self.printer
+            extruder.heater = SimpleNamespace(can_extrude=True)
+            extruder.max_e_dist = 50.
+            extruder.max_e_velocity, extruder.max_e_accel = 100., 1000.
+            self.printer.objects['extruder'] = extruder
+            physical = []
+
+            def move(position, speed):
+                delta = position[3] - sum(physical)
+                candidate = SimpleNamespace(
+                    axes_d=[0., 0., 0., delta], axes_r=[0., 0., 0., 1.],
+                    limit_speed=lambda *args: None)
+                extruder.check_move(candidate, 3)
+                physical.append(delta)
+
+            native.move_with_transform = move
+            gcode = self.printer.gcode
+
+            def script(text):
+                for line in text.splitlines():
+                    words = line.split()
+                    command = words[0]
+                    params = dict(word.split('=', 1) if '=' in word
+                                  else (word[0], word[1:])
+                                  for word in words[1:])
+                    gcmd = GCodeCommand(gcode, command, line, params, False)
+                    getattr(native, 'cmd_' + command)(gcmd)
+
+            gcode.run_script_from_command.side_effect = script
+            engine = BoxChangeEngine.__new__(BoxChangeEngine)
+            engine.printer, engine.gcode = self.printer, gcode
+            engine.box = SimpleNamespace(fault_generation=0)
+            engine._check_abort = mock.Mock()
+            engine._relative_extrude('test_flow', 125., 1200.)
+            self.assertEqual(physical, [50., 50., 25.])
+            self.assertEqual(native.extrude_factor, flow)
+            self.assertTrue(native.allow_absolute_extrude)
