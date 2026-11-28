@@ -4,6 +4,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging, math
+from .k2_homing import ManagedHomingMixin
 
 HOMING_START_DELAY = 0.001
 ENDSTOP_SAMPLE_TIME = .000015
@@ -50,6 +51,17 @@ class HomingMove:
             toolhead = printer.lookup_object('toolhead')
         self.toolhead = toolhead
         self.stepper_positions = []
+        self.force_stop_requested = False
+        self.force_stop_reason = None
+        self.drip_completion = None
+        self._end_event_sent = False
+        self.trigger_times = {}
+        self.triggered_endstops = ()
+    def request_external_force_stop(self, reason=None, immediate=False):
+        self.force_stop_requested = True
+        self.force_stop_reason = reason or "Homing aborted"
+        if self.drip_completion is not None:
+            self.drip_completion.complete(1)
     def get_mcu_endstops(self):
         return [es for es, name in self.endstops]
     def _calc_endstop_rate(self, mcu_endstop, movepos, speed):
@@ -76,8 +88,27 @@ class HomingMove:
                 for cp, tp in zip(cpos, thpos[:3])] + thpos[3:]
     def homing_move(self, movepos, speed, probe_pos=False,
                     triggered=True, check_triggered=True):
+        phoming = self.printer.lookup_object('homing')
+        phoming._set_active_hmove(self)
+        try:
+            result = self._homing_move(movepos, speed, probe_pos,
+                                       triggered, check_triggered)
+        finally:
+            self.drip_completion = None
+            try:
+                if not self._end_event_sent:
+                    self.printer.send_event('homing:homing_move_end', self)
+            finally:
+                phoming._clear_active_hmove(self)
+        if self.force_stop_requested:
+            raise self.printer.command_error(self.force_stop_reason)
+        return result
+    def _homing_move(self, movepos, speed, probe_pos=False,
+                     triggered=True, check_triggered=True):
         # Notify start of homing/probing move
         self.printer.send_event("homing:homing_move_begin", self)
+        if self.force_stop_requested:
+            raise self.printer.command_error(self.force_stop_reason)
         # Note start location
         self.toolhead.flush_step_generation()
         kin = self.toolhead.get_kinematics()
@@ -89,13 +120,26 @@ class HomingMove:
         # Start endstop checking
         print_time = self.toolhead.get_last_move_time()
         endstop_triggers = []
-        for mcu_endstop, name in self.endstops:
-            rest_time = self._calc_endstop_rate(mcu_endstop, movepos, speed)
-            wait = mcu_endstop.home_start(print_time, ENDSTOP_SAMPLE_TIME,
-                                          ENDSTOP_SAMPLE_COUNT, rest_time,
-                                          triggered=triggered)
-            endstop_triggers.append(wait)
+        started = []
+        try:
+            for mcu_endstop, name in self.endstops:
+                rest_time = self._calc_endstop_rate(mcu_endstop, movepos, speed)
+                wait = mcu_endstop.home_start(print_time, ENDSTOP_SAMPLE_TIME,
+                                              ENDSTOP_SAMPLE_COUNT, rest_time,
+                                              triggered=triggered)
+                started.append(mcu_endstop)
+                endstop_triggers.append(wait)
+        except Exception:
+            for mcu_endstop in started:
+                try:
+                    mcu_endstop.home_wait(self.toolhead.get_last_move_time())
+                except Exception:
+                    logging.exception("Failed releasing armed endstop")
+            raise
         all_endstop_trigger = multi_complete(self.printer, endstop_triggers)
+        self.drip_completion = all_endstop_trigger
+        if self.force_stop_requested:
+            all_endstop_trigger.complete(1)
         self.toolhead.dwell(HOMING_START_DELAY)
         # Issue move
         error = None
@@ -122,6 +166,10 @@ class HomingMove:
         for sp in self.stepper_positions:
             tt = trigger_times.get(sp.endstop_name, move_end_print_time)
             sp.note_home_end(tt)
+        self.trigger_times = dict(trigger_times)
+        self.triggered_endstops = tuple(sorted(trigger_times))
+        if self.force_stop_requested:
+            raise self.printer.command_error(self.force_stop_reason)
         if probe_pos:
             halt_steps = {sp.stepper_name: sp.halt_pos - sp.start_pos
                           for sp in self.stepper_positions}
@@ -145,6 +193,7 @@ class HomingMove:
             self.toolhead.set_position(haltpos)
         # Signal homing/probing move complete
         try:
+            self._end_event_sent = True
             self.printer.send_event("homing:homing_move_end", self)
         except self.printer.command_error as e:
             if error is None:
@@ -299,9 +348,10 @@ class Homing:
             self._do_home_rails(rails, forcepos, movepos)
         self.printer.send_event("homing:home_axes", self)
 
-class PrinterHoming:
+class PrinterHoming(ManagedHomingMixin):
     def __init__(self, config):
         self.printer = config.get_printer()
+        self._init_k2_homing(config)
         # Register g-code commands
         gcode = self.printer.lookup_object('gcode')
         gcode.register_command('G28', self.cmd_G28)
@@ -336,6 +386,11 @@ class PrinterHoming:
                 "Probe triggered prior to movement")
         return epos
     def cmd_G28(self, gcmd):
+        if self._session_aborted:
+            if (self.is_homing_abort_in_progress()
+                    or self.active_hmove is not None):
+                raise self.printer.command_error("Homing abort cleanup pending")
+            self.end_homing_session()
         # Move to origin
         axes = []
         for pos, axis in enumerate('XYZ'):
@@ -346,14 +401,38 @@ class PrinterHoming:
         homing_state = Homing(self.printer)
         homing_state.set_axes(axes)
         kin = self.printer.lookup_object('toolhead').get_kinematics()
+        motor_control = self.printer.lookup_object('motor_control', None)
+        session_owned = bool(motor_control is not None
+                             and not self._session_active)
         try:
+            if session_owned:
+                self._start_managed_homing_session(
+                    ''.join('XYZ'[axis] for axis in axes))
+            self._check_homing_cancelled()
             kin.home(homing_state)
-        except self.printer.command_error:
+            if self._session_aborted:
+                raise self.printer.command_error(
+                    self.motor_fault_abort_reason or "Homing aborted")
+            if session_owned:
+                self._finish_managed_homing_session()
+        except Exception as exc:
+            if motor_control is not None and self._session_active:
+                try:
+                    self.request_homing_abort(str(exc))
+                except Exception:
+                    self.printer.invoke_shutdown("Homing abort cleanup failed")
             if self.printer.is_shutdown():
                 raise self.printer.command_error(
                     "Homing failed due to printer shutdown")
             self.printer.lookup_object('stepper_enable').motor_off()
             raise
+        finally:
+            if session_owned and self._session_active:
+                try:
+                    self._restore_homing_stall_mode()
+                finally:
+                    if not self._abort_cleanup_pending:
+                        self.end_homing_session()
 
 def load_config(config):
     return PrinterHoming(config)

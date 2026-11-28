@@ -10,6 +10,8 @@ package. Interfaces consume Klipper status through Moonraker.
 
 - [Motor control](motor-control.md): startup, parameters, faults and upstream
   controller compatibility.
+- [Managed homing](homing.md): motor protection modes, coordinated abort and
+  endstop cleanup.
 
 ## Source references
 
