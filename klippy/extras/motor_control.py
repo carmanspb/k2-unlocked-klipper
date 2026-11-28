@@ -3024,6 +3024,21 @@ class MotorPinManager:
             self.reactor.pause(now + remaining)
 
     def set_motor_pin_dir(self):
+        steppers = {
+            stepper.get_name(): stepper
+            for stepper in self.printer.lookup_object("toolhead")
+            .get_kinematics().get_steppers()
+        }
+        # Snapshot before changing any shared pins. The MCU retains its DIR
+        # state across disable/reset_step_clock and toggles on direction change.
+        normal = []
+        for option, _level in self.dir_sequence:
+            axis, kind = option.removeprefix("motor_").rsplit("_", 1)
+            level = 0
+            if kind == "dir":
+                level = steppers["stepper_" + axis].get_last_dir_level()
+            normal.append((option, level))
+        self.normal_sequence = tuple(normal)
         return self._schedule_sequence(self.dir_sequence)
 
     def set_motor_pin_normal(self):

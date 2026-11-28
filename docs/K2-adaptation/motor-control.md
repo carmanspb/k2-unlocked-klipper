@@ -87,3 +87,9 @@ No motor movement, calibration, heating or controller flashing was performed
 for this port. Qualify the exact Plus model/board, MCU command dictionaries,
 motor firmware, address straps, pin polarity and fault latency on hardware.
 Do not treat `motor_ready` as proof of model-wide hardware compatibility.
+
+Address discovery restores each stepper's tracked physical DIR level after
+strapping. The host step compressor retains that level across ordinary clock
+resets and updates it to zero after a homing trigger, matching the MCU's
+`stepper_stop()` behavior. Discovery requires completed motion before reading
+these levels.

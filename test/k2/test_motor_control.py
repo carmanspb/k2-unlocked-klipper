@@ -181,10 +181,19 @@ class Printer:
         self.objects["buttons"] = mock.Mock()
         self.objects["toolhead"] = mock.Mock()
         self.objects["toolhead"].check_busy.return_value = (0., 100., True)
+        self.steppers = {}
+        for axis in ("x", "y", "z", "z1"):
+            stepper = mock.Mock()
+            stepper.get_name.return_value = "stepper_" + axis
+            stepper.get_last_dir_level.return_value = 0
+            self.steppers[axis] = stepper
+        self.objects["toolhead"].get_kinematics().get_steppers.return_value = (
+            list(self.steppers.values()))
         self.objects["stepper_enable"] = mock.Mock()
         self.objects["stepper_enable"].get_status.return_value = {
             "steppers": {"stepper_x": False, "extruder": False}}
         self.objects["pins"] = mock.Mock()
+        self.objects["pins"].setup_pin.side_effect = lambda *a: mock.Mock()
         self.objects["pins"].parse_pin.side_effect = (
             lambda desc, **kw: {"invert": desc.startswith("!")})
         self.objects["mcu"] = mock.Mock()
@@ -321,6 +330,19 @@ class HostTests(unittest.TestCase):
         self.assertIsNone(self.printer.nozzle.response)
         self.assertEqual(self.printer.nozzle.config_commands,
                          ["config_transparent oid=7"])
+
+    def test_discovery_restores_each_cached_direction(self):
+        for levels in ((0, 1, 0, 1), (1, 0, 1, 0)):
+            for axis, level in zip(("x", "y", "z", "z1"), levels):
+                self.printer.steppers[axis].get_last_dir_level.return_value = (
+                    level)
+            self.control.pin_manager.set_motor_pin_dir()
+            self.control.pin_manager.set_motor_pin_normal()
+            for axis, level in zip(("x", "y", "z", "z1"), levels):
+                option = "motor_%s_dir" % axis
+                manager = self.control.pin_manager
+                written = manager.outputs[option].set_digital.call_args.args[1]
+                self.assertEqual(written, level ^ manager._inverted[option])
 
     def test_missing_motor_never_reaches_ready(self):
         self.printer.firmware.missing.add(0x83)
