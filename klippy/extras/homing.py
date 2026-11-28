@@ -91,8 +91,8 @@ class HomingMove:
         phoming = self.printer.lookup_object('homing')
         phoming._set_active_hmove(self)
         try:
-            return self._homing_move(movepos, speed, probe_pos,
-                                     triggered, check_triggered)
+            result = self._homing_move(movepos, speed, probe_pos,
+                                       triggered, check_triggered)
         finally:
             self.drip_completion = None
             try:
@@ -100,6 +100,9 @@ class HomingMove:
                     self.printer.send_event('homing:homing_move_end', self)
             finally:
                 phoming._clear_active_hmove(self)
+        if self.force_stop_requested:
+            raise self.printer.command_error(self.force_stop_reason)
+        return result
     def _homing_move(self, movepos, speed, probe_pos=False,
                      triggered=True, check_triggered=True):
         # Notify start of homing/probing move

@@ -297,3 +297,16 @@ class CancellationTests(unittest.TestCase):
             endstop.home_wait.assert_called_once()
         self.assertEqual([item['reason'] for item in results],
                          ['stop 0', 'stop 1'])
+
+    def test_abort_during_move_end_handler_propagates_to_caller(self):
+        move, endstop = self.make_move()
+
+        def move_end(hmove):
+            self.phoming.request_homing_abort("move-end stop")
+
+        self.printer.register_event_handler('homing:homing_move_end', move_end)
+        with self.assertRaisesRegex(RuntimeError, "move-end stop"):
+            move.homing_move([1., 0., 0., 0.], 1.)
+        endstop.home_wait.assert_called_once()
+        self.assertIsNone(self.phoming.active_hmove)
+        self.printer.objects['stepper_enable'].motor_off.assert_called()
