@@ -3,8 +3,8 @@
 K2 Unlocked keeps Klipper hardware protocols and operation state in this
 repository. Printer profiles, calibration defaults and reusable G-code macros
 belong in [k2-unlocked-config](https://github.com/carmanspb/k2-unlocked-config).
-OS services, UART permissions and runtime dependencies belong in the platform
-package. Interfaces consume Klipper status through Moonraker.
+The K2 extensions require Python 3.10 or newer. OS services, UART
+permissions and runtime dependencies belong in the platform package. Interfaces consume Klipper status through Moonraker.
 
 ## Components
 

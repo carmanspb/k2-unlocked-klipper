@@ -31,8 +31,10 @@ git diff --check
 At the integration-compatibility snapshot, all 191 focused tests passed on
 Python 3.10 and Python 3.14. All 38 upstream host test files also passed using
 `scripts/test_klippy.py` and MCU dictionaries from upstream commit
-`7558e8c2f6f3f2ca4b5ff1ddd85d2b82f0c3881d`. These host cases protect upstream
-behavior; they do not contain the stock K2 firmware dictionaries. Import checks
+`7558e8c2f6f3f2ca4b5ff1ddd85d2b82f0c3881d`. The Python 3.10 test environment used CFFI 1.15.1; the Python 3.14
+environment used newer compatible dependencies. These runs do not establish
+compatibility with the vendor Python environment. These host cases protect
+upstream behavior; they do not contain the stock K2 firmware dictionaries. Import checks
 do not establish full printer startup. GitHub Actions has not supplied a run for
 this fork, so these are local validation results.
 
