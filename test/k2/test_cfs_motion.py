@@ -75,6 +75,11 @@ class ServiceMotionTests(unittest.TestCase):
                 for line in text.splitlines():
                     words = line.split()
                     command = words[0]
+                    if command == 'SET_VELOCITY_LIMIT':
+                        continue
+                    if command == '_RETRACT_WIPE':
+                        native.extrude_factor = 1.
+                        raise RuntimeError('cleaning failed')
                     params = dict(word.split('=', 1) if '=' in word
                                   else (word[0], word[1:])
                                   for word in words[1:])
@@ -88,5 +93,9 @@ class ServiceMotionTests(unittest.TestCase):
             engine._check_abort = mock.Mock()
             engine._relative_extrude('test_flow', 125., 1200.)
             self.assertEqual(physical, [50., 50., 25.])
+            self.assertEqual(native.extrude_factor, flow)
+            self.assertTrue(native.allow_absolute_extrude)
+
+            self.assertFalse(engine._runout_retract_wipe())
             self.assertEqual(native.extrude_factor, flow)
             self.assertTrue(native.allow_absolute_extrude)
