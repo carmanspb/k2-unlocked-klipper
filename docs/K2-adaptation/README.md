@@ -113,3 +113,6 @@ reference frames and controller requirements.
 
 See [PRTouch compatibility](prtouch.md) for nozzle-controller arming,
 upstream probe sessions and secondary-probe ownership.
+
+See [Thermal and fan supervision](thermal-supervision.md) for tachometer
+policies, circulation, manual ventilation and PTC power limits.
