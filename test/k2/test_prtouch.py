@@ -1,0 +1,174 @@
+# K2 PRTouch protocol and upstream probe API regression tests.
+# This file may be distributed under the terms of the GNU GPLv3 license.
+import configparser
+from pathlib import Path
+import sys
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'klippy'))
+from configfile import ConfigWrapper
+from pins import PrinterPins
+from extras import prtouch, homing
+from test_managed_homing import EventPrinter
+
+
+class PRTouchTests(unittest.TestCase):
+    def setUp(self):
+        self.build()
+
+    def build(self, primary=False):
+        self.printer = printer = EventPrinter()
+        printer.config_error = RuntimeError
+        parser = configparser.RawConfigParser()
+        parser.read_dict({
+            'prtouch': {'register_as_probe': str(primary)},
+            'printer': {'kinematics': 'corexy'},
+            'stepper_z': {'position_min': '-2.', 'position_max': '350.'}})
+        self.config = ConfigWrapper(printer, parser, {}, 'prtouch')
+        ppins = printer.objects['pins'] = PrinterPins()
+        self.main = printer.objects['mcu'] = mock.Mock()
+        self.nozzle = printer.objects['mcu nozzle_mcu'] = mock.Mock()
+        ppins.register_chip('mcu', self.main)
+        ppins.register_chip('nozzle_mcu', self.nozzle)
+        self.main.create_oid.return_value = 7
+        self.nozzle.create_oid.return_value = 8
+        for i, stepper in enumerate(printer.steppers.values(), 1):
+            stepper.get_oid.return_value = i
+            stepper.get_mcu.return_value = self.main
+        self.main.get_constant_float.return_value = 1000000.
+        self.nozzle.get_constant_float.return_value = 1000000.
+        printer.objects["toolhead"].get_position.return_value = [1., 2., 3., 0.]
+        self.wrapper = prtouch.load_config(self.config)
+
+    def test_upstream_ack_subscriptions_and_configuration(self):
+        wrapper = self.wrapper
+        wrapper._build_step_config()
+        wrapper._build_pres_config()
+        for mcu, oid in ((self.main, 7), (self.nozzle, 8)):
+            args = mcu.register_serial_response.call_args.args
+            self.assertEqual(args[1:], (
+                'ack_prtouch oid=%c err=%c expar0=%u expar1=%u', oid))
+        self.assertEqual(wrapper._step_acq_tick, 781)
+        self.assertEqual(wrapper._pres_acq_tick, 781)
+        self.assertIn('prtouch', self.printer.objects['pins'].chips)
+        self.assertNotIn('probe', self.printer.objects['pins'].chips)
+
+    def test_primary_probe_uses_upstream_session_interface(self):
+        self.build(primary=True)
+        wrapper = self.wrapper
+        pprobe = self.printer.objects['probe']
+        self.assertIs(pprobe.mcu_probe, wrapper)
+        self.assertIs(wrapper._printer_probe, pprobe)
+        self.assertIs(self.printer.objects['pins'].chips['probe'], wrapper)
+        self.assertTrue(callable(pprobe.start_probe_session))
+        self.assertTrue(callable(pprobe.start_endstop_monitoring))
+
+    def test_ack_error_and_timeout_prevent_arming(self):
+        wrapper = self.wrapper
+        wrapper._ack_by_source_oid[('step', 7)] = {
+            'oid': 7, 'err': 1, 'expar0': 0, 'expar1': 0}
+        with self.assertRaisesRegex(RuntimeError, 'failed'):
+            wrapper._await_ack_ok('step', 7, 'start', 0)
+        with self.assertRaisesRegex(RuntimeError, 'timeout'):
+            wrapper._await_ack_ok('step', 7, 'start', 0)
+        self.assertFalse(wrapper._armed)
+
+    def test_home_start_requires_verified_arm(self):
+        with self.assertRaisesRegex(RuntimeError, 'not armed'):
+            self.wrapper.home_start(1., .001, 4, .01)
+        self.main.setup_pin.return_value.home_start.assert_not_called()
+
+    def test_shutdown_rejects_protocol_commands(self):
+        self.printer.shutdown = 'stopped'
+        command = mock.Mock()
+        with self.assertRaisesRegex(RuntimeError, 'after shutdown'):
+            self.wrapper._run_checked('step', command, [7], 7, 'start', 0)
+        command.send.assert_not_called()
+
+    def test_delta_frame_decoder_rejects_truncation(self):
+        self.assertEqual(prtouch._decode_prtouch_frame(
+            bytes((3, 0, 10, 255, 2)), True), [10, 9, 11])
+        for data in (bytes((4,)), bytes((2, 0, 10))):
+            with self.assertRaises(ValueError):
+                prtouch._decode_prtouch_frame(data, True)
+
+    def test_both_controller_acks_are_required_before_arm(self):
+        wrapper = self.wrapper
+        wrapper._build_step_config()
+        wrapper._build_pres_config()
+        wrapper._disarm = mock.Mock()
+        wrapper._query_swap_triggered = lambda: False
+        wrapper.start_step_cmd = mock.Mock()
+        wrapper.start_pres_cmd = mock.Mock()
+        wrapper.start_step_cmd.send.side_effect = lambda values: (
+            wrapper._handle_ack('step', {
+                'oid': 7, 'err': 0, 'expar0': 0, 'expar1': 0}))
+        wrapper.start_pres_cmd.send.side_effect = lambda values: (
+            wrapper._handle_ack('pres', {
+                'oid': 8, 'err': 1, 'expar0': 0x40, 'expar1': 0}))
+        with self.assertRaisesRegex(RuntimeError, 'ack err=1'):
+            wrapper._arm()
+        self.assertFalse(wrapper._armed)
+        wrapper._disarm.assert_called_with(swallow=True)
+        wrapper.start_pres_cmd.send.side_effect = lambda values: (
+            wrapper._handle_ack('pres', {
+                'oid': 8, 'err': 0, 'expar0': 0x40, 'expar1': 0}))
+        wrapper._arm()
+        self.assertTrue(wrapper._armed)
+
+    def test_upstream_probe_session_returns_probe_results(self):
+        wrapper = self.wrapper
+        pprobe = prtouch._PRTouchPrinterProbe(self.config, wrapper)
+        wrapper._printer_probe = pprobe
+        wrapper.probing_move = mock.Mock(return_value=[1., 2., .5, 0.])
+        wrapper.multi_probe_end = mock.Mock()
+        gcmd = mock.Mock()
+        gcmd.get_float.side_effect = lambda name, default, **kw: default
+        session = prtouch._PRTouchHardwareSession(
+            wrapper, pprobe.probe_offsets, pprobe.param_helper)
+        session.run_probe(gcmd)
+        result = session.pull_probed_results()[0]
+        self.assertEqual((result.test_x, result.test_y, result.test_z),
+                         (1., 2., .5))
+        self.assertEqual(result.bed_z, .5)
+        session.end_probe_session()
+        wrapper.multi_probe_end.assert_called_once()
+        gcmd.get_int.side_effect = lambda name, default, **kw: default
+        gcmd.get.side_effect = lambda name, default=None: default
+        self.printer.objects['toolhead'].get_status.return_value = {
+            'homed_axes': 'xyz'}
+        averaged = pprobe.start_probe_session(gcmd)
+        try:
+            averaged.run_probe(gcmd)
+            self.assertEqual(averaged.pull_probed_results()[0].test_z, .5)
+        finally:
+            averaged.end_probe_session()
+        with pprobe.start_endstop_monitoring(gcmd) as endstop:
+            self.assertIs(endstop, wrapper)
+
+    def test_unknown_z_cannot_be_seeded_with_an_assumed_height(self):
+        toolhead = self.printer.objects['toolhead']
+        toolhead.get_status.return_value = {'homed_axes': 'xy'}
+        with self.assertRaisesRegex(RuntimeError, 'requires known Z'):
+            self.wrapper._seed_z_homed_if_needed(toolhead)
+        toolhead.set_position.assert_not_called()
+
+    def test_abort_after_sampling_prevents_z_frame_rewrite(self):
+        wrapper = self.wrapper
+        phoming = homing.PrinterHoming(self.config)
+        self.printer.objects['homing'] = phoming
+        phoming.begin_homing_session('Z')
+        toolhead = self.printer.objects['toolhead']
+        toolhead.get_status.return_value = {'homed_axes': 'xyz'}
+        gcmd = mock.Mock()
+        gcmd.get_float.side_effect = lambda key, default=None, **kw: default
+
+        def sample(command):
+            phoming.request_homing_abort('sample stop')
+            return 0., [0.], [0.]
+
+        wrapper._multi_sample_probe_z = sample
+        with self.assertRaisesRegex(RuntimeError, 'sample stop'):
+            wrapper.cmd_PRTOUCH_HOME(gcmd)
+        toolhead.set_position.assert_not_called()

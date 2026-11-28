@@ -1,0 +1,73 @@
+# K2 PRTouch compatibility
+
+The nozzle load-cell driver was ported from
+[Jacob10383/kalico at ae3c05e](https://github.com/Jacob10383/kalico/blob/ae3c05e7449bfa6343ae26e9a7fe59dafed14350/klippy/extras/prtouch.py),
+with GPLv3 attribution retained. Grant's
+[protocol definitions](https://github.com/grant0013/K2-OpenKlipper/blob/main/klippy/extras/prtouch_open/mcu_protocol.py)
+provided an additional check of the full upstream response formats.
+
+## Probe ownership
+
+With `register_as_probe: True`, `[prtouch]` owns the `probe` object and
+`probe:z_virtual_endstop`. It implements upstream probe sessions, sample
+averaging and `ProbeResult` values. As a nozzle-contact probe, it avoids applying
+axis-twist correction a second time to its measurements.
+
+With `register_as_probe: False`, the existing primary probe keeps those names.
+The nozzle driver instead provides `prtouch:z_virtual_endstop` and its direct
+commands. A mixed profile can select that pin as `[z_align] safety_endstop_pin`
+without changing the primary probe's workflow. Do not configure two owners for
+`probe`. Profiles and G-code macros belong in k2-unlocked-config.
+
+This port does not add Jacob's Cartographer scan-calibration or axis-twist
+workflow wrappers. Existing mixed Cartographer/PRTouch workflows remain the
+integration point for those operations.
+
+## Controller protocol and arming
+
+The main controller captures step timing; the nozzle controller captures load
+samples and drives the cross-MCU swap signal. Compatible Creality firmware is
+required on both. Unmodified upstream MCU firmware does not provide these
+PRTouch commands.
+
+A touch arms step capture first, then pressure acquisition. Both controllers
+must acknowledge the expected start marker with no error before an endstop
+move can start. Timeout, shutdown, cancellation or an asserted swap signal
+rejects arming. Release is checked after acquisition stops. Z stepper OIDs
+must belong to the swap-input MCU; ADC pins must belong to the pressure MCU.
+
+Upstream response subscriptions retain separate acknowledgment state for each
+source and OID. The wire protocol lacks a transaction ID, so delayed replies
+and controller-specific acknowledgment timing remain hardware qualification
+items. Limited no-trigger retries require successful cleanup and a bounded
+travel distance; they do not turn arbitrary errors into retries.
+
+## Direct operations
+
+`PRTOUCH_HOME` performs bounded multi-sample contact homing in a managed
+homing session, with optional configured thermal-expansion compensation.
+Unknown Z requires bottom-switch alignment; it is never seeded from an assumed
+height. X/Y must already be homed. Failure invalidates the homing state and
+runs coordinated cleanup. Nozzle-contact coordinates, travel and temperatures
+must come from the qualified printer profile.
+
+`PRTOUCH_SCRUB` retains Jacob's contact-based scrub implementation. Its contact
+thresholds, tab geometry and allowed deflection require physical qualification.
+It must not be invoked by an unqualified update or startup hook.
+
+The driver retains pressure diagnostics and packed-frame decoding. Runtime
+calibration, printer identity and measured values are not supplied by the port.
+
+## Validation
+
+Run `python3 -m unittest discover -s test/k2` in the Klipper environment.
+Simulations cover command formats, source-specific acknowledgments, rejected
+arming, controller errors, timeout, shutdown, frame truncation, the upstream
+probe session contract and rejection of assumed unknown-Z coordinates.
+
+Before deployment, verify CS1237 settings, physical swap polarity, actual
+pressure thresholds, both start acknowledgments, endstop termination, release,
+loss of either controller, cancellation during arming, repeatability, thermal
+compensation and scrub behavior. Check the exact profile's existing primary
+probe and mixed workflow after enabling the secondary driver.
+No live contact probing, cleaning, deployment or flashing was performed.

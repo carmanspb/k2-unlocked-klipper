@@ -110,3 +110,6 @@ is outside this port.
 
 See [K2 Plus Z alignment](z-alignment.md) for bottom-switch preparation,
 reference frames and controller requirements.
+
+See [PRTouch compatibility](prtouch.md) for nozzle-controller arming,
+upstream probe sessions and secondary-probe ownership.
