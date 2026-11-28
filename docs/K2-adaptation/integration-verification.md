@@ -28,7 +28,7 @@ python klippy/klippy.py --import-test
 git diff --check
 ```
 
-At the integration-compatibility snapshot, all 178 focused tests passed on
+At the integration-compatibility snapshot, all 180 focused tests passed on
 Python 3.10 and Python 3.14. All 38 upstream host test files also passed using
 `scripts/test_klippy.py` and MCU dictionaries from upstream commit
 `7558e8c2f6f3f2ca4b5ff1ddd85d2b82f0c3881d`. These host cases protect upstream
@@ -37,6 +37,9 @@ do not establish full printer startup. GitHub Actions has not supplied a run for
 this fork, so these are local validation results.
 
 ## Companion contracts
+
+[Companion configuration PR #3](https://github.com/carmanspb/k2-unlocked-config/pull/3)
+provides the reference profile and required helper macros.
 
 The companion profile must load the selected motor axes, correct bottom switches,
 PRTouch, native sensor names, service-zone limits, fan policies and CFS UART.
