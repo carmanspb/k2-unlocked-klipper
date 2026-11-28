@@ -16,7 +16,7 @@ from dataclasses import dataclass
 
 from extras import box_protocol
 from extras.box_gcode import read_metadata
-from extras.motion_limits import service_extrude
+from extras.motion_limits import saved_motion, service_extrude
 
 FILAMENT_AREA = math.pi * (1.75 / 2.0) ** 2
 PURGE_CHUNK_MM = 100.0
@@ -2639,9 +2639,10 @@ class BoxChangeEngine:
         if not can_extrude:
             return False
         try:
-            self.gcode.run_script_from_command(
-                "_RETRACT_WIPE RETRACT=%.1f" % RUNOUT_RETRACT_MM
-            )
+            with saved_motion(self.printer, self.gcode, "_box_runout_wipe"):
+                self.gcode.run_script_from_command(
+                    "_RETRACT_WIPE RETRACT=%.1f" % RUNOUT_RETRACT_MM
+                )
         except Exception:
             self._warn("Unable to retract/wipe before automatic runout swap")
             return False
