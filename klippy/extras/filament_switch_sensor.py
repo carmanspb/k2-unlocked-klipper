@@ -70,6 +70,8 @@ class RunoutHelper:
             # during the event delay time, while an event is running, or
             # when the sensor is disabled
             return
+        event = "filament:insert" if is_filament_present else "filament:runout"
+        self.printer.send_event(event, eventtime, self.name)
         # Determine "printing" status
         now = self.reactor.monotonic()
         idle_timeout = self.printer.lookup_object("idle_timeout")

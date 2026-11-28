@@ -116,3 +116,6 @@ upstream probe sessions and secondary-probe ownership.
 
 See [Thermal and fan supervision](thermal-supervision.md) for tachometer
 policies, circulation, manual ventilation and PTC power limits.
+
+See [CFS integration](cfs.md) for discovery, filament operations, tool changes,
+runout, recovery and required companion profiles.
