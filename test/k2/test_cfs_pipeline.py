@@ -231,7 +231,7 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertEqual(self.box.last_loaded_slot, 0)
         self.assertEqual(self.controller.stages, [0, 4, 5, 6, 6])
 
-    def test_full_load_primes_hotend_and_clears_feed_checkpoint(self):
+    def configure_hotend(self):
         heater = SimpleNamespace(
             can_extrude=True, get_temp=lambda time: (220., 220.),
             get_status=lambda time: {'temperature': 220., 'target': 220.})
@@ -259,6 +259,10 @@ class CFSPipelineTests(unittest.TestCase):
             fan=SimpleNamespace(set_speed_from_command=mock.Mock()))
         command = mock.Mock()
         command.error = RuntimeError
+        return command
+
+    def test_full_load_primes_hotend_and_clears_feed_checkpoint(self):
+        command = self.configure_hotend()
         self.box.change_engine.change(command, 0, flush=True)
         self.assertIsNone(self.box.change_engine.pending)
         self.assertEqual(self.box.hotend_filament()['slot'], 0)
@@ -465,3 +469,44 @@ class CFSPipelineTests(unittest.TestCase):
             self.box.change_engine.change(command, 0)
         self.assertIsNone(self.box.change_engine.pending)
         self.assertIsNone(self.box.change_engine.resume_recovery)
+
+
+    def test_failed_final_load_state_still_requires_hotend_feed_on_retry(self):
+        command = self.configure_hotend()
+        engine = self.box.change_engine
+        engine._print_needs_prime = lambda: False
+        original = self.box.read_live_state
+        fail = [True]
+
+        def state(**kwargs):
+            if self.controller.tracking and fail[0]:
+                fail[0] = False
+                raise box.BoxError('final load state timed out')
+            return original(**kwargs)
+
+        self.box.read_live_state = state
+        with self.assertRaisesRegex(RuntimeError, 'final load state timed out'):
+            engine.change(command, 0, flush=True)
+        self.assertTrue(self.controller.sensor)
+        self.assertTrue(self.controller.tracking)
+        self.assertTrue(self.box.hotend_feed_pending(0))
+        self.assertEqual(engine.pending.last_step, 'load')
+        self.printer.gcode.run_script_from_command.reset_mock()
+        engine.change(command, 0, flush=True)
+        scripts = [call.args[0] for call in
+                   self.printer.gcode.run_script_from_command.call_args_list]
+        self.assertIn('G1 E50.0000 F498.9', scripts)
+        self.assertTrue(any(line.startswith('G1 E13.') for line in scripts))
+        self.assertFalse(self.box.hotend_feed_pending(0))
+        self.assertIsNone(engine.pending)
+
+    def test_sensor_arrival_failure_retains_feed_requirement(self):
+        self.controller.stage6_status = protocol.STATUS_BUFFER_NOT_FULL
+        with self.assertRaises(box.BoxError):
+            self.box.physical_load(0)
+        self.assertTrue(self.controller.sensor)
+        self.assertTrue(self.box.hotend_feed_pending(0))
+        self.controller.stage6_status = 0
+        self.controller.state_status = 0
+        self.assertTrue(self.box.physical_load(0))
+        self.assertTrue(self.box.hotend_feed_pending(0))
