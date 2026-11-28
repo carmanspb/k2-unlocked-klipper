@@ -30,3 +30,17 @@ Hardware qualification must confirm the negotiated protocol, sensor identity,
 axis mapping, sample rate, clock stability and overflow/error counts before
 resonance measurements are accepted. Printer profiles belong in
 `k2-unlocked-config`; no vibration measurement or movement is run by these tests.
+
+## Stock K2 LIS2DW
+
+Stock-protocol LIS2DW uses `[lis2dw_k2]` and
+`accel_chip: lis2dw_k2` in `[resonance_tester]`. Its SPI pins and axis map belong
+in the companion printer profile. `[lis2dw]` retains the upstream modern driver.
+
+The K2 module is ported from Jacob's pinned LIS2DW compatibility shim, with
+Grant's `lis2dw_k2.py` as a protocol cross-check. It uses upstream's complete
+serial response format and batch/query helpers. It retains scheduled starts,
+legacy clock synchronization and signed six-byte sample decoding. FIFO accounting
+includes all six LIS2DW count bits, matching upstream's MCU implementation;
+invalid counts and partial samples fail verification. Startup synchronization
+failure requests a controller stop and clears queued samples.
