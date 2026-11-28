@@ -1,0 +1,592 @@
+# CFS load sequencing against a synthetic controller and printhead sensor.
+# This file may be distributed under the terms of the GNU GPLv3 license.
+from contextlib import nullcontext
+from pathlib import Path
+import struct
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'klippy'))
+from extras import box, box_protocol as protocol
+from extras.serial_485 import build_485_frame
+from gcode import Coord
+import test_cfs_lifecycle as lifecycle
+
+
+class LoadController:
+    def __init__(self):
+        self.stages = []
+        self.tracking_requests = []
+        self.tracking = False
+        self.sensor = False
+        self.path_present = False
+        self.unload_requests = []
+        self.unload_status = 0
+        self.keep_sensor_on_unload = False
+        self.report_arrival = True
+        self.encoder = 0.
+        self.stage6_status = 0
+        self.state_status = 0
+        self.drop_after_unload = False
+        self.bad_after_unload = False
+        self.drop_state = False
+        self.bad_state = False
+        self.on_feed = lambda: None
+
+    def request_session(self):
+        return nullcontext(self)
+
+    def cmd_send_data_with_response(self, request, timeout):
+        address, command, payload = request[0], request[3], request[4:]
+        status, response = 0, b''
+        if command == protocol.CMD_TRACKING:
+            self.tracking = bool(payload[0])
+            self.tracking_requests.append(self.tracking)
+        elif command == protocol.CMD_ENCODER:
+            response = struct.pack('>f', self.encoder)
+        elif command == protocol.CMD_SLOT_MASK:
+            response = b'\x01'
+        elif command == protocol.CMD_BUFFER:
+            response = b'\x01'
+        elif command == protocol.CMD_BOX_STATE:
+            if self.drop_state:
+                return None
+            if self.bad_state:
+                return build_485_frame(address, command, b'',
+                                       header_byte=protocol.STATUS_BAD_CRC)
+            state = protocol.BOX_STATE_PRINT if self.tracking else 0
+            response = bytes((32, 55, 0, state,
+                              int(self.path_present), 1))
+            status = self.state_status
+        elif command == protocol.CMD_LOAD:
+            stage = payload[1]
+            self.stages.append(stage)
+            if stage == 0:
+                response = b'\x01'
+            elif stage == 5:
+                self.encoder += 100.
+                self.sensor = self.report_arrival
+                self.path_present = True
+                self.on_feed()
+                response = struct.pack('>f', self.encoder)
+            elif stage == 6:
+                status = self.stage6_status
+                self.state_status = status
+        elif command == protocol.CMD_UNLOAD:
+            self.unload_requests.append(payload[1])
+            status = self.unload_status
+            if status == 0 and payload[1] == 1:
+                self.path_present = False
+                self.sensor = self.keep_sensor_on_unload
+                self.encoder -= 100.
+                self.drop_state = self.drop_after_unload
+                self.bad_state = self.bad_after_unload
+        else:
+            raise AssertionError('Unexpected synthetic command %02x' % command)
+        return build_485_frame(address, command, response, header_byte=status)
+
+
+class CFSPipelineTests(unittest.TestCase):
+    def setUp(self):
+        lifecycle.CFSLifecycleTests.setUp(self)
+        self.controller = controller = LoadController()
+        self.box.drivers_ready = True
+        self.box.serial = controller
+        self.box.drivers = {1: protocol.BoxDriver(controller, 1)}
+        self.box.box_ids = {1: bytes(range(1, 13))}
+        self.printer.objects['print_stats'] = SimpleNamespace(
+            state='standby', print_start_time=None, info_current_layer=None)
+        self.printer.objects['pause_resume'].is_paused = False
+        self.printer.objects['virtual_sdcard'] = SimpleNamespace(
+            is_active=lambda: False, is_cmd_from_sd=lambda: False)
+        self.printer.objects['filament_switch_sensor filament_sensor'] = (
+            SimpleNamespace(get_status=lambda time: {
+                'filament_detected': controller.sensor},
+                runout_helper=SimpleNamespace(sensor_enabled=True)))
+        self.box.read_live_state = lambda **kw: box.BoxSnapshot(
+            data_ready=True, loaded_slot=(0 if controller.path_present else
+                self.box.external_slot if controller.sensor else -1),
+            filament_detected=controller.sensor, tracking=controller.tracking,
+            status_code=controller.state_status)
+
+    def test_load_verifies_arrival_and_buffer_before_tracking(self):
+        self.assertFalse(self.box.physical_load(0))
+        self.assertEqual(self.controller.stages, [0, 4, 5, 6, 7])
+        self.assertEqual(self.controller.tracking_requests, [False, True])
+        self.assertTrue(self.box.snapshot.tracking)
+        self.assertEqual(self.box.snapshot.loaded_slot, 0)
+
+    def test_buffer_failure_prevents_tracking_and_final_nudge(self):
+        self.controller.stage6_status = protocol.STATUS_BUFFER_NOT_FULL
+        with self.assertRaises(box.BoxError):
+            self.box.physical_load(0)
+        self.assertEqual(self.controller.stages, [0, 4, 5, 6, 6])
+        self.assertEqual(self.controller.tracking_requests, [False])
+
+    def test_missing_printhead_arrival_times_out_without_tracking(self):
+        self.controller.report_arrival = False
+        with self.assertRaisesRegex(box.BoxError, 'timed out'):
+            self.box.physical_load(0)
+        self.assertEqual(self.controller.stages[-1], 6)
+        self.assertNotIn(7, self.controller.stages)
+        self.assertEqual(self.controller.tracking_requests, [False])
+
+    def test_transport_loss_cancels_remaining_load_stages(self):
+        self.controller.on_feed = self.box._disconnect
+        with self.assertRaisesRegex(box.BoxError, 'not ready'):
+            self.box.physical_load(0)
+        self.assertEqual(self.controller.stages, [0, 4, 5, 6])
+        self.assertFalse(self.box.drivers_ready)
+        self.assertEqual(self.controller.tracking_requests, [False])
+
+    def test_unload_requires_sensor_and_path_clear_before_success(self):
+        self.box.physical_load(0)
+        self.box.physical_unload(allow_extruder_retract=False)
+        self.assertEqual(self.controller.unload_requests, [1])
+        self.assertFalse(self.controller.tracking)
+        self.assertEqual(self.box.snapshot.loaded_slot, -1)
+        self.assertFalse(self.box.snapshot.filament_detected)
+
+    def test_unload_refuses_success_with_filament_still_at_printhead(self):
+        self.box.physical_load(0)
+        self.controller.keep_sensor_on_unload = True
+        with self.assertRaisesRegex(box.BoxError, 'still detects filament'):
+            self.box.physical_unload(allow_extruder_retract=False)
+        self.assertEqual(self.controller.unload_requests, [1])
+        self.assertTrue(self.controller.sensor)
+
+    def test_failed_unload_does_not_report_an_empty_path(self):
+        self.box.physical_load(0)
+        self.controller.unload_status = protocol.STATUS_UNLOAD_NO_FILAMENT
+        with self.assertRaises(box.BoxError):
+            self.box.physical_unload(allow_extruder_retract=False)
+        self.assertTrue(self.controller.path_present)
+        self.assertEqual(self.controller.unload_requests, [1])
+
+    def test_real_live_snapshot_verifies_tracking_and_sensor_together(self):
+        self.box.physical_load(0)
+        del self.box.read_live_state
+        snapshot = self.box.read_live_state(include_topology=False)
+        self.assertEqual(snapshot.loaded_slot, 0)
+        self.assertTrue(snapshot.tracking)
+        self.assertTrue(snapshot.filament_detected)
+        self.assertEqual(snapshot.encoder_mm, 100.)
+
+    def test_conflicting_hub_paths_never_become_a_loaded_slot(self):
+        self.box.physical_load(0)
+        del self.box.read_live_state
+        self.box.drivers[2] = protocol.BoxDriver(self.controller, 2)
+        self.box.box_ids[2] = bytes(range(13, 25))
+        with self.assertRaisesRegex(box.BoxError, 'filament'):
+            self.box.read_live_state(include_topology=False)
+        self.assertIsNotNone(self.box.snapshot.conflict)
+        self.assertEqual(self.box.snapshot.loaded_slot, -1)
+
+    def test_box_runout_retains_verified_tail_ownership(self):
+        self.box.physical_load(0)
+        del self.box.read_live_state
+        extruder = self.printer.objects['toolhead'].get_extruder()
+        extruder.find_past_position.return_value = 100.
+        self.controller.state_status = protocol.STATUS_RUNOUT
+        snapshot = self.box.read_live_state(include_topology=False)
+        self.assertTrue(self.box.runout_active)
+        self.assertEqual(self.box.runout_origin, 0)
+        self.assertTrue(snapshot.filament_detected)
+
+    def test_missing_steady_feed_progress_pauses_and_blocks_resume(self):
+        self.box.physical_load(0)
+        del self.box.read_live_state
+        self.printer.objects['print_stats'].state = 'printing'
+        extruder = self.printer.objects['toolhead'].get_extruder()
+        extruder.find_past_position.return_value = 0.
+        snapshot = self.box.read_live_state(include_topology=False)
+        self.box._poll_clog(100., snapshot)
+        extruder.find_past_position.return_value = 100.
+        self.box._poll_clog(101., snapshot)
+        self.assertEqual(self.box.clog_event_count, 1)
+        recovery = self.box.change_engine.resume_recovery
+        self.assertEqual(recovery.target, 0)
+        self.assertTrue(recovery.automatic)
+        self.box.pause_resume.send_pause_command.assert_called_once()
+        command = mock.Mock()
+        command.error = RuntimeError
+        with self.assertRaises(RuntimeError):
+            self.box.change_engine.resume_check(command, retry=False)
+
+    def test_change_retries_from_its_failed_load_checkpoint(self):
+        command = mock.Mock()
+        command.error = RuntimeError
+        engine = self.box.change_engine
+        self.controller.stage6_status = protocol.STATUS_BUFFER_NOT_FULL
+        with self.assertRaisesRegex(RuntimeError, 'Heater off'):
+            engine.change(command, 0, flush=False)
+        pending = engine.pending
+        self.assertEqual(pending.target, 0)
+        self.assertEqual(pending.last_step, 'load')
+        self.controller.stage6_status = 0
+        engine.change(command, 0, flush=False)
+        self.assertIsNone(engine.pending)
+        self.assertEqual(self.box.last_loaded_slot, 0)
+        self.assertEqual(self.controller.stages, [0, 4, 5, 6, 6, 6])
+
+    def configure_hotend(self):
+        heater = SimpleNamespace(
+            can_extrude=True, get_temp=lambda time: (220., 220.),
+            get_status=lambda time: {'temperature': 220., 'target': 220.})
+        self.printer.objects['heaters'] = SimpleNamespace(
+            lookup_heater=lambda name: heater)
+        self.printer.objects['extruder'] = SimpleNamespace(
+            get_heater=lambda: heater)
+        toolhead = self.printer.objects['toolhead']
+        toolhead.get_position.return_value = [133., 378., 5., 0.]
+        toolhead.get_status.return_value = {
+            'homed_axes': 'xyz', 'max_velocity': 300., 'max_accel': 3000.,
+            'minimum_cruise_ratio': .5, 'square_corner_velocity': 5.}
+        self.box.service_zone.service_position.return_value = (
+            [133., 378., 5., 0.])
+        toolhead.get_status.return_value.update({
+            'position': Coord([133., 378., 5., 0.]),
+            'axis_maximum': Coord([350., 380., 350., 0.])})
+        move = self.printer.objects['gcode_move'] = mock.Mock()
+        move.saved_states = {}
+        move.get_status.return_value = {
+            'gcode_position': Coord([133., 378., 5., 0.]),
+            'extrude_factor': 1., 'speed_factor': 1.}
+        self.printer.objects['fan'] = SimpleNamespace(
+            get_status=lambda time: {'speed': .2, 'rpm': 1000.},
+            fan=SimpleNamespace(set_speed_from_command=mock.Mock()))
+        command = mock.Mock()
+        command.error = RuntimeError
+        return command
+
+    def test_full_load_primes_hotend_and_clears_feed_checkpoint(self):
+        command = self.configure_hotend()
+        self.box.change_engine.change(command, 0, flush=True)
+        self.assertIsNone(self.box.change_engine.pending)
+        self.assertEqual(self.box.hotend_filament()['slot'], 0)
+        self.assertFalse(self.box.hotend_feed_pending(0))
+        scripts = [item.args[0] for item in
+                   self.printer.gcode.run_script_from_command.call_args_list]
+        self.assertIn('G1 E50.0000 F498.9', scripts)
+        self.assertTrue(any(line.startswith('G1 E13.') for line in scripts))
+        self.assertIn('M83\nM221 S100', scripts)
+        self.assertIn('M104 S0', scripts)
+
+    def configure_cutter(self):
+        self.box.cut_x = -7.
+        self.box.cut_sensor_state = True
+        self.box.service_zone.widened_x_min.side_effect = (
+            lambda x: nullcontext())
+        self.printer.objects['gcode_move'] = mock.Mock()
+        toolhead = self.printer.objects['toolhead']
+        toolhead.get_position.return_value = [10., 200., 5., 0.]
+        toolhead.get_status.return_value = {
+            'homed_axes': 'xyz', 'max_velocity': 300., 'max_accel': 3000.,
+            'minimum_cruise_ratio': .5, 'square_corner_velocity': 5.}
+        self.printer.objects['extruder'] = SimpleNamespace(
+            get_heater=lambda: SimpleNamespace(
+                get_status=lambda time: {'temperature': 20.}))
+        return toolhead
+
+    def test_cut_uses_service_corridor_and_requires_standby_return(self):
+        self.configure_cutter()
+        self.box.cut_filament(force=True)
+        zone = self.box.service_zone
+        self.assertEqual(zone.service_move.call_args_list, [
+            mock.call(x=10., y=200., velocity=self.box.travel_velocity),
+            mock.call(x=-7., velocity=self.box.cut_velocity),
+            mock.call(x=10., velocity=self.box.travel_velocity)])
+        zone.widened_x_min.assert_called_once_with(-12.)
+
+    def test_stuck_cutter_blocks_completion_after_bounded_retries(self):
+        self.configure_cutter()
+
+        def move(**kwargs):
+            if kwargs.get('x') == self.box.cut_x:
+                self.box.cut_sensor_state = False
+
+        zone = self.box.service_zone
+        zone.service_move.side_effect = move
+        with self.assertRaisesRegex(box.BoxError, 'Cutter did not return'):
+            self.box.cut_filament(force=True)
+        strokes = [call for call in zone.service_move.call_args_list
+                   if call.kwargs.get('x') == -7.]
+        self.assertEqual(len(strokes), 3)
+
+    def test_cut_z_restore_failure_does_not_report_success(self):
+        toolhead = self.configure_cutter()
+        toolhead.get_position.return_value = [10., 200., 1., 0.]
+        self.printer.objects['gcode_move'].get_status.return_value = {
+            'gcode_position': [10., 200., 1., 0.]}
+
+        def command(text):
+            if text.startswith('G0 Z1.'):
+                raise RuntimeError('Z return failed')
+
+        self.printer.gcode.run_script_from_command.side_effect = command
+        with self.assertRaisesRegex(RuntimeError, 'Z return failed'):
+            self.box.cut_filament(force=True)
+
+    def test_unload_ack_without_fresh_state_cannot_verify_empty_path(self):
+        self.box.physical_load(0)
+        del self.box.read_live_state
+        self.controller.drop_after_unload = True
+        with self.assertRaisesRegex(box.BoxError, 'fresh CFS state'):
+            self.box.physical_unload(allow_extruder_retract=False)
+        self.assertEqual(self.box.box_replies, {})
+        self.assertFalse(self.box.snapshot.data_ready)
+        self.assertIsNone(self.box.snapshot.loaded_slot)
+
+    def test_wire_error_state_cannot_verify_unload(self):
+        self.box.physical_load(0)
+        del self.box.read_live_state
+        self.controller.bad_after_unload = True
+        with self.assertRaisesRegex(box.BoxError, 'fresh CFS state'):
+            self.box.physical_unload(allow_extruder_retract=False)
+        self.assertFalse(self.box.snapshot.data_ready)
+        self.assertIsNone(self.box.snapshot.loaded_slot)
+
+    def test_unknown_printhead_sensor_blocks_load_before_stage_commands(self):
+        del self.box.read_live_state
+        sensor = self.printer.objects['filament_switch_sensor filament_sensor']
+        sensor.get_status = mock.Mock(side_effect=RuntimeError('unavailable'))
+        with self.assertRaisesRegex(box.BoxError, 'verify printhead sensor'):
+            self.box.physical_load(0)
+        self.assertEqual(self.controller.stages, [])
+        self.assertEqual(self.controller.tracking_requests, [])
+        self.assertFalse(self.box.snapshot.data_ready)
+
+    def test_offline_loaded_box_uses_retained_owner(self):
+        self.box.path_owner = 0
+        self.box._box_online = lambda address: False
+        self.box.pause_print = mock.Mock()
+        self.printer.objects['print_stats'].state = 'printing'
+        self.box._watch_loaded_box_offline(box.BoxSnapshot(loaded_slot=None))
+        self.box.pause_print.assert_called_once()
+        self.assertIsNotNone(self.box.change_engine.resume_recovery)
+        self.box._watch_loaded_box_offline(box.BoxSnapshot(loaded_slot=None))
+        self.box.pause_print.assert_called_once()
+
+    def test_unload_retry_requires_independent_release_checkpoint(self):
+        from extras.box_change import ChangeRequest
+        engine = self.box.change_engine
+        request = ChangeRequest(target=1, source=0, flush=False,
+                                print_context=False, retracted_source=0,
+                                cut_source=0)
+        live = box.BoxSnapshot(loaded_slot=0, filament_detected=True)
+        engine._remember_hotend_filament = mock.Mock()
+        engine._start_heat_home_and_wait = mock.Mock()
+        engine._cutter_ready = lambda: True
+        engine._move_to_wastebin = mock.Mock()
+        engine._clear_active_spool = mock.Mock()
+        self.box.tail_loaded = lambda snapshot: False
+        calls = []
+
+        def unload(**kwargs):
+            calls.append(kwargs['allow_extruder_retract'])
+            if len(calls) == 1:
+                raise box.BoxError('tracking timeout before release')
+            kwargs['extruder_released']()
+            if len(calls) == 2:
+                raise box.BoxError('path pull timeout after release')
+
+        self.box.physical_unload = unload
+        for message in ('tracking timeout', 'path pull timeout'):
+            with self.assertRaisesRegex(box.BoxError, message):
+                engine._unload_physical(None, request, live,
+                                        self.box.fault_generation)
+        self.assertEqual(request.extruder_released_source, 0)
+        engine._unload_physical(None, request, live, self.box.fault_generation)
+        self.assertEqual(calls, [True, True, False])
+        self.assertEqual(engine._start_heat_home_and_wait.call_count, 2)
+
+
+    def test_cutter_lift_and_return_use_gcode_coordinates(self):
+        for offset in (.5, -.25, 0.):
+            toolhead = self.configure_cutter()
+            toolhead.get_position.return_value = [10., 200., 1., 0.]
+            self.printer.objects['gcode_move'].get_status.return_value = {
+                'gcode_position': [10., 200., 1. - offset, 0.]}
+            self.printer.gcode.run_script_from_command.reset_mock()
+            self.box.cut_filament(force=True)
+            calls = self.printer.gcode.run_script_from_command.call_args_list
+            commands = [call.args[0] for call in calls]
+            self.assertIn('G0 Z%.3f F%.0f' % (
+                box.CUT_SAFE_Z - offset, self.box.z_velocity), commands)
+            self.assertIn('G0 Z%.3f F%.0f' % (
+                1. - offset, self.box.z_velocity), commands)
+
+    def test_runout_replacement_persists_for_later_logical_tool_selection(self):
+        from extras.box_change import ChangeRequest
+        engine = self.box.change_engine
+        engine.mapping_filename = 'synthetic.gcode'
+        engine.tool_map = {0: 0, 1: 1}
+        engine.active_tool, engine.active_slot = 0, 0
+        request = ChangeRequest(target=2, source=0, target_tool=0,
+                                source_tool=0, flush=False, print_context=True,
+                                runout_recovery=True)
+        engine._commit_print_tool(request)
+        self.assertEqual(engine.tool_map, {0: 2, 1: 1})
+        self.assertEqual(engine.mapping_checkpoint()['map'], {'0': 2, '1': 1})
+        engine.change = mock.Mock(return_value=True)
+        command = mock.Mock()
+        command.get_int.return_value = 1
+        engine.select_tool(command, 0)
+        engine.change.assert_called_once_with(command, 2, True, logical_tool=0)
+        request.runout_recovery = False
+        request.target = 3
+        engine._commit_print_tool(request)
+        self.assertEqual(engine.tool_map, {0: 2, 1: 1})
+
+    def test_initial_file_state_failure_preserves_mapping_and_retry(self):
+        engine = self.box.change_engine
+        engine.mapping_filename = 'synthetic.gcode'
+        engine.tool_map = {0: 1}
+        engine.active_tool, engine.active_slot = 0, 0
+        self.box.path_owner = 0
+        self.box.path_conflict = None
+        self.box.read_live_state = mock.Mock(
+            side_effect=box.BoxError('fresh state timed out'))
+        self.box.pause_print = mock.Mock()
+        self.printer.objects['print_stats'].state = 'printing'
+        self.printer.objects['virtual_sdcard'].is_cmd_from_sd = lambda: True
+        command = mock.Mock(error=RuntimeError)
+        command.get_int.return_value = 1
+        self.assertFalse(engine.select_tool(command, 0))
+        self.box.pause_print.assert_called_once()
+        self.assertEqual(engine.tool_map, {0: 1})
+        self.assertEqual(engine.pending.target, 1)
+        self.assertEqual(engine.pending.target_tool, 0)
+        self.assertTrue(engine.resume_recovery.automatic)
+        self.assertEqual(engine.resume_recovery.target, 1)
+        self.assertEqual(self.controller.stages, [])
+
+    def test_initial_console_state_failure_does_not_create_print_recovery(self):
+        self.box.read_live_state = mock.Mock(
+            side_effect=box.BoxError('fresh state timed out'))
+        command = mock.Mock(error=RuntimeError)
+        with self.assertRaisesRegex(RuntimeError, 'Unable to read CFS state'):
+            self.box.change_engine.change(command, 0)
+        self.assertIsNone(self.box.change_engine.pending)
+        self.assertIsNone(self.box.change_engine.resume_recovery)
+
+
+    def test_failed_final_load_state_still_requires_hotend_feed_on_retry(self):
+        command = self.configure_hotend()
+        engine = self.box.change_engine
+        engine._print_needs_prime = lambda: False
+        original = self.box.read_live_state
+        fail = [True]
+
+        def state(**kwargs):
+            if self.controller.tracking and fail[0]:
+                fail[0] = False
+                raise box.BoxError('final load state timed out')
+            return original(**kwargs)
+
+        self.box.read_live_state = state
+        with self.assertRaisesRegex(RuntimeError, 'final load state timed out'):
+            engine.change(command, 0, flush=True)
+        self.assertTrue(self.controller.sensor)
+        self.assertTrue(self.controller.tracking)
+        self.assertTrue(self.box.hotend_feed_pending(0))
+        self.assertEqual(engine.pending.last_step, 'load')
+        self.printer.gcode.run_script_from_command.reset_mock()
+        engine.change(command, 0, flush=True)
+        scripts = [call.args[0] for call in
+                   self.printer.gcode.run_script_from_command.call_args_list]
+        self.assertIn('G1 E50.0000 F498.9', scripts)
+        self.assertTrue(any(line.startswith('G1 E13.') for line in scripts))
+        self.assertFalse(self.box.hotend_feed_pending(0))
+        self.assertIsNone(engine.pending)
+
+    def test_sensor_arrival_failure_retains_feed_requirement(self):
+        self.controller.stage6_status = protocol.STATUS_BUFFER_NOT_FULL
+        with self.assertRaises(box.BoxError):
+            self.box.physical_load(0)
+        self.assertTrue(self.controller.sensor)
+        self.assertTrue(self.box.hotend_feed_pending(0))
+        self.controller.stage6_status = 0
+        self.controller.state_status = 0
+        self.assertTrue(self.box.physical_load(0))
+        self.assertTrue(self.box.hotend_feed_pending(0))
+
+
+    def test_cold_extruder_cannot_be_skipped_before_cfs_path_pull(self):
+        self.box.physical_load(0)
+        self.box._extruder_can_move = lambda: False
+        with self.assertRaisesRegex(box.BoxError, 'Heat the extruder'):
+            self.box.physical_unload()
+        self.assertEqual(self.controller.unload_requests, [])
+
+    def test_missing_reconnect_box_retains_physical_target_identity(self):
+        uid = self.box.box_ids[1]
+        engine = self.box.change_engine
+        engine.mapping_filename, engine.tool_map = 'synthetic.gcode', {0: 0}
+        engine.active_tool, engine.active_slot = 0, 0
+        self.box.path_owner = 0
+        self.box.klippy_ready = True
+        self.controller.sensor = self.controller.path_present = True
+        self.controller.tracking = True
+        self.box.pause_print = mock.Mock()
+        self.printer.objects['print_stats'].state = 'printing'
+        self.printer.send_event('serial_485:disconnect', 'test')
+        self.box.address_manager.enumerate = mock.Mock(return_value=(
+            SimpleNamespace(errors=(), online={}, known={1: uid})))
+        self.box._initialize_rfid = mock.Mock()
+        self.printer.objects['serial_485 serial485'] = self.controller
+        self.printer.send_event('serial_485:ready')
+        self.printer.reactor.callbacks[-1](100.)
+        self.assertEqual(self.box.box_ids, {1: uid})
+        self.assertEqual(self.box.external_slot, 4)
+        self.assertTrue(self.box.is_physical_slot(0))
+        del self.box.read_live_state
+        self.controller.drop_state = True
+        self.printer.objects['print_stats'].state = 'paused'
+        self.printer.objects['pause_resume'].is_paused = True
+        command = mock.Mock(error=RuntimeError)
+        with self.assertRaises(RuntimeError):
+            engine.resume_check(command, retry=True)
+        self.assertIsNotNone(engine.resume_recovery)
+        self.assertEqual(engine.tool_map, {0: 0})
+        self.assertEqual(self.controller.stages, [])
+        self.box.address_manager.reclaim = mock.Mock(return_value=(None, ()))
+        self.box._homing = lambda: False
+        self.box._reconnect_lost_boxes(101.)
+        self.assertEqual(
+            self.box.address_manager.reclaim.call_args.args[1], {1: uid})
+
+
+    def test_load_sensor_failure_attempts_stop_before_returning_error(self):
+        self.box.get_filament_sensor_state = lambda: (None, 'sensor offline')
+        with self.assertRaisesRegex(box.BoxError, 'sensor offline'):
+            self.box.physical_load(0)
+        self.assertEqual(self.controller.stages, [0, 4, 6])
+        self.assertTrue(self.box.hotend_feed_pending(0))
+
+    def test_load_host_abort_attempts_stop_and_preserves_original_error(self):
+        check = self.box.check_operation_abort
+
+        def abort(generation):
+            if 4 in self.controller.stages:
+                raise box.BoxError('host abort')
+            check(generation)
+
+        self.box.check_operation_abort = abort
+        self.box._warn = mock.Mock()
+        request = self.controller.cmd_send_data_with_response
+
+        def fail_stop(data, timeout):
+            if data[3] == protocol.CMD_LOAD and data[5] == 6:
+                self.controller.stages.append(6)
+                raise RuntimeError('stop unreachable')
+            return request(data, timeout)
+
+        self.controller.cmd_send_data_with_response = fail_stop
+        with self.assertRaisesRegex(box.BoxError, 'host abort'):
+            self.box.physical_load(0)
+        self.assertEqual(self.controller.stages, [0, 4, 6])
+        self.box._warn.assert_called_with(
+            'Unable to deliver CFS feed stop after failure')

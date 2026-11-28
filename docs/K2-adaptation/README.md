@@ -3,8 +3,8 @@
 K2 Unlocked keeps Klipper hardware protocols and operation state in this
 repository. Printer profiles, calibration defaults and reusable G-code macros
 belong in [k2-unlocked-config](https://github.com/carmanspb/k2-unlocked-config).
-OS services, UART permissions and runtime dependencies belong in the platform
-package. Interfaces consume Klipper status through Moonraker.
+The K2 extensions require Python 3.10 or newer. OS services, UART
+permissions and runtime dependencies belong in the platform package. Interfaces consume Klipper status through Moonraker.
 
 ## Components
 
@@ -12,6 +12,13 @@ package. Interfaces consume Klipper status through Moonraker.
   controller compatibility.
 - [Managed homing](homing.md): motor protection modes, coordinated abort and
   endstop cleanup.
+- [Z alignment](z-alignment.md): bottom alignment and monitored rise.
+- [PRTouch](prtouch.md): upstream probe API and existing macro compatibility.
+- [Thermal supervision](thermal-supervision.md): fan and chamber interlocks.
+- [CFS](cfs.md): filament operations, runout and recovery.
+- [Accelerometer](accelerometer.md): modern and legacy sampling protocols.
+- [Hardware qualification](hardware-qualification.md): operator checks and
+  acceptance evidence required before hardware claims.
 
 ## Source references
 
@@ -110,3 +117,12 @@ is outside this port.
 
 See [K2 Plus Z alignment](z-alignment.md) for bottom-switch preparation,
 reference frames and controller requirements.
+
+See [PRTouch compatibility](prtouch.md) for nozzle-controller arming,
+upstream probe sessions and secondary-probe ownership.
+
+See [Thermal and fan supervision](thermal-supervision.md) for tachometer
+policies, circulation, manual ventilation and PTC power limits.
+
+See [CFS integration](cfs.md) for discovery, filament operations, tool changes,
+runout, recovery and required companion profiles.

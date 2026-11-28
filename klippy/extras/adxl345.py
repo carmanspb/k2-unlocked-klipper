@@ -4,7 +4,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging, time, collections, multiprocessing, os
-from . import bus, bulk_sensor
+from . import bus, bulk_sensor, adxl345_compat
 
 # ADXL345 registers
 REG_DEVID = 0x00
@@ -214,12 +214,11 @@ class ADXL345:
         self.query_adxl345_cmd = None
         mcu.add_config_cmd("config_adxl345 oid=%d spi_oid=%d"
                            % (oid, self.spi.get_oid()))
-        mcu.add_config_cmd("query_adxl345 oid=%d rest_ticks=0"
-                           % (oid,), on_restart=True)
         mcu.register_config_callback(self._build_config)
         # Bulk sample message reading
         chip_smooth = self.data_rate * BATCH_UPDATES * 2
-        self.ffreader = bulk_sensor.FixedFreqReader(mcu, chip_smooth, "BBBBB")
+        self.ffreader = adxl345_compat.ADXLFixedFreqReader(
+            mcu, chip_smooth, "BBBBB")
         self.last_error_count = 0
         # Process messages in batches
         self.batch_bulk = bulk_sensor.BatchBulkHelper(
@@ -231,10 +230,20 @@ class ADXL345:
                                          self.name, {'header': hdr})
     def _build_config(self):
         cmdqueue = self.spi.get_command_queue()
-        self.query_adxl345_cmd = self.mcu.lookup_command(
-            "query_adxl345 oid=%c rest_ticks=%u", cq=cmdqueue)
         self.ffreader.setup_query_command("query_adxl345_status oid=%c",
                                           oid=self.oid, cq=cmdqueue)
+        if self.ffreader.legacy:
+            command = self.mcu.lookup_command(
+                adxl345_compat.LEGACY_QUERY, cq=cmdqueue)
+            self.query_adxl345_cmd = adxl345_compat.LegacyMeasurementCommand(
+                self.mcu, command, self.ffreader.query_status_cmd,
+                self.ffreader, cmdqueue)
+            restart = "query_adxl345 oid=%d clock=0 rest_ticks=0"
+        else:
+            self.query_adxl345_cmd = self.mcu.lookup_command(
+                adxl345_compat.MODERN_QUERY, cq=cmdqueue)
+            restart = "query_adxl345 oid=%d rest_ticks=0"
+        self.mcu.add_config_cmd(restart % self.oid, on_restart=True)
     def read_reg(self, reg):
         params = self.spi.spi_transfer([reg | REG_MOD_READ, 0x00])
         response = bytearray(params['response'])
@@ -291,10 +300,19 @@ class ADXL345:
         # Start bulk reading
         rest_ticks = self.mcu.seconds_to_clock(4. / self.data_rate)
         self.query_adxl345_cmd.send([self.oid, rest_ticks])
-        self.set_reg(REG_POWER_CTL, 0x08)
+        if not self.ffreader.legacy:
+            self.set_reg(REG_POWER_CTL, 0x08)
         logging.info("ADXL345 starting '%s' measurements", self.name)
         # Initialize clock tracking
-        self.ffreader.note_start()
+        try:
+            self.ffreader.note_start()
+        except Exception:
+            try:
+                self.query_adxl345_cmd.send_wait_ack([self.oid, 0])
+            except Exception:
+                self.printer.invoke_shutdown("Could not stop accelerometer")
+            self.ffreader.note_end()
+            raise
         self.last_error_count = 0
     def _finish_measurements(self):
         # Halt bulk reading
