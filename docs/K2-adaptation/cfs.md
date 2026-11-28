@@ -117,3 +117,10 @@ Saved service states normalize `M221` to 100 percent so physical filament length
 and purge volumes do not inherit a print's flow override. The original multiplier
 is restored with the saved state. Tests use upstream G-code coordinate handling
 and the native extruder move validator for this boundary.
+
+A transport-only disconnect invalidates live state and operations, pauses an
+active print and retains its logical tool map, path ownership and recovery
+context. It preserves Klipper's ready state so a later transport-ready event can
+restart enumeration and polling. A full Klipper shutdown/disconnect clears the
+terminal session instead. The shared motor-bus driver may also request shutdown
+on reader/writer errors; a CFS pause does not override that shutdown policy.

@@ -748,7 +748,7 @@ class Box:
             "klippy:disconnect", self._disconnect
         )
         self.printer.register_event_handler(
-            "serial_485:disconnect", self._disconnect)
+            "serial_485:disconnect", self._transport_disconnect)
         self.printer.register_event_handler(
             "klippy:shutdown", self._disconnect
         )
@@ -941,7 +941,7 @@ class Box:
         if (generation != self._connection_generation
                 or self.printer.is_shutdown()):
             return
-        self._invalidate_tracking_session()
+        self._invalidate_tracking_session(preserve_path=self.klippy_ready)
         self.serial = self.printer.lookup_object("serial_485 serial485")
         client = box_protocol.AutoAddressClient(self.serial)
         reactor = self.reactor
@@ -1145,15 +1145,39 @@ class Box:
         self.runout_feature = None
 
     def _disconnect(self, *args):
+        self.klippy_ready = False
+        self.change_engine.reset_print_mapping()
+        self.discard_next_print_map("Klipper disconnected")
+        self._invalidate_transport()
+        self._invalidate_tracking_session()
+
+    def _transport_disconnect(self, *args):
+        if self.printer.is_shutdown():
+            return self._disconnect()
+        self._invalidate_transport()
+        self._invalidate_tracking_session(preserve_path=True)
+        stats = self.printer.lookup_object("print_stats", None)
+        if stats is None or stats.state not in ("printing", "paused"):
+            return
+        engine = self.change_engine
+        target = self.path_owner
+        if not self.is_valid_slot(target):
+            target = engine.active_slot
+        engine.block_resume(
+            "CFS transport disconnected",
+            target=target if self.is_valid_slot(target) else None,
+            automatic=self.is_valid_slot(target),
+            action="Reconnect the CFS transport, then resume.",
+        )
+        if stats.state == "printing":
+            self.pause_print()
+
+    def _invalidate_transport(self):
         self.cancel_runout_defer()
         self._connection_generation += 1
         self.enumeration_started = False
-        self.klippy_ready = False
         self.fault_generation += 1
         self.last_fatal_reason = "CFS transport disconnected"
-        self.change_engine.reset_print_mapping()
-        self.discard_next_print_map("Klipper disconnected")
-        self._invalidate_tracking_session()
         self.spoolman_generation += 1
         self.spoolman_tokens.clear()
         self.serial = None
@@ -3684,12 +3708,13 @@ class Box:
         if clear_runout:
             self._clear_runout_state()
 
-    def _invalidate_tracking_session(self):
+    def _invalidate_tracking_session(self, preserve_path=False):
         self.tracking_epoch += 1
         self.tracking_owner = None
-        self.path_owner = None
         self.fault_episodes.clear()
-        self._clear_runout_state()
+        if not preserve_path:
+            self.path_owner = None
+            self._clear_runout_state()
 
     def _set_tracking(self, driver, address, local, context):
         reply = self._require_reply(
