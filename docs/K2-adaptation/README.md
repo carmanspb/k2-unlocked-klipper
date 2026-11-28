@@ -110,3 +110,12 @@ is outside this port.
 
 See [K2 Plus Z alignment](z-alignment.md) for bottom-switch preparation,
 reference frames and controller requirements.
+
+See [PRTouch compatibility](prtouch.md) for nozzle-controller arming,
+upstream probe sessions and secondary-probe ownership.
+
+See [Thermal and fan supervision](thermal-supervision.md) for tachometer
+policies, circulation, manual ventilation and PTC power limits.
+
+See [CFS integration](cfs.md) for discovery, filament operations, tool changes,
+runout, recovery and required companion profiles.
