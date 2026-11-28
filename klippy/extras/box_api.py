@@ -247,6 +247,7 @@ class CFSAPI:
         slot = self._slot(request.get("slot"), loaded=kind == "unload")
         if kind == "rfid_refresh" and not self.box.is_physical_slot(slot):
             raise APIError("invalid_slot", "RFID requires a physical slot")
+        self._available()
         temperature = request.get("temperature")
         if temperature is not None:
             if kind == "rfid_refresh":
@@ -263,7 +264,6 @@ class CFSAPI:
                 or math.ceil(temperature) > heater.max_temp
             ):
                 raise APIError("invalid_temperature", "Unsafe service floor")
-        self._available()
         record = {
             "request_id": request_id,
             "request": copy.deepcopy(request),

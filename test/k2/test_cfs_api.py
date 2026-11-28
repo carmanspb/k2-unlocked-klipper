@@ -279,6 +279,12 @@ class CFSAPITests(unittest.TestCase):
         self.box.operation_depth = 0
         self.box.drivers_ready = False
         self.assert_error("not_ready", self.api.submit, self.request())
+        del self.printer.objects["heaters"]
+        self.assert_error(
+            "not_ready",
+            self.api.submit,
+            self.request(slot="external", temperature=220),
+        )
 
     def test_waiting_and_failure_are_terminal_and_restore_temperature(self):
         self.engine.select_slot.return_value = False
