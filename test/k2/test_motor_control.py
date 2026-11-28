@@ -230,6 +230,21 @@ def make_config(printer, **options):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_incomplete_protection_masks_are_rejected(self):
+        for size in range(8):
+            with self.subTest(size=size):
+                with self.assertRaisesRegex(RuntimeError, "both 32-bit"):
+                    motor.decode_protection_payload(b"\x00" * size)
+
+    def test_error_status_is_not_healthy_with_zero_masks(self):
+        detail = motor.decode_protection_payload(
+            b"\x00" * 8, motor.FRAME_STATUS_ERROR)
+        self.assertTrue(detail["has_error"])
+        self.assertTrue(detail["active"])
+
+    def test_unknown_protection_status_is_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "Unknown motor"):
+            motor.decode_protection_payload(b"\x00" * 8, 0x80)
     def test_fault_codes_are_decoded_in_faulted_replies(self):
         firmware = Firmware()
         firmware.errors[0x82] = 1 << 8
@@ -465,6 +480,36 @@ class HostTests(unittest.TestCase):
                 break
         self.assertFalse(control.is_ready)
         self.assertIn("verify_mismatch", control._startup_error)
+
+    def test_truncated_protection_blocks_startup(self):
+        original = self.printer.firmware.reply
+
+        def truncated(packet, **kwargs):
+            body = bytes(packet)
+            if body[3] == motor.FUNC_PROTECTION and body[4:] == b"\x0b":
+                return serial_485.build_485_frame(
+                    body[0], motor.FUNC_PROTECTION, b"", header_byte=2)
+            return original(packet, **kwargs)
+
+        bus = self.printer.objects["serial_485 serial485"]
+        bus.cmd_send_data_with_response.side_effect = (
+            lambda packet, *args, **kw: truncated(packet))
+        self.control.auto_retry = False
+        self.control._handle_serial485_ready()
+        for _ in range(15):
+            when = self.control._startup_handler(100.)
+            if when == self.printer.reactor.NEVER:
+                break
+        self.assertFalse(self.control.is_ready)
+        self.assertIn("both 32-bit masks", self.control._startup_error)
+
+    def test_invalid_periodic_protection_cannot_be_ignored(self):
+        self.start()
+        self.control.query_protection_status = mock.Mock(
+            side_effect=RuntimeError("truncated protection response"))
+        self.control._process_protection_poll()
+        self.assertIsNotNone(self.printer.shutdown)
+        self.assertFalse(self.control.is_ready)
 
 
 class NozzleConcurrencyTests(unittest.TestCase):

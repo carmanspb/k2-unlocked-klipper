@@ -268,14 +268,20 @@ FRAME_STATUS_KNOWN = (
 )
 
 
-def decode_protection_payload(payload: bytes) -> dict:
-    error_code = int.from_bytes(payload[:4].ljust(4, b"\x00"), "little")
-    warning_code = int.from_bytes(payload[4:8].ljust(4, b"\x00"), "little")
+def decode_protection_payload(payload: bytes, status=0) -> dict:
+    if len(payload) < 8:
+        raise RuntimeError("Protection reply requires both 32-bit masks")
+    flags = decode_frame_status(status)
+    if flags["unknown"]:
+        raise RuntimeError("Unknown motor protection status bits")
+    error_code = int.from_bytes(payload[:4], "little")
+    warning_code = int.from_bytes(payload[4:8], "little")
+    has_error = bool(error_code or flags["faulted"])
     return {
         "error_code": error_code,
         "warning_code": warning_code,
-        "has_error": bool(error_code),
-        "active": bool(error_code or warning_code),
+        "has_error": has_error,
+        "active": bool(has_error or warning_code or flags["warned"]),
     }
 
 
@@ -1141,12 +1147,16 @@ class MotorFirmwareClient:
     def protection(
         self, addr: int, data: int = 11, timeout: float = MOTOR_COMMAND_TIMEOUT
     ) -> dict:
+        def validate(frame):
+            decode_protection_payload(frame["payload"], frame["status"])
+
         result, frame = self._acked_command(
             addr,
             FUNC_PROTECTION,
             bytes([int(data) & 0xFF]),
             timeout=timeout,
             label="protection",
+            frame_validator=validate,
         )
         frame, public = self._validated_frame_result(
             result, frame, "protection"
@@ -1154,7 +1164,7 @@ class MotorFirmwareClient:
         return {
             **public,
             "data": int(data),
-            **decode_protection_payload(frame["payload"]),
+            **decode_protection_payload(frame["payload"], frame["status"]),
         }
 
     def protection_clear(
@@ -5368,6 +5378,10 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                         axis,
                         level=logging.exception,
                     )
+                    self._handle_unverified_axis_fault(
+                        axis, "periodic_poll", exc)
+                    if self.printer.is_shutdown():
+                        return
             detail = {"source": "periodic_poll", "axes": axes_result}
             if not self._group_has_active_fault(detail):
                 return
