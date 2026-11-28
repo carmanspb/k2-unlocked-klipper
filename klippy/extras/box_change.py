@@ -518,6 +518,8 @@ class BoxChangeEngine:
         read_error = None
         try:
             live = self.box.read_live_state()
+            if live.loaded_slot is None:
+                raise RuntimeError("CFS loaded-slot state is unavailable")
         except Exception as exc:
             if self.pending and self.pending.target == target:
                 return self._operation_failed(
@@ -527,18 +529,14 @@ class BoxChangeEngine:
                     fault_generation,
                     raise_error=within_resume,
                 )
-            # A path conflict met by the print file before the poll: the
-            # file has moved past this change, so it fails below and RESUME
-            # retries it. A console selection just errors.
+            # The print file has moved past this command. Retain a retry
+            # request and pause on any unverified state, not just conflicts.
+            # A fresh console selection still reports the error directly.
             if (
-                within_resume
-                or self.box.path_conflict is None
-                or not self._is_print_file_command()
+                within_resume or not self._is_print_file_command()
             ):
                 raise gcmd.error("[BOX]: Unable to read CFS state: %s" % exc)
             live, read_error = None, exc
-        if live is not None and live.loaded_slot is None:
-            raise gcmd.error("[BOX]: CFS loaded-slot state is unavailable")
         loaded = self.box.path_owner if live is None else live.loaded_slot
 
         request = (
