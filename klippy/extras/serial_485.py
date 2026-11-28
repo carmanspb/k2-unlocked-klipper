@@ -206,6 +206,11 @@ class Serial_485_Wrapper:
         self.default_timeout = config.getfloat(
             "default_timeout", 1.0, above=0.)
         self.read_timeout = config.getfloat("read_timeout", 0.05, above=0.)
+        # Allow twice the maximum wire time, with headroom for UART batching.
+        default_frame_timeout = max(
+            0.1, 2. * (PACK_LEN_MAX + 3) * 10. / self.baud)
+        self.frame_timeout = config.getfloat(
+            "frame_timeout", default_frame_timeout, above=0.)
         self.connect_settle = config.getfloat(
             "connect_settle", 0.05, minval=0.)
         self.write_timeout = config.getfloat("write_timeout", 1.0, above=0.)
@@ -231,6 +236,7 @@ class Serial_485_Wrapper:
         self._rx_cond = threading.Condition()
         self._rx_frames = deque()
         self._rx_buffer = bytearray()
+        self._rx_partial_since = None
         self._connected = False
         self._accept_requests = False
         self._ready_timer = self.reactor.register_timer(
@@ -247,6 +253,7 @@ class Serial_485_Wrapper:
             "rx_bytes": 0,
             "rx_invalid_crc": 0,
             "rx_invalid_len": 0,
+            "rx_incomplete_expired": 0,
             "rx_unmatched": 0,
             "rx_stale_dropped": 0,
             "timeouts": 0,
@@ -346,6 +353,7 @@ class Serial_485_Wrapper:
 
             self._serial = dev
             self._rx_buffer = bytearray()
+            self._rx_partial_since = None
             with self._rx_cond:
                 self._rx_frames.clear()
                 self._rx_cond.notify()
@@ -471,10 +479,8 @@ class Serial_485_Wrapper:
                     self._disconnect("reader_error")
                     break
 
-                if not data:
-                    continue
-
                 self._stats["rx_bytes"] += len(data)
+                # Empty reads also advance incomplete-frame expiration.
                 self._feed_rx(data)
         finally:
             pass
@@ -517,7 +523,13 @@ class Serial_485_Wrapper:
         while True:
             while buf and buf[0] != PACK_HEAD:
                 del buf[0]
+                self._rx_partial_since = None
+            if not buf:
+                self._rx_partial_since = None
+                return None
             if len(buf) < 3:
+                if self._expire_partial_frame():
+                    continue
                 return None
             frame_len = buf[2]
             if frame_len < PACK_LEN_MIN:
@@ -526,9 +538,12 @@ class Serial_485_Wrapper:
                     ("invalid_len", frame_len),
                     "invalid frame len=%d", frame_len)
                 del buf[0]
+                self._rx_partial_since = None
                 continue
             total_len = 3 + frame_len
             if len(buf) < total_len:
+                if self._expire_partial_frame():
+                    continue
                 return None
             candidate = bytes(buf[:total_len])
             crc_ok, expected_crc, actual_crc = check_485_frame_crc(candidate)
@@ -539,9 +554,23 @@ class Serial_485_Wrapper:
                     "crc mismatch expected=0x%02x actual=0x%02x",
                     expected_crc, actual_crc)
                 del buf[0]
+                self._rx_partial_since = None
                 continue
             del buf[:total_len]
+            self._rx_partial_since = None
             return candidate
+
+    def _expire_partial_frame(self):
+        now = time.monotonic()
+        if self._rx_partial_since is None:
+            self._rx_partial_since = now
+            return False
+        if now - self._rx_partial_since < self.frame_timeout:
+            return False
+        del self._rx_buffer[0]
+        self._rx_partial_since = None
+        self._stats["rx_incomplete_expired"] += 1
+        return True
 
     def _prepare_request(self, data):
         body = bytes(data)
@@ -869,6 +898,7 @@ class Serial_485_Wrapper:
             "rx_bytes": self._stats["rx_bytes"],
             "crc_errors": self._stats["rx_invalid_crc"],
             "invalid_len": self._stats["rx_invalid_len"],
+            "incomplete_expired": self._stats["rx_incomplete_expired"],
             "unmatched": self._stats["rx_unmatched"],
             "stale_dropped": self._stats["rx_stale_dropped"],
             "timeouts": self._stats["timeouts"],
@@ -887,6 +917,7 @@ class Serial_485_Wrapper:
                                         "tx_frames", "tx_bytes",
                                         "rx_frames", "rx_bytes")),
                 ("serial485 errors", ("crc_errors", "invalid_len",
+                                      "incomplete_expired",
                                       "unmatched", "stale_dropped",
                                       "timeouts", "send_errors",
                                       "reader_errors"))):

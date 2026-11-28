@@ -175,6 +175,30 @@ class FramingTests(unittest.TestCase):
         self.assertEqual(list(self.bus._rx_frames), frames[1:])
         self.assertEqual(self.bus._stats["rx_stale_dropped"], 1)
 
+    def test_incomplete_length_expires_without_new_bytes(self):
+        good = transport.build_485_frame(1, 0x0a)
+        with mock.patch.object(transport.time, "monotonic") as clock:
+            clock.return_value = 100.
+            self.bus._feed_rx(b"\xf7\x01\xff" + good)
+            self.assertFalse(self.bus._rx_frames)
+            clock.return_value += self.bus.frame_timeout + .001
+            self.bus._feed_rx(b"")
+        self.assertEqual(list(self.bus._rx_frames), [good])
+        self.assertEqual(self.bus.get_status(0.)["incomplete_expired"], 1)
+
+    def test_fragmented_maximum_frame_survives_before_deadline(self):
+        frame = transport.build_485_frame(1, 0x0a, b"\xf7" * 252)
+        with mock.patch.object(transport.time, "monotonic") as clock:
+            clock.return_value = 100.
+            self.bus._feed_rx(frame[:3])
+            clock.return_value += self.bus.frame_timeout / 2.
+            self.bus._feed_rx(frame[3:100])
+            self.bus._feed_rx(b"")
+            self.assertFalse(self.bus._rx_frames)
+            self.bus._feed_rx(frame[100:])
+        self.assertEqual(list(self.bus._rx_frames), [frame])
+        self.assertEqual(self.bus.get_status(0.)["incomplete_expired"], 0)
+
     def test_reject_malformed_frames_and_requests(self):
         good = transport.build_485_frame(1, 0x0a)
         for bad in (b"", good[:3], good[:-1], good + b"x",
@@ -250,6 +274,15 @@ class RequestTests(unittest.TestCase):
             self.body, timeout=.01, attempts=2))
         self.assertEqual(len(self.device.writes), 3)
         self.assertEqual(self.bus.get_status(0.)["timeouts"], 3)
+
+    def test_reader_recovers_incomplete_frame_on_empty_reads(self):
+        expected = transport.build_485_frame(1, 0x0a)
+        self.bus.frame_timeout = .02
+        self.device.on_write = lambda wire: self.device.rx.put(
+            b"\xf7\x01\xff" + expected)
+        self.assertEqual(self.bus.cmd_send_data_with_response(
+            self.body, timeout=.5), expected)
+        self.assertEqual(self.bus.get_status(0.)["incomplete_expired"], 1)
 
     def test_invalid_wait_parameters_do_not_send(self):
         for timeout in (0, -1, float("nan"), float("inf")):

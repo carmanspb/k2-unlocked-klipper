@@ -35,6 +35,7 @@ Only one transport may own a physical UART. The diagnostic command
 | `baud` | `230400` | Positive integer |
 | `default_timeout` | `1.0` | Positive seconds; used when a caller passes `None` |
 | `read_timeout` | `0.05` | Positive seconds |
+| `frame_timeout` | At least `0.1` | Positive seconds; twice the maximum frame wire time if longer |
 | `write_timeout` | `1.0` | Positive seconds |
 | `connect_settle` | `0.05` | Nonnegative seconds |
 | `read_chunk` | `4096` | Positive maximum read size |
@@ -59,6 +60,11 @@ are ready to actuate. Connection errors leave the transport unavailable.
 - The receive path handles fragmented frames, concatenated frames, noise and
   CRC failures. The CRC covers length and payload, as the K2 protocol requires.
   Device status bytes remain in the response for the calling driver to decode.
+  Incomplete candidates expire after `frame_timeout`, checked on each read,
+  including empty reads. This lets valid buffered replies pass a corrupt
+  length without waiting for another packet. The serial read timeout bounds
+  the interval between expiration checks. Expiration increments the
+  `incomplete_expired` status counter.
 - `request_session()` reserves consecutive transactions for its caller.
   Requests through the wrapper inherit that caller's session. Always use the
   context manager so an exception releases ownership. Nested sessions are
