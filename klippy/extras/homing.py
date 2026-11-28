@@ -409,7 +409,24 @@ class PrinterHoming(ManagedHomingMixin):
                 self._start_managed_homing_session(
                     ''.join('XYZ'[axis] for axis in axes))
             self._check_homing_cancelled()
-            kin.home(homing_state)
+            z_align = self.printer.lookup_object('z_align', None)
+            if z_align is not None and 2 in axes and z_align.needs_prep():
+                z_align.start_prepare()
+                xy_axes = [axis for axis in axes if axis != 2]
+                if xy_axes:
+                    homing_state.set_axes(xy_axes)
+                    kin.home(homing_state)
+                self._check_homing_cancelled()
+                z_align.wait_prepare_complete()
+                self._check_homing_cancelled()
+                z_align.perform_blocking_rise()
+                if self._session_aborted:
+                    raise self.printer.command_error(
+                        self.motor_fault_abort_reason or "Homing aborted")
+                homing_state.set_axes([2])
+                kin.home(homing_state)
+            else:
+                kin.home(homing_state)
             if self._session_aborted:
                 raise self.printer.command_error(
                     self.motor_fault_abort_reason or "Homing aborted")
