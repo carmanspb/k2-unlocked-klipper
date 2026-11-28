@@ -29,6 +29,10 @@ class LoadController:
         self.encoder = 0.
         self.stage6_status = 0
         self.state_status = 0
+        self.drop_after_unload = False
+        self.bad_after_unload = False
+        self.drop_state = False
+        self.bad_state = False
         self.on_feed = lambda: None
 
     def request_session(self):
@@ -47,6 +51,11 @@ class LoadController:
         elif command == protocol.CMD_BUFFER:
             response = b'\x01'
         elif command == protocol.CMD_BOX_STATE:
+            if self.drop_state:
+                return None
+            if self.bad_state:
+                return build_485_frame(address, command, b'',
+                                       header_byte=protocol.STATUS_BAD_CRC)
             state = protocol.BOX_STATE_PRINT if self.tracking else 0
             response = bytes((32, 55, 0, state,
                               int(self.path_present), 1))
@@ -72,6 +81,8 @@ class LoadController:
                 self.path_present = False
                 self.sensor = self.keep_sensor_on_unload
                 self.encoder -= 100.
+                self.drop_state = self.drop_after_unload
+                self.bad_state = self.bad_after_unload
         else:
             raise AssertionError('Unexpected synthetic command %02x' % command)
         return build_485_frame(address, command, response, header_byte=status)
@@ -308,3 +319,32 @@ class CFSPipelineTests(unittest.TestCase):
         self.printer.gcode.run_script_from_command.side_effect = command
         with self.assertRaisesRegex(RuntimeError, 'Z return failed'):
             self.box.cut_filament(force=True)
+
+    def test_unload_ack_without_fresh_state_cannot_verify_empty_path(self):
+        self.box.physical_load(0)
+        del self.box.read_live_state
+        self.controller.drop_after_unload = True
+        with self.assertRaisesRegex(box.BoxError, 'fresh CFS state'):
+            self.box.physical_unload(allow_extruder_retract=False)
+        self.assertEqual(self.box.box_replies, {})
+        self.assertFalse(self.box.snapshot.data_ready)
+        self.assertIsNone(self.box.snapshot.loaded_slot)
+
+    def test_wire_error_state_cannot_verify_unload(self):
+        self.box.physical_load(0)
+        del self.box.read_live_state
+        self.controller.bad_after_unload = True
+        with self.assertRaisesRegex(box.BoxError, 'fresh CFS state'):
+            self.box.physical_unload(allow_extruder_retract=False)
+        self.assertFalse(self.box.snapshot.data_ready)
+        self.assertIsNone(self.box.snapshot.loaded_slot)
+
+    def test_unknown_printhead_sensor_blocks_load_before_stage_commands(self):
+        del self.box.read_live_state
+        sensor = self.printer.objects['filament_switch_sensor filament_sensor']
+        sensor.get_status = mock.Mock(side_effect=RuntimeError('unavailable'))
+        with self.assertRaisesRegex(box.BoxError, 'verify printhead sensor'):
+            self.box.physical_load(0)
+        self.assertEqual(self.controller.stages, [])
+        self.assertEqual(self.controller.tracking_requests, [])
+        self.assertFalse(self.box.snapshot.data_ready)

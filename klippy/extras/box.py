@@ -3910,6 +3910,10 @@ class Box:
             mask = (reply.downstream_mask or 0) & 0x0F
             if mask:
                 lanes[address] = mask
+        unverified = set(self.drivers).difference(
+            address for address, reply in replies.items()
+            if (reply.box_state is not None
+                and reply.downstream_mask is not None))
         self.box_replies = replies
         for address in self.drivers:
             if address in responded:
@@ -3935,7 +3939,7 @@ class Box:
                 loaded_mask = 1 << loaded
             if loaded >= 0:
                 self.path_owner = loaded
-            elif detected is False:
+            elif detected is False and not unverified:
                 self.path_owner = None
             self._restore_tail(detected, loaded)
             self._reconcile_tracking_owner(replies)
@@ -4016,12 +4020,13 @@ class Box:
             and not self._fatal_episode(path_address, status_code)
         )
         snap = BoxSnapshot(
-            data_ready=self.drivers_ready,
+            data_ready=(self.drivers_ready and not unverified
+                        and sensor_error is None),
             status_code=status_code,
             state_code=state_code,
             temp_c=relay_reply.temp_c if relay_reply else None,
             humidity_pct=relay_reply.humidity_pct if relay_reply else None,
-            loaded_slot=loaded,
+            loaded_slot=None if unverified or sensor_error else loaded,
             loaded_mask=loaded_mask,
             slot_mask=topology,
             tracking=tracking,
@@ -4036,6 +4041,11 @@ class Box:
             conflict=None if conflict is None else conflict[1],
         )
         self.snapshot = snap
+        if strict and sensor_error:
+            raise BoxError("Unable to verify printhead sensor: %s" % sensor_error)
+        if strict and unverified:
+            raise BoxError("Unable to verify fresh CFS state for box %s" %
+                           ", ".join(map(str, sorted(unverified))))
         if strict and conflict is not None:
             raise BoxError(conflict[1])
         return snap

@@ -57,7 +57,9 @@ tracking is enabled; the host monitors its state, encoder and printhead sensor.
 
 Unloading disables tracking, retracts the buffer/path and verifies that both
 CFS ownership and the printhead sensor are clear. A returned command response
-alone does not establish an empty path. Extruder retraction, cutting, hotend
+alone does not establish an empty path. Operations require fresh, usable
+state from every known online controller; absent or wire-error state is
+published as unverified and cannot confirm unload. Extruder retraction, cutting, hotend
 feed, purge and final-temperature handling are coordinated by the change
 executor, with checkpoints retained for retry and paused-print recovery.
 
