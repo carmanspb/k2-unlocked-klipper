@@ -1763,7 +1763,13 @@ class MotorControlDebugSurfaceMixin:
                 self._require_service_idle(require_disabled=False)
             target = self.axes.target(axes[0])
             if op == "disable":
-                # No reply comes back; the query below confirms it.
+                axis = axes[0]
+                self._invalidate_axes_homing((axis,), strict=True)
+                stepper_name = "extruder" if axis == "e" else "stepper_" + axis
+                self.printer.lookup_object("stepper_enable").set_motors_enable(
+                    [stepper_name], False)
+                # Host state and homing are invalid before the no-reply command,
+                # including when the following controller query fails.
                 target.control_disable()
             state = target.control_query(timeout=MOTOR_COMMAND_TIMEOUT)
             gcmd.respond_info(

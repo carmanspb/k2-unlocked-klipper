@@ -331,6 +331,24 @@ class HostTests(unittest.TestCase):
         self.assertEqual(self.printer.nozzle.config_commands,
                          ["config_transparent oid=7"])
 
+    def test_controller_disable_synchronizes_host_and_unhomes(self):
+        self.start()
+        for axis, cleared in (("x", "xy"), ("z1", "z"), ("e", None)):
+            with self.subTest(axis=axis):
+                kin = self.printer.objects["toolhead"].get_kinematics()
+                kin.clear_homing_state.reset_mock()
+                gcmd = mock.Mock()
+                gcmd.get.side_effect = lambda key, *args: {
+                    "AXIS": axis, "OP": "disable"}[key]
+                self.control.cmd_MOTOR_CONTROL(gcmd)
+                name = "extruder" if axis == "e" else "stepper_" + axis
+                enable = self.printer.objects["stepper_enable"]
+                enable.set_motors_enable.assert_called_with([name], False)
+                if cleared is not None:
+                    kin.clear_homing_state.assert_called_once_with(cleared)
+                else:
+                    kin.clear_homing_state.assert_not_called()
+
     def test_discovery_restores_each_cached_direction(self):
         for levels in ((0, 1, 0, 1), (1, 0, 1, 0)):
             for axis, level in zip(("x", "y", "z", "z1"), levels):
