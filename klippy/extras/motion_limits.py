@@ -136,3 +136,30 @@ class MotionLimits:
 
 def load_config(config):
     return MotionLimits(config)
+
+
+def service_extrude(printer, gcode, distance, feedrate, check_abort=None):
+    """Queue relative E moves within the active extruder's distance limit.
+
+    The caller owns saved G-code state, relative E mode and unit flow.
+    """
+    import math
+    extruder = printer.lookup_object('extruder')
+    limit = float(getattr(extruder, 'max_e_dist', 50.0))
+    if not math.isfinite(limit) or limit <= 0.0:
+        raise printer.command_error('Invalid service extrusion distance limit')
+    # Never round a configured limit up in the command's four decimals.
+    limit = math.floor(limit * 10000.0) / 10000.0
+    if limit <= 0.0 or not math.isfinite(distance):
+        raise printer.command_error('Invalid service extrusion distance')
+    remaining = round(abs(distance), 4)
+    direction = -1.0 if distance < 0.0 else 1.0
+    while remaining > .00005:
+        if check_abort is not None:
+            check_abort()
+        amount = min(remaining, limit)
+        gcode.run_script_from_command(
+            'G1 E%.4f F%.1f' % (direction * amount, feedrate))
+        remaining = round(remaining - amount, 4)
+        if check_abort is not None:
+            check_abort()

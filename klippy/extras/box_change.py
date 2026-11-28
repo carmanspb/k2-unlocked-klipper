@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 from extras import box_protocol
 from extras.box_gcode import read_metadata
+from extras.motion_limits import service_extrude
 
 FILAMENT_AREA = math.pi * (1.75 / 2.0) ** 2
 PURGE_CHUNK_MM = 100.0
@@ -1733,7 +1734,7 @@ class BoxChangeEngine:
                     "SAVE_GCODE_STATE NAME=box_tail_eject"
                 )
                 try:
-                    self.gcode.run_script_from_command("M83")
+                    self.gcode.run_script_from_command("M83\nM221 S100")
                     remaining = self.box.tail_budget()
                     purged = 0.0
                     while self.box.filament_detected():
@@ -2022,7 +2023,7 @@ class BoxChangeEngine:
                 "SAVE_GCODE_STATE NAME=box_filament_prepare"
             )
             try:
-                self.gcode.run_script_from_command("M83")
+                self.gcode.run_script_from_command("M83\nM221 S100")
                 clog_epoch = self.box.clog_event_count
                 if feed > 0.0:
                     self._info(
@@ -2031,9 +2032,9 @@ class BoxChangeEngine:
                     )
                     self._check_abort(fault_generation, clog_epoch)
                     self._op_moving(0.0, feed, feed_f / 60.0)
-                    self.gcode.run_script_from_command(
-                        "G1 E%.4f F%.1f" % (feed, feed_f)
-                    )
+                    service_extrude(
+                        self.printer, self.gcode, feed, feed_f,
+                        lambda: self._check_abort(fault_generation, clog_epoch))
                     self.printer.lookup_object("toolhead").wait_moves()
                     self.op_progress(feed)
                     self._check_abort(fault_generation, clog_epoch)
@@ -2121,9 +2122,9 @@ class BoxChangeEngine:
             if index < chunks - 1:
                 amount += SNAP_RETRACT_MM
             self._op_moving(done, done + distance / chunks, feedrate / 60.0)
-            self.gcode.run_script_from_command(
-                "G1 E%.4f F%.1f" % (amount, feedrate)
-            )
+            service_extrude(
+                self.printer, self.gcode, amount, feedrate,
+                lambda: self._check_abort(fault_generation, clog_epoch))
             self._check_abort(fault_generation, clog_epoch)
             self.box.flush_clean_snap(
                 fan_after=fan_after if index == chunks - 1 else 0.0
@@ -2564,10 +2565,11 @@ class BoxChangeEngine:
     def _relative_extrude(self, name, distance, speed):
         self.gcode.run_script_from_command("SAVE_GCODE_STATE NAME=%s" % name)
         try:
-            self.gcode.run_script_from_command("M83")
-            self.gcode.run_script_from_command(
-                "G1 E%.4f F%.0f" % (distance, speed)
-            )
+            self.gcode.run_script_from_command("M83\nM221 S100")
+            generation = self.box.fault_generation
+            service_extrude(
+                self.printer, self.gcode, distance, speed,
+                lambda: self._check_abort(generation))
             self.printer.lookup_object("toolhead").wait_moves()
         finally:
             self.gcode.run_script_from_command(

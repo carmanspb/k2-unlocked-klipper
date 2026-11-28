@@ -265,7 +265,9 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertFalse(self.box.hotend_feed_pending(0))
         scripts = [item.args[0] for item in
                    self.printer.gcode.run_script_from_command.call_args_list]
-        self.assertTrue(any(line.startswith('G1 E63.') for line in scripts))
+        self.assertIn('G1 E50.0000 F498.9', scripts)
+        self.assertTrue(any(line.startswith('G1 E13.') for line in scripts))
+        self.assertIn('M83\nM221 S100', scripts)
         self.assertIn('M104 S0', scripts)
 
     def configure_cutter(self):
