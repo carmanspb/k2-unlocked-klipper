@@ -1,0 +1,234 @@
+# CFS lifecycle regressions using synthetic profiles and no hardware I/O.
+# This file may be distributed under the terms of the GNU GPLv3 license.
+import configparser
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'klippy'))
+from configfile import ConfigWrapper
+from extras import box, filament_switch_sensor, print_stats, virtual_sdcard
+from extras import fan
+from test_managed_homing import EventPrinter
+
+
+class CFSLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix='k2-cfs-')
+        self.addCleanup(self.directory.cleanup)
+        self.printer = printer = EventPrinter()
+        printer.gcode.error = RuntimeError
+        printer.get_start_args = lambda: {
+            'config_file': str(Path(self.directory.name) / 'printer.cfg')}
+        printer.reactor.register_callback = (
+            printer.reactor.register_async_callback)
+        printer.objects['pause_resume'].pause_command_sent = False
+        printer.objects['extended_zone_transform'] = mock.Mock()
+        parser = configparser.RawConfigParser()
+        parser.read_dict({'box': {}, 'printer': {'kinematics': 'corexy'},
+                          'extruder': {'nozzle_diameter': '.4',
+                                       'filament_diameter': '1.75'}})
+        self.box = box.Box(ConfigWrapper(printer, parser, {}, 'box'))
+        printer.objects['box'] = self.box
+
+    def test_startup_waits_for_transport_without_actuation(self):
+        self.assertFalse(self.box.drivers_ready)
+        self.assertEqual(self.box.drivers, {})
+        self.printer.firmware.requests.clear()
+        self.box._serial_ready()
+        self.box._serial_ready()
+        self.assertEqual(len(self.printer.reactor.callbacks), 1)
+        self.assertEqual(self.printer.firmware.requests, [])
+        self.assertEqual(self.box.store.path,
+                         str(Path(self.directory.name) / 'filament_box.json'))
+
+    def test_disconnect_cancels_operations_and_allows_rediscovery(self):
+        self.box.drivers_ready = True
+        generation = self.box.fault_generation
+        self.box._serial_ready()
+        self.printer.send_event('serial_485:disconnect', 'test')
+        self.assertFalse(self.box.drivers_ready)
+        with self.assertRaises(box.BoxError):
+            self.box.check_operation_abort(generation)
+        self.box._serial_ready()
+        self.assertEqual(len(self.printer.reactor.callbacks), 2)
+
+    def test_stale_enumeration_cannot_restore_readiness(self):
+        self.box._serial_ready()
+        callback = self.printer.reactor.callbacks.pop()
+        self.box.address_manager.enumerate = mock.Mock(
+            side_effect=lambda *a, **k: self.disconnect_result())
+        callback(100.)
+        self.assertFalse(self.box.drivers_ready)
+        self.assertEqual(self.box.drivers, {})
+
+    def disconnect_result(self):
+        self.box._disconnect()
+        return SimpleNamespace(errors=(), online={}, known={})
+
+    def test_upstream_filament_event_reaches_cfs_without_kalico_helpers(self):
+        printer = self.printer
+        printer.objects['gcode_macro'] = mock.Mock()
+        printer.objects['idle_timeout'] = mock.Mock()
+        printer.objects['idle_timeout'].get_status.return_value = {
+            'state': 'Printing'}
+        sd = printer.objects['virtual_sdcard'] = mock.Mock()
+        sd.is_active.return_value = True
+        parser = configparser.RawConfigParser()
+        section = 'filament_switch_sensor filament_sensor'
+        parser.read_dict({section: {'pause_on_runout': 'False',
+                                    'runout_gcode': 'BOX_RUNOUT_CHECK'}})
+        helper = filament_switch_sensor.RunoutHelper(ConfigWrapper(
+            printer, parser, {}, section))
+        helper.filament_present = True
+        helper._handle_ready()
+        printer.objects[section] = SimpleNamespace(runout_helper=helper)
+        self.box._printhead_cleared = mock.Mock()
+        self.box._install_runout_source_observer(103.)
+        first_handler = helper._runout_event_handler
+        self.box._install_runout_source_observer(103.)
+        self.assertIs(helper._runout_event_handler, first_handler)
+        helper.note_filament_present(103., False)
+        self.assertTrue(self.box.runout_defer_active)
+        self.box._printhead_cleared.assert_called_once()
+        self.box.cancel_runout_defer()
+        self.assertFalse(self.box.runout_defer_active)
+        self.assertTrue(self.box._sensor_runout_taken)
+        self.assertLess(helper.min_event_systime, printer.reactor.NEVER)
+
+    def make_stats(self):
+        printer = self.printer
+        printer.objects['filament_switch_sensor filament_sensor'] = (
+            SimpleNamespace(runout_helper=SimpleNamespace(
+                min_event_systime=0., event_delay=3.)))
+        move = printer.objects['gcode_move'] = mock.Mock()
+        move.get_status.return_value = {
+            'position': SimpleNamespace(e=0.), 'extrude_factor': 1.}
+        parser = configparser.RawConfigParser()
+        parser.add_section('print_stats')
+        stats = print_stats.PrintStats(ConfigWrapper(
+            printer, parser, {}, 'print_stats'))
+        printer.objects['print_stats'] = stats
+        return stats
+
+    def test_print_finish_events_clear_cfs_recovery_state(self):
+        stats = self.make_stats()
+        for method, args in ((stats.note_complete, ()),
+                             (stats.note_error, ('failed',)),
+                             (stats.note_cancel, ())):
+            stats.note_start()
+            self.box.change_engine.pending = object()
+            self.box.change_engine.tool_map = {1: 3}
+            method(*args)
+            self.assertIsNone(self.box.change_engine.pending)
+            self.assertEqual(self.box.change_engine.tool_map, {})
+
+    def test_sd_load_event_follows_file_and_stats_initialization(self):
+        stats = self.make_stats()
+        path = Path(self.directory.name) / 'synthetic.gcode'
+        path.write_text('T0\nG1 X10\n')
+        sd = virtual_sdcard.VirtualSD.__new__(virtual_sdcard.VirtualSD)
+        sd.printer = self.printer
+        sd.sdcard_dirname = self.directory.name
+        sd.gcode = self.printer.gcode
+        sd.print_stats = stats
+        sd.executor = SimpleNamespace(
+            submit=lambda function, *a, **kw: function(*a, **kw),
+            wrap_obj=lambda obj: obj)
+        self.printer.objects['virtual_sdcard'] = sd
+        observed = []
+
+        def loaded():
+            observed.append((stats.filename, Path(sd.current_file.name).name))
+
+        self.printer.register_event_handler('virtual_sdcard:load_file', loaded)
+        command = mock.Mock()
+        command.error = RuntimeError
+        sd._load_file(command, path.name)
+        self.addCleanup(sd.current_file.close)
+        self.assertEqual(observed, [('synthetic.gcode', 'synthetic.gcode')])
+        self.assertEqual(sd.file_position, 0)
+
+    def test_part_fan_override_uses_and_restores_upstream_speed_status(self):
+        physical = fan.Fan.__new__(fan.Fan)
+        physical.last_req_value = .2
+        physical.tachometer = fan.FanTachometer.__new__(fan.FanTachometer)
+        physical.tachometer._freq_counter = None
+        physical.gcrq = mock.Mock()
+        printer_fan = fan.PrinterFan.__new__(fan.PrinterFan)
+        printer_fan.fan = physical
+        self.printer.objects['fan'] = printer_fan
+        with self.box.part_fan_override(.8):
+            physical.gcrq.queue_gcode_request.assert_called_with(.8)
+        self.assertEqual(physical.gcrq.queue_gcode_request.call_args_list,
+                         [mock.call(.8), mock.call(.2)])
+        self.assertIs(self.box._zone(),
+                      self.printer.objects['extended_zone_transform'])
+
+    def test_readiness_waits_for_rfid_initialization(self):
+        self.box.address_manager.enumerate = mock.Mock(return_value=(
+            SimpleNamespace(errors=(), online={}, known={})))
+        observed = []
+        self.box._initialize_rfid = lambda: observed.append(
+            self.box.drivers_ready)
+        self.box._serial_ready()
+        self.printer.reactor.callbacks[-1](100.)
+        self.assertEqual(observed, [False])
+        self.assertTrue(self.box.drivers_ready)
+
+    def install_deferred_runout_sensor(self):
+        printer = self.printer
+        macro = printer.objects['gcode_macro'] = mock.Mock()
+        macro.load_template.return_value = SimpleNamespace(
+            render=lambda: 'BOX_RUNOUT_CHECK')
+        printer.objects['idle_timeout'] = SimpleNamespace(
+            get_status=lambda time: {'state': 'Printing'})
+        printer.objects['virtual_sdcard'] = SimpleNamespace(
+            is_active=lambda: True, gcode=printer.gcode)
+        parser = configparser.RawConfigParser()
+        section = 'filament_switch_sensor filament_sensor'
+        parser.read_dict({section: {'pause_on_runout': 'False',
+                                    'runout_gcode': 'BOX_RUNOUT_CHECK'}})
+        helper = filament_switch_sensor.RunoutHelper(ConfigWrapper(
+            printer, parser, {}, section))
+        helper.filament_present = True
+        helper._handle_ready()
+        printer.objects[section] = SimpleNamespace(runout_helper=helper)
+        self.box._printhead_cleared = mock.Mock()
+        self.box.runout_defer_distance = 50.
+        extruder = printer.objects['toolhead'].get_extruder()
+        extruder.find_past_position.return_value = 100.
+        self.box._install_runout_source_observer(103.)
+        helper.note_filament_present(103., False)
+        printer.reactor.callbacks.pop()(103.)
+        return helper, extruder
+
+    def test_runout_distance_fallback_counts_executed_net_extrusion(self):
+        helper, extruder = self.install_deferred_runout_sensor()
+        extruder.find_past_position.return_value = 80.
+        self.assertLess(self.box._poll_deferred_runout(104.),
+                        self.printer.reactor.NEVER)
+        extruder.find_past_position.return_value = 149.
+        self.box._poll_deferred_runout(105.)
+        self.printer.gcode.run_script.assert_not_called()
+        extruder.find_past_position.return_value = 150.
+        self.assertEqual(self.box._poll_deferred_runout(106.),
+                         self.printer.reactor.NEVER)
+        self.printer.gcode.run_script.assert_called_once_with(
+            'BOX_RUNOUT_CHECK\nM400')
+        self.assertFalse(self.box.runout_defer_active)
+
+    def test_infill_dispatch_cancels_distance_fallback(self):
+        helper, extruder = self.install_deferred_runout_sensor()
+        self.printer.gcode.run_script.side_effect = (
+            lambda script: self.box.cancel_runout_defer())
+        self.box._observe_sd_line(';TYPE:Internal infill')
+        self.printer.gcode.run_script.assert_called_once_with(
+            'BOX_RUNOUT_CHECK')
+        extruder.find_past_position.return_value = 200.
+        self.assertEqual(self.box._poll_deferred_runout(104.),
+                         self.printer.reactor.NEVER)
+        self.assertEqual(self.printer.gcode.run_script.call_count, 1)

@@ -1,0 +1,110 @@
+# K2 CFS integration
+
+The CFS stack was ported from
+[Jacob10383/kalico at ae3c05e](https://github.com/Jacob10383/kalico/tree/ae3c05e7449bfa6343ae26e9a7fe59dafed14350/klippy/extras),
+retaining GPLv3 attribution. `box_protocol` handles wire formats, `box_addr`
+handles stable identity/address assignment, `box` owns live state and physical
+operations, and `box_change` coordinates tool changes and recovery.
+`box_catalog` and `box_gcode` supply material and slicer metadata parsing.
+
+## Controller and profile contract
+
+`[box]` requires the shared `serial_485 serial485` transport and compatible
+Creality CFS firmware. Up to four boxes supply four slots each. Persisted box
+identities reserve preferred addresses but do not define the online topology.
+Discovery verifies identity after assignment and refuses to reassign an
+already online identity returned again by discovery. A wedged controller that
+reports ID 0 requires supervised physical recovery; the host does not flash it.
+
+The printhead sensor is `filament_switch_sensor filament_sensor`. Cutter
+feedback defaults to the source's nozzle-MCU PB9 input. Cutting requires the
+printer's qualified `cut_pos_x`; no machine-specific cutter calibration is
+supplied. The extended-zone service helper is loaded during configuration so
+cutter, wastebin and cleaning travel share its bounded corridor.
+
+Printer profiles must provide the corresponding fan, heater, sensor and MCU
+configuration. Macros such as HOME_IF_NEEDED and _RETRACT_WIPE remain in
+k2-unlocked-config. The driver supplies NOZZLE_CLEAN and the BOX commands;
+profiles that wrap an existing command must use deliberate command renaming.
+The existing mixed Cartographer/PRTouch workflow remains the profile's
+responsibility.
+
+## Persistence and readiness
+
+`state_path` defaults to `filament_box.json` beside the active printer
+configuration. An explicit path can retain an existing store during migration;
+do not replace it with another printer's runtime file. Profiles follow box
+identity rather than transient address. The external spool has a stable stored
+identity even when its displayed slot changes with online topology.
+
+Readiness is published after enumeration and RFID initialization. Disconnect
+invalidates operations, stops polling and cancels deferred runout. A new
+connection refreshes identity reservations from the persisted store. Results
+from an earlier connection cannot restore readiness after disconnect.
+
+RFID startup and insertion reads are optional persisted settings. Forced reads
+can move filament and occupy the shared transport for a long time; qualify
+these operations and controller response times before enabling automatic reads.
+Optional Spoolman integration uses Moonraker; it is not required for motion.
+
+## Loading, feeding and unloading
+
+Loading performs the firmware stage sequence with no automatic write retry.
+Printhead arrival and buffer completion are verified before the final nudge and
+steady-feed tracking. A missing sensor, timeout, buffer failure or transport
+loss prevents successful completion. The firmware owns steady feeding once
+tracking is enabled; the host monitors its state, encoder and printhead sensor.
+
+Unloading disables tracking, retracts the buffer/path and verifies that both
+CFS ownership and the printhead sensor are clear. A returned command response
+alone does not establish an empty path. Extruder retraction, cutting, hotend
+feed, purge and final-temperature handling are coordinated by the change
+executor, with checkpoints retained for retry and paused-print recovery.
+
+A likely clog during printing pauses the print and blocks ordinary resume
+until recovery is addressed. Ambiguous simultaneous hub paths publish a
+conflict and reject operations. Successful final state is required before
+committing the active slot or clearing a recovery checkpoint. A cutter that
+fails to return to standby after its bounded retries fails the operation; a
+failed Z return is also propagated.
+
+## Upstream lifecycle adaptations
+
+The upstream filament sensor emits insert/runout events after its existing
+startup, debounce and enable guards. Print completion, error, cancellation and
+reset emit lifecycle events that clear stale CFS recovery state. Virtual-SD
+file loading emits its event after file and print-stat initialization, allowing
+a validated tool map to be installed before print execution.
+
+Temperature waits use the upstream reactor and reject unverified temperature
+or cancelled heating. Part-fan overrides use the upstream speed status and
+restore the prior command. Failed service-motion state restoration requests
+shutdown rather than reporting a successful operation with temporary limits.
+
+`runout_defer_distance` defaults to zero, preserving immediate sensor fallback.
+A positive qualified distance lets the next infill marker trigger recovery
+first, with executed net extrusion bounding the delay. Retraction does not
+consume that distance budget. Deferral is cancelled on print reset or
+disconnect; missing extrusion-position data falls back to immediate recovery.
+
+## Validation and hardware qualification
+
+Run `python3 -m unittest discover -s test/k2` in the Klipper environment.
+Synthetic controllers and upstream helper classes exercise protocol envelopes,
+address verification, reconnects, stale enumeration, load stages, buffer and
+sensor failures, unload verification, coherent live state, hub conflicts,
+steady-feed clog response, retry checkpoints, hotend preparation, lifecycle
+events and bounded runout deferral.
+
+Before deployment, qualify each controller revision, addressing and hot-plug
+recovery, filament-path lengths, sensor polarity, cutter position/return,
+extended-zone geometry, hotend feed and purge, buffer behavior, runout distance,
+clog thresholds, broken filament, external-spool attendance and resume position.
+Verify fan/heater/G-code state after every failure and retry.
+
+Some firmware commands are long transactions. An active transaction or CFS
+session delays other requests on the shared UART, including motor diagnostics.
+Measure that latency and verify independent stall/stop behavior during loading,
+unloading and RFID reads. Loss of UART communication alone cannot prove an
+already running CFS motor stopped; qualify the firmware watchdog and recovery.
+No CFS hardware, cutter, heater or printer was operated for this port.

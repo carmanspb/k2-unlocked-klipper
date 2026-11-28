@@ -77,14 +77,18 @@ def saved_motion(printer, gcode, name):
     The toolhead stays where the block left it.
     """
     save_motion_limits(printer, gcode, name, include_gcode=True)
+    completed = False
     try:
         yield
+        completed = True
     finally:
         try:
             restore_motion_limits(gcode, name, include_gcode=True, move=0)
         except Exception:
-            # Keep the block's own outcome: its error, or its success.
             logging.exception("motion_limits: failed restoring %s", name)
+            printer.invoke_shutdown("Could not restore service motion state")
+            if completed:
+                raise
 
 
 def set_service_motion(
