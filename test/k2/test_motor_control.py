@@ -53,6 +53,9 @@ class Reactor:
     def completion(self):
         return Completion(self)
 
+    def mutex(self):
+        return nullcontext()
+
     def async_complete(self, completion, result):
         completion.result = result
 
@@ -434,6 +437,79 @@ class HostTests(unittest.TestCase):
                          self.printer.reactor.NEVER)
         self.assertFalse(self.control.is_ready)
         self.assertFalse(self.control.motor_params_init)
+
+    def test_dropped_override_write_blocks_readiness(self):
+        printer = Printer()
+        param = printer.firmware.registry.get_by_id("x", 0x46)
+        original = printer.firmware.reply
+
+        def drop_write(packet, **kwargs):
+            body = bytes(packet)
+            if body[:4] == bytes([0x82, body[1], 0, motor.FUNC_SYS_PARAM]):
+                if body[4:6] == b"\x01\x46":
+                    return serial_485.build_485_frame(
+                        0x82, motor.FUNC_SYS_PARAM, struct.pack("<f", 300.))
+            return original(packet, **kwargs)
+
+        bus = printer.objects["serial_485 serial485"]
+        bus.cmd_send_data_with_response.side_effect = (
+            lambda packet, *args, **kw: drop_write(packet))
+        control = motor.MotorControl(make_config(
+            printer, **{param.cfg_key: "123.0"}))
+        control.auto_retry = False
+        for callback in printer.nozzle.callbacks:
+            callback()
+        control._handle_serial485_ready()
+        for _ in range(15):
+            if control._startup_handler(100.) == printer.reactor.NEVER:
+                break
+        self.assertFalse(control.is_ready)
+        self.assertIn("verify_mismatch", control._startup_error)
+
+
+class NozzleConcurrencyTests(unittest.TestCase):
+    def test_overlapping_nozzle_requests_are_serialized_on_real_reactor(self):
+        import reactor
+
+        printer = Printer()
+        printer.reactor = loop = reactor.SelectReactor()
+        adapter = motor.NozzleTransparentTransportAdapter(printer.nozzle)
+        adapter._build_config()
+        results = []
+        errors = []
+        sent = []
+
+        def send(encoded, *args):
+            oid, packet, timeout = encoded
+            sent.append(packet)
+            callback = printer.nozzle.response
+            loop.register_callback(
+                lambda eventtime: callback(
+                    {"#sent_time": loop.monotonic(), "read": packet}),
+                loop.monotonic() + .02)
+
+        printer.nozzle._serial.raw_send_wait_ack.side_effect = send
+
+        def request(eventtime, packet):
+            try:
+                results.append(adapter.send(packet))
+            except Exception as exc:
+                errors.append(exc)
+            if len(results) + len(errors) == 2:
+                loop.end()
+
+        loop.register_callback(lambda eventtime: request(eventtime, b"first"))
+        loop.register_callback(lambda eventtime: request(eventtime, b"second"))
+        loop.register_callback(lambda eventtime: loop.end(),
+                               loop.monotonic() + 2.)
+        try:
+            loop.run()
+        finally:
+            loop.finalize()
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [b"first", b"second"])
+        self.assertEqual(sent, [b"first", b"second"])
+        self.assertIsNone(printer.nozzle.response)
 
 
 if __name__ == "__main__":

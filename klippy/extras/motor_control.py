@@ -2062,6 +2062,7 @@ class NozzleTransparentTransportAdapter:
         self._cmd_queue = None
         self._send_cmd = None
         self._send_busy = False
+        self._send_mutex = nozzle_mcu.get_printer().get_reactor().mutex()
         self.nozzle_mcu.register_config_callback(self._build_config)
 
     @classmethod
@@ -2179,19 +2180,18 @@ class NozzleTransparentTransportAdapter:
             raise RuntimeError("transparent transport shut down")
         attempts = self._coerce_attempts(attempts)
         host_timeout = self._host_response_timeout(timeout, response_timeout)
-        if self._send_busy:
-            raise RuntimeError(
-                "transparent transport send already in progress"
-            )
-        self._send_busy = True
-        try:
-            for _attempt in range(attempts):
-                response = self._send_once(packet, timeout, host_timeout)
-                if response is not None:
-                    return response
-            return None
-        finally:
-            self._send_busy = False
+        with self._send_mutex:
+            if self.nozzle_mcu.get_printer().is_shutdown():
+                raise RuntimeError("transparent transport shut down")
+            self._send_busy = True
+            try:
+                for _attempt in range(attempts):
+                    response = self._send_once(packet, timeout, host_timeout)
+                    if response is not None:
+                        return response
+                return None
+            finally:
+                self._send_busy = False
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -4036,6 +4036,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                 "write_error",
                 "verify_error",
                 "verify_mismatch",
+                "apply_error",
             )
         ]
         if writes:
@@ -4053,6 +4054,10 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                     self._startup_action_error_text(action),
                 )
             )
+        if errors:
+            raise RuntimeError(
+                "Unverified motor overrides for %s: %s" % (
+                    axis, ", ".join(a["op"] for a in errors)))
         return actions
 
     def _read_startup_axis_calibration(
