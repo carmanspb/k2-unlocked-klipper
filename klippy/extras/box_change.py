@@ -737,7 +737,7 @@ class BoxChangeEngine:
             )
         return True
 
-    def unload(self, gcmd, manual=False, cfs_only=False):
+    def unload(self, gcmd, manual=False, cfs_only=False, expected_slot=None):
         """Complete user-facing unload for physical or external filament.
 
         cfs_only leaves anything not fed from a CFS slot alone.
@@ -751,6 +751,8 @@ class BoxChangeEngine:
             )
         if live.loaded_slot is None:
             raise gcmd.error("[BOX]: CFS loaded-slot state is unavailable")
+        if expected_slot is not None and live.loaded_slot != expected_slot:
+            raise gcmd.error("[BOX]: Loaded slot changed before unload")
         if live.loaded_slot < 0 and live.filament_detected is False:
             self.box.enable_filament_sensor()
             self.box.clear_hotend_feed_pending()
@@ -2234,6 +2236,11 @@ class BoxChangeEngine:
             self.box.set_hotend_filament(slot, self._effective_temp(slot))
 
     def _effective_temp(self, slot, source=False):
+        value = self._profile_effective_temp(slot, source)
+        floor = getattr(self, "service_temperature_floor", None)
+        return value if floor is None else max(value, math.ceil(floor))
+
+    def _profile_effective_temp(self, slot, source=False):
         if not self.box.is_valid_slot(slot):
             return self.default_temp
         if self._parsed_is_current():

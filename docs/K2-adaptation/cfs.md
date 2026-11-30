@@ -7,6 +7,9 @@ handles stable identity/address assignment, `box` owns live state and physical
 operations, and `box_change` coordinates tool changes and recovery.
 `box_catalog` and `box_gcode` supply material and slicer metadata parsing.
 
+The [shared CFS API](cfs-api.md) exposes versioned requests and bounded
+results for Moonraker clients without duplicating native execution.
+
 ## Controller and profile contract
 
 `[box]` requires the shared `serial_485 serial485` transport and compatible

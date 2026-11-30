@@ -1,0 +1,677 @@
+# Shared CFS API regressions; all backend and controller I/O is simulated.
+# This file may be distributed under the terms of the GNU GPLv3 license.
+import copy
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+import test_cfs_lifecycle as lifecycle
+import test_cfs_pipeline as pipeline
+from extras import box_api
+from webhooks import WebHooks, WebRequest
+
+
+class Mutex:
+    def __init__(self):
+        self.busy = False
+
+    def test(self):
+        return self.busy
+
+    def __enter__(self):
+        self.busy = True
+
+    def __exit__(self, *args):
+        self.busy = False
+
+
+class CFSAPITests(unittest.TestCase):
+    def setUp(self):
+        lifecycle.CFSLifecycleTests.setUp(self)
+        self.api = self.box.api
+        self.box.drivers_ready = True
+        self.box.drivers = {1: mock.Mock()}
+        self.box.box_ids = {1: bytes(range(12))}
+        self.printer.objects["print_stats"] = SimpleNamespace(state="standby")
+        self.printer.objects["filament_switch_sensor filament_sensor"] = (
+            SimpleNamespace(
+                runout_helper=SimpleNamespace(
+                    min_event_systime=0.0, event_delay=3.0
+                )
+            )
+        )
+        self.printer.objects["pause_resume"].is_paused = False
+        self.printer.objects["heaters"] = SimpleNamespace(
+            lookup_heater=lambda name: SimpleNamespace(
+                min_extrude_temp=170.0, max_temp=350.0
+            )
+        )
+        self.mutex = Mutex()
+        self.printer.gcode.get_mutex.return_value = self.mutex
+        self.engine = self.box.change_engine
+        self.engine.select_slot = mock.Mock(return_value=True)
+        self.engine.unload = mock.Mock(return_value=None)
+        self.callbacks = self.printer.reactor.callbacks
+        self.callbacks.clear()
+
+    def request(self, operation="load", slot=0, **kw):
+        return dict(
+            api_version=1,
+            request_id=self.api.info()["next_request_id"],
+            operation=operation,
+            slot=slot,
+            topology=self.api.info()["topology"],
+            **kw
+        )
+
+    def run_request(self, request=None):
+        request = self.request() if request is None else request
+        self.api.submit(request)
+        self.callbacks.pop(0)(100.0)
+        return self.api.result(
+            dict(api_version=1, request_id=request["request_id"])
+        )["operation"]
+
+    def assert_error(self, code, function, *args, **kwargs):
+        with self.assertRaises(box_api.APIError) as caught:
+            function(*args, **kwargs)
+        self.assertEqual(caught.exception.code, code)
+
+    def test_real_webhooks_list_endpoints_and_envelopes(self):
+        hooks = WebHooks.__new__(WebHooks)
+        hooks._endpoints = {}
+        self.api.register_endpoints(hooks)
+        listing = WebRequest(None, b'{"id":1,"method":"list_endpoints"}')
+        hooks._handle_list_endpoints(listing)
+        self.assertEqual(
+            set(listing.response["endpoints"]),
+            {
+                "box/api/" + name
+                for name in ("info", "profile", "submit", "result", "cancel")
+            },
+        )
+        request = WebRequest(
+            None,
+            json.dumps(
+                dict(
+                    id=2,
+                    method="box/api/profile",
+                    params=dict(request=dict(api_version=2, slot=0)),
+                )
+            ).encode(),
+        )
+        hooks._endpoints[request.method](request)
+        self.assertFalse(request.response["ok"])
+        self.assertEqual(
+            request.response["error"]["code"], "unsupported_version"
+        )
+        request = WebRequest(None, b'{"method":"box/api/info"}')
+        hooks._endpoints[request.method](request)
+        self.assertTrue(request.response["ok"])
+        self.assertEqual(request.response["api_version"], 1)
+        self.assertIs(self.printer.objects["box_api"], self.api)
+
+    def test_ack_does_not_execute_and_duplicate_never_replays(self):
+        request = self.request()
+        result = self.api.submit(request)["operation"]
+        self.assertEqual(result["state"], "accepted")
+        self.assertFalse(result["terminal"])
+        self.engine.select_slot.assert_not_called()
+        self.api.submit(copy.deepcopy(request))
+        self.assertEqual(len(self.callbacks), 1)
+        self.callbacks.pop()(100.0)
+        result = self.api.submit(request)["operation"]
+        self.assertEqual(result["state"], "succeeded")
+        self.engine.select_slot.assert_called_once()
+        self.assertEqual(self.callbacks, [])
+        changed = dict(request, slot=1)
+        self.assert_error("id_conflict", self.api.submit, changed)
+
+    def test_bounded_history_rejects_expired_and_other_boot_ids(self):
+        first = self.request()
+        self.run_request(first)
+        for unused in range(box_api.RESULT_LIMIT):
+            self.run_request()
+        self.assertEqual(len(self.api.get_status(100.0)["results"]), 32)
+        self.assert_error("result_expired", self.api.submit, first)
+        request = self.request()
+        request["request_id"] = "another_boot:1"
+        self.assert_error("unknown_session", self.api.submit, request)
+        self.assertEqual(self.engine.select_slot.call_count, 33)
+
+    def test_busy_does_not_consume_id_and_queued_cancel_is_bounded(self):
+        request = self.request()
+        self.api.submit(request)
+        next_request = self.request()
+        self.assert_error("busy", self.api.submit, next_request)
+        result = self.api.cancel(
+            dict(api_version=1, request_id=request["request_id"])
+        )["operation"]
+        self.assertEqual(result["state"], "cancelled")
+        self.assertFalse(result["started"])
+        # Queued cancellation must not abort an unrelated native command.
+        self.box.check_operation_abort(self.box.fault_generation)
+        self.assert_error("busy", self.api.submit, next_request)
+        self.assertEqual(len(self.callbacks), 1)
+        self.callbacks.pop()(100.0)
+        self.assertIsNone(self.api.active)
+        self.engine.select_slot.assert_not_called()
+        self.assertEqual(
+            self.api.info()["next_request_id"], next_request["request_id"]
+        )
+
+    def test_cancel_or_disconnect_while_waiting_for_mutex_never_executes(self):
+        for disconnect in (False, True):
+            request = self.request()
+            self.api.submit(request)
+            original_enter = self.mutex.__enter__
+
+            def acquire_after_yield():
+                original_enter()
+                if disconnect:
+                    self.api._connection_lost()
+                else:
+                    self.api.cancel(
+                        dict(api_version=1, request_id=request["request_id"])
+                    )
+
+            with mock.patch.object(
+                Mutex, "__enter__", side_effect=acquire_after_yield
+            ):
+                self.callbacks.pop()(100.0)
+            result = self.api.submit(request)["operation"]
+            self.assertEqual(
+                result["state"], "failed" if disconnect else "cancelled"
+            )
+            self.assertTrue(result["terminal"])
+            self.assertFalse(result["started"])
+            self.assertIsNone(result["progress"])
+            self.assertIsNone(self.api.active)
+            self.engine.select_slot.assert_not_called()
+
+    def test_context_is_revalidated_before_execution(self):
+        request = self.request()
+        self.api.submit(request)
+        self.engine.operation = SimpleNamespace(
+            state="waiting", status=lambda time: dict(step="unrelated")
+        )
+        self.box._connection_generation += 1
+        self.callbacks.pop()(100.0)
+        result = self.api.result(
+            dict(api_version=1, request_id=request["request_id"])
+        )["operation"]
+        self.assertEqual(result["error"]["code"], "stale_topology")
+        self.assertFalse(result["started"])
+        self.assertIsNone(result["progress"])
+        self.engine.select_slot.assert_not_called()
+
+    def test_fault_generation_is_captured_at_acceptance(self):
+        request = self.request()
+        self.api.submit(request)
+        self.box.fault_generation += 1
+        self.callbacks.pop()(100.0)
+        result = self.api.submit(request)["operation"]
+        self.assertEqual(result["state"], "failed")
+        self.engine.select_slot.assert_not_called()
+
+    def test_temperature_floor_is_validated_and_restored(self):
+        self.engine.service_temperature_floor = 190
+        observed = []
+        self.engine.select_slot.side_effect = lambda *a, **k: observed.append(
+            self.engine.service_temperature_floor
+        )
+        result = self.run_request(self.request(temperature=225.5))
+        self.assertEqual(result["state"], "succeeded")
+        self.assertEqual(observed, [225.5])
+        self.assertEqual(self.engine.service_temperature_floor, 190)
+        for temperature in (
+            True,
+            169,
+            350.1,
+            float("nan"),
+            float("inf"),
+            10**400,
+            "220",
+        ):
+            self.assert_error(
+                "invalid_temperature",
+                self.api.submit,
+                self.request(temperature=temperature),
+            )
+        self.assertEqual(self.engine.select_slot.call_count, 1)
+
+    def test_unload_and_external_are_delegated(self):
+        self.run_request(self.request("unload", "loaded"))
+        self.assertIsNone(self.engine.unload.call_args.kwargs["expected_slot"])
+        self.run_request(self.request("unload", "external"))
+        self.assertEqual(
+            self.engine.unload.call_args.kwargs["expected_slot"],
+            self.box.external_slot,
+        )
+        self.run_request(self.request(slot="external"))
+        self.assertEqual(
+            self.engine.select_slot.call_args.args[1], self.box.external_slot
+        )
+        self.assert_error(
+            "unknown_slot", self.api.submit, self.request(slot=4)
+        )
+        self.assert_error(
+            "invalid_slot",
+            self.api.submit,
+            self.request("rfid_refresh", "external"),
+        )
+
+    def test_printing_homing_offline_and_native_operation_are_unavailable(
+        self,
+    ):
+        self.printer.objects["print_stats"].state = "printing"
+        self.assert_error("printing", self.api.submit, self.request())
+        self.printer.objects["print_stats"].state = "paused"
+        self.printer.objects["homing"] = SimpleNamespace(
+            has_active_homing_session=lambda: True
+        )
+        self.assert_error("busy", self.api.submit, self.request())
+        del self.printer.objects["homing"]
+        self.box.operation_depth = 1
+        self.assert_error("busy", self.api.submit, self.request())
+        self.box.operation_depth = 0
+        self.box.drivers_ready = False
+        self.assert_error("not_ready", self.api.submit, self.request())
+        del self.printer.objects["heaters"]
+        self.assert_error(
+            "not_ready",
+            self.api.submit,
+            self.request(slot="external", temperature=220),
+        )
+
+    def test_waiting_and_failure_are_terminal_and_restore_temperature(self):
+        self.engine.select_slot.return_value = False
+        self.engine.operation = SimpleNamespace(
+            state="waiting", status=lambda time: dict(state="waiting", step=3)
+        )
+        result = self.run_request()
+        self.assertEqual(result["state"], "waiting_for_user")
+        self.assertTrue(result["terminal"])
+        self.engine.operation = None
+        self.engine.select_slot.side_effect = RuntimeError("native failure")
+        result = self.run_request(self.request(temperature=230))
+        self.assertEqual(result["state"], "failed")
+        self.assertTrue(result["uncertain"])
+        self.assertIsNone(self.engine.service_temperature_floor)
+
+    def test_running_progress_duplicate_and_cooperative_cancel(self):
+        request = self.request()
+
+        def execute(*a, **kw):
+            self.engine.operation = SimpleNamespace(
+                state="running",
+                status=lambda time: dict(state="running", step=2),
+            )
+            result = self.api.submit(request)["operation"]
+            self.assertEqual(result["progress"]["step"], 2)
+            self.assertEqual(result["state"], "running")
+            self.api.cancel(
+                dict(api_version=1, request_id=request["request_id"])
+            )
+            # Native workflows may catch aborts and return False.
+            return False
+
+        self.engine.select_slot.side_effect = execute
+        result = self.run_request(request)
+        self.assertEqual(result["state"], "cancelled")
+        self.assertTrue(result["uncertain"])
+        self.engine.select_slot.assert_called_once()
+
+    def test_native_fault_is_not_misreported_as_cancellation(self):
+        request = self.request()
+
+        def execute(*a, **kw):
+            self.api.cancel(
+                dict(api_version=1, request_id=request["request_id"])
+            )
+            self.box.fault_generation += 1
+            return False
+
+        self.engine.select_slot.side_effect = execute
+        self.assertEqual(self.run_request(request)["state"], "failed")
+
+    def test_disconnect_retains_uncertain_result_without_retry(self):
+        request = self.request()
+        self.engine.select_slot.side_effect = lambda *a, **k: (
+            self.printer.send_event("serial_485:disconnect", "test")
+        )
+        result = self.run_request(request)
+        self.assertEqual(result["state"], "failed")
+        self.assertTrue(result["uncertain"])
+        self.assertEqual(result["error"]["code"], "connection_lost")
+        self.api.submit(request)
+        self.engine.select_slot.assert_called_once()
+
+    def read_profile(self):
+        return self.api.profile(dict(api_version=1, slot=0))
+
+    def update_profile(self, changes, **kw):
+        current = self.read_profile()
+        request = dict(
+            api_version=1,
+            slot=0,
+            changes=changes,
+            if_revision=current["revision"],
+            topology=current["topology"],
+        )
+        request.update(kw)
+        return self.api.profile(request)
+
+    def test_profile_atomic_update_readback_and_field_policy(self):
+        self.box.set_profile(
+            0, dict(material="PLA", spoolman_id=42, rfid_reserve="RFID-42")
+        )
+        result = self.update_profile(
+            dict(
+                material=" petg ",
+                color="12abef",
+                brand="Example",
+                name="Spool",
+            )
+        )
+        profile = result["profile"]
+        self.assertEqual(profile["material"], "PETG")
+        self.assertEqual(profile["color"], "#12ABEF")
+        self.assertEqual(profile["spoolman_id"], 42)
+        self.assertEqual(profile["rfid_reserve"], "RFID-42")
+        self.assertEqual(
+            profile["target_temperature"], self.box.slot_target_temp(0)
+        )
+        for field in box_api.UNSUPPORTED_FIELDS:
+            self.assertIsNone(profile[field])
+            self.assert_error(
+                "unsupported_field", self.update_profile, {field: 220}
+            )
+        for field in box_api.READ_ONLY_FIELDS:
+            self.assert_error(
+                "read_only_field", self.update_profile, {field: 220}
+            )
+        self.assert_error(
+            "profile_conflict",
+            self.update_profile,
+            {"name": "New"},
+            if_revision="obsolete",
+        )
+        self.assert_error(
+            "stale_topology",
+            self.update_profile,
+            {"name": "New"},
+            topology="obsolete",
+        )
+
+    def test_failed_profile_persistence_restores_memory_and_file(self):
+        self.update_profile({"name": "Before"})
+        before = self.read_profile()
+        path = Path(self.box.store.path)
+        disk = path.read_bytes()
+        with mock.patch("extras.box.os.replace", side_effect=OSError("disk")):
+            self.assert_error(
+                "persistence_failed", self.update_profile, {"name": "After"}
+            )
+        self.assertEqual(self.read_profile(), before)
+        self.assertEqual(path.read_bytes(), disk)
+
+    def test_profile_validation_and_serialization(self):
+        for changes in (
+            {"name": "x\ny"},
+            {"brand": "x" * 129},
+            {"color": "0FF00FF"},
+            {"color": "#bad"},
+            {"name": 3},
+            {1: "value"},
+            {},
+        ):
+            self.assert_error("invalid_profile", self.update_profile, changes)
+        self.mutex.busy = True
+        self.assert_error("busy", self.update_profile, {"name": "New"})
+
+    def prepare_rfid(self, outcome="applied", asynchronous=False):
+        self.box.read_live_state = mock.Mock()
+        self.box.box_replies = {1: SimpleNamespace(box_state=0)}
+        self.resolved = None
+
+        def force(address, driver, mask, reason, on_result, validate):
+            validate()
+            self.assertEqual((address, mask), (1, 1))
+            if asynchronous:
+                on_result(0, "pending")
+                self.resolved = on_result
+            else:
+                on_result(0, outcome)
+
+        self.box._force_rfid_results = mock.Mock(side_effect=force)
+
+    def test_explicit_rfid_terminal_outcomes(self):
+        for outcome, state in (
+            ("applied", "succeeded"),
+            ("no_tag", "succeeded"),
+            ("invalid", "failed"),
+            ("unmapped", "waiting_for_user"),
+        ):
+            self.prepare_rfid(outcome)
+            result = self.run_request(self.request("rfid_refresh"))
+            self.assertEqual(result["state"], state)
+            self.assertEqual(result["result"]["outcome"], outcome)
+            self.assertIn("profile", result["result"])
+
+    def test_rfid_busy_and_failed_read_never_claim_completion(self):
+        self.prepare_rfid()
+        self.box.box_replies[1].box_state = 1
+        result = self.run_request(self.request("rfid_refresh"))
+        self.assertEqual(result["state"], "failed")
+        self.box._force_rfid_results.assert_not_called()
+        self.box.box_replies[1].box_state = 0
+        self.box._force_rfid_results.side_effect = RuntimeError("timeout")
+        result = self.run_request(self.request("rfid_refresh"))
+        self.assertEqual(result["state"], "failed")
+
+    def test_async_metadata_keeps_ownership_until_native_callback(self):
+        self.prepare_rfid(asynchronous=True)
+        request = self.request("rfid_refresh")
+        result = self.run_request(request)
+        self.assertEqual(result["state"], "resolving_metadata")
+        self.assertFalse(result["terminal"])
+        self.assert_error("busy", self.api.submit, self.request())
+        self.resolved(0, "applied")
+        self.assertIsNone(self.api.active)
+        result = self.api.submit(request)["operation"]
+        self.assertEqual(result["state"], "succeeded")
+        self.box._force_rfid_results.assert_called_once()
+
+    def test_rfid_metadata_never_claims_unrelated_native_motion_progress(self):
+        self.prepare_rfid(asynchronous=True)
+        request = self.request("rfid_refresh")
+        self.run_request(request)
+        self.engine.operation = SimpleNamespace(
+            state="running",
+            status=lambda time: dict(kind="unload", step="cutting"),
+        )
+        result = self.api.submit(request)["operation"]
+        self.assertEqual(result["state"], "resolving_metadata")
+        self.assertIsNone(result["progress"])
+        self.resolved(0, "applied")
+        result = self.api.submit(request)["operation"]
+        self.assertEqual(result["state"], "succeeded")
+        self.assertIsNone(result["progress"])
+
+    def test_async_cancel_and_disconnect_ignore_late_metadata(self):
+        for disconnect in (False, True):
+            self.prepare_rfid(asynchronous=True)
+            request = self.request("rfid_refresh")
+            self.run_request(request)
+            if disconnect:
+                self.api._connection_lost()
+                state = "failed"
+            else:
+                self.api.cancel(
+                    dict(api_version=1, request_id=request["request_id"])
+                )
+                state = "cancelled"
+            self.assertEqual(self.api.active, request["request_id"])
+            self.assert_error("busy", self.api.submit, self.request())
+            self.resolved(0, "applied")
+            self.assertIsNone(self.api.active)
+            self.assertEqual(
+                self.api.submit(request)["operation"]["state"], state
+            )
+
+    def test_failed_rfid_after_worker_start_drains_and_invalidates_worker(
+        self,
+    ):
+        self.prepare_rfid(asynchronous=True)
+        force = self.box._force_rfid_results.side_effect
+
+        def fail_after_start(*args, **kwargs):
+            force(*args, **kwargs)
+            raise RuntimeError("remaining-percent query failed")
+
+        self.box._force_rfid_results.side_effect = fail_after_start
+        request = self.request("rfid_refresh")
+        result = self.run_request(request)
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(self.api.active, request["request_id"])
+        self.assert_error("busy", self.api.submit, self.request())
+        self.resolved(0, "stale")
+        self.assertIsNone(self.api.active)
+        self.assertEqual(
+            self.api.submit(request)["operation"]["state"], "failed"
+        )
+
+    def test_native_forced_rfid_reports_no_tag_and_rejects_stale_context(self):
+        driver = self.box.drivers[1]
+        driver.force_rfid_read.return_value = SimpleNamespace(status=0)
+        driver.query_rfid_records.return_value = SimpleNamespace(
+            status=0, records={"A": "none"}, fields={}
+        )
+        observed = []
+        for record, expected in (("none", "no_tag"), ("", "invalid")):
+            driver.query_rfid_records.return_value.records["A"] = record
+            self.box._force_rfid_results(
+                1,
+                driver,
+                1,
+                "test",
+                on_result=lambda slot, outcome: observed.append(
+                    (slot, outcome)
+                ),
+            )
+            self.assertEqual(observed[-1], (0, expected))
+        driver.query_rfid_records.reset_mock()
+
+        def stale():
+            raise box_api.APIError("stale_topology", "changed")
+
+        self.assert_error(
+            "stale_topology",
+            self.box._force_rfid_results,
+            1,
+            driver,
+            1,
+            "test",
+            validate=stale,
+        )
+        driver.query_rfid_records.assert_not_called()
+
+    def test_native_rfid_signals_pending_metadata_before_completion(self):
+        outcomes = []
+        with mock.patch.object(self.box, "_request_spoolman_profile") as fetch:
+            self.assertTrue(
+                self.box._apply_rfid_record(
+                    0, "X" * 40, {"reserve": "42"}, outcomes.append
+                )
+            )
+        self.assertEqual(outcomes, ["pending"])
+        fetch.call_args.args[-1]("applied")
+        self.assertEqual(outcomes, ["pending", "applied"])
+
+    def test_atomic_store_rolls_back_spool_unlink_on_save_failure(self):
+        self.box.set_profile(1, dict(name="Existing", spoolman_id=42))
+        before = copy.deepcopy(self.box.store.data)
+        with mock.patch.object(self.box.store, "save", side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.box.set_profile(
+                    0, dict(name="Replacement", spoolman_id=42)
+                )
+        self.assertEqual(self.box.store.data, before)
+
+    def test_native_spoolman_completion_and_stale_callback(self):
+        spool = dict(
+            id=42,
+            filament=dict(
+                material="PLA",
+                color_hex="ABCDEF",
+                name="Example",
+                vendor=dict(name="Vendor"),
+            ),
+        )
+        outcomes = []
+        for stale in (False, True):
+            with mock.patch(
+                "extras.box.threading.Thread"
+            ) as thread, mock.patch(
+                "extras.box._fetch_spoolman_spool", return_value=spool
+            ):
+                self.box._request_spoolman_profile(
+                    0,
+                    42,
+                    "X" * 40,
+                    {"reserve": "42"},
+                    on_resolved=outcomes.append,
+                )
+                thread.call_args.kwargs["target"]()
+            if stale:
+                self.box._invalidate_spoolman(0)
+            self.callbacks.pop()(100.0)
+            self.assertEqual(outcomes[-1], "stale" if stale else "applied")
+        self.assertEqual(self.read_profile()["profile"]["spoolman_id"], 42)
+
+    def test_native_temperature_floor_preserves_hotter_profile(self):
+        self.engine._profile_effective_temp = mock.Mock(return_value=240)
+        self.engine.service_temperature_floor = 220.1
+        self.assertEqual(self.engine._effective_temp(0), 240)
+        self.engine.service_temperature_floor = 250.1
+        self.assertEqual(self.engine._effective_temp(0), 251)
+
+    def test_native_unload_rejects_changed_source_before_actuation(self):
+        self.box.read_live_state = mock.Mock(
+            return_value=SimpleNamespace(loaded_slot=1)
+        )
+        command = mock.Mock(error=RuntimeError)
+        with self.assertRaisesRegex(RuntimeError, "Loaded slot changed"):
+            type(self.engine).unload(self.engine, command, expected_slot=0)
+        self.assertIsNone(self.engine.operation)
+
+
+class CFSAPINativeFeedTests(unittest.TestCase):
+    def setUp(self):
+        pipeline.CFSPipelineTests.setUp(self)
+
+    def test_api_cancellation_runs_native_feed_exit_cleanup(self):
+        api = self.box.api
+        request = dict(
+            api_version=1,
+            request_id=api.info()["next_request_id"],
+            topology=api.info()["topology"],
+            operation="load",
+            slot=0,
+        )
+        self.printer.gcode.get_mutex.return_value = Mutex()
+        self.box.change_engine.select_slot = lambda *a, **kw: (
+            self.box.physical_load(0)
+        )
+        self.controller.on_feed = lambda: api.cancel(
+            dict(api_version=1, request_id=request["request_id"])
+        )
+        api.submit(request)
+        self.printer.reactor.callbacks.pop()(100.0)
+        result = api.submit(request)["operation"]
+        self.assertEqual(result["state"], "cancelled")
+        self.assertEqual(self.controller.stages, [0, 4, 5, 6])
+        self.assertEqual(self.controller.tracking_requests, [False])
