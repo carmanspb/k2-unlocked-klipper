@@ -28,15 +28,48 @@ python klippy/klippy.py --import-test
 git diff --check
 ```
 
-At the integration-compatibility snapshot, all 193 focused tests passed on
-Python 3.10 and Python 3.14. All 38 upstream host test files also passed using
-`scripts/test_klippy.py` and MCU dictionaries from upstream commit
-`7558e8c2f6f3f2ca4b5ff1ddd85d2b82f0c3881d`. The Python 3.10 test environment used CFFI 1.15.1; the Python 3.14
-environment used newer compatible dependencies. These runs do not establish
-compatibility with the vendor Python environment. These host cases protect
-upstream behavior; they do not contain the stock K2 firmware dictionaries. Import checks
-do not establish full printer startup. GitHub Actions has not supplied a run for
-this fork, so these are local validation results.
+## GitHub Actions and required checks
+
+The [Build test workflow](../../.github/workflows/build-test.yaml) runs for
+all pull requests and pushes to `master`. It also supports manual runs from
+Actions. Superseded runs for the same PR are cancelled. The job uses a
+GitHub-hosted Ubuntu 22.04 runner; no printer or self-hosted runner is needed.
+
+`build` runs whitespace checks, compiles every MCU test configuration,
+checks all Klipper module imports, runs `test/k2`, and runs all upstream
+host test cases. It creates the MCU dictionaries from the tested source
+and uploads them as the `data-dict` artifact after a successful run.
+
+CI uses Python 3.10, supplied by Ubuntu 22.04. The K2 extensions require
+Python 3.10 or newer, so the former Python 2 environment and import/host
+runs are not part of this fork's CI. Python 3 host coverage and the full MCU
+configuration set remain enabled.
+
+The repository's PR rules require `build` from the GitHub Actions app and
+an up-to-date target branch. The configuration is recorded in
+[pr-and-ci-protection.json](../../.github/rulesets/pr-and-ci-protection.json).
+This rule supplements the separate owner-only merge rule. Passing tests do
+not grant permission to merge or establish hardware qualification.
+
+Forks must activate Actions before events can produce runs. If a workflow
+is listed as active but no run appears, explicitly enable repository Actions
+and the build workflow, then generate a fresh PR event. Verify a real run;
+the enabled setting alone does not establish that CI executed. New forks
+must also apply their own required-check rules.
+
+For a full local reproduction, use a disposable Ubuntu 22.04 environment:
+
+```sh
+./scripts/ci-install.sh
+./scripts/ci-build.sh
+```
+
+The install script uses `sudo apt-get` and downloads compiler toolchains.
+The build script replaces local MCU build output. Run it in a dedicated
+checkout, not a deployed printer installation. Inspect the Actions logs
+for the exact test counts and tested commit. Automated tests use simulated
+hardware and do not establish full printer startup or vendor firmware
+compatibility.
 
 ## Companion contracts
 
