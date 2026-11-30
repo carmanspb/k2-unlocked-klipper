@@ -10,7 +10,6 @@ BUILD_DIR=${PWD}/ci_build
 export PATH=${BUILD_DIR}/pru-elf/bin:${PATH}
 export PATH=${BUILD_DIR}/or1k-elf/bin:${PATH}
 PYTHON=${BUILD_DIR}/python-env/bin/python
-PYTHON2=${BUILD_DIR}/python2-env/bin/python
 
 
 ######################################################################
@@ -74,14 +73,6 @@ start_test k2 "Test K2 host extensions (Python3)"
 $PYTHON -m unittest discover -s test/k2 -v
 finish_test k2 "Test K2 host extensions (Python3)"
 
-start_test klippy "Test klippy import (Python2)"
-$PYTHON2 klippy/klippy.py --import-test
-finish_test klippy "Test klippy import (Python2)"
-
 start_test klippy "Test invoke klippy (Python3)"
 $PYTHON scripts/test_klippy.py -d ${DICTDIR} test/klippy/*.test
 finish_test klippy "Test invoke klippy (Python3)"
-
-start_test klippy "Test invoke klippy (Python2)"
-$PYTHON2 scripts/test_klippy.py -d ${DICTDIR} test/klippy/*.test
-finish_test klippy "Test invoke klippy (Python2)"
