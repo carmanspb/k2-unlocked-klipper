@@ -15,6 +15,13 @@ WRITE_FLASH = 0x04
 READ_ADC = 0x06
 MOVE = 0x08
 UNSET = b"\xff" * 4
+MANUAL_GUIDE = (
+    "Follow Creality's K2 Series Manual Tensioning guide for the K2 Plus, "
+    "then recheck belt tension.")
+CALIBRATION_GUIDE = (
+    "Switch back to Creality firmware and follow the K2 Plus Belt Auto "
+    "Tensioning Module Calibration Process using Creality calibration "
+    "firmware.")
 
 
 class K2BeltTension:
@@ -91,7 +98,14 @@ class K2BeltTension:
         for count in range(3):
             if count:
                 self.reactor.pause(self.reactor.monotonic() + .12)
-            raw = self._request(axis, READ_ADC, b"", 4)
+            try:
+                raw = self._request(axis, READ_ADC, b"", 4)
+            except self.printer.command_error as exc:
+                raise self.printer.command_error(
+                    "Klipper could not read the %s belt tension sensor. "
+                    "Check the tensioner cable and connector before retrying. "
+                    "If the error persists, contact Creality support. (%s)"
+                    % (axis, exc)) from exc
             values.append(int.from_bytes(raw, "big", signed=True))
         adc = int(median(values))
         lo, hi = info["calibration"]
@@ -141,12 +155,25 @@ class K2BeltTension:
         readings = {axis: self._read(axis) for axis in axes}
         for axis, info in readings.items():
             tension = self._measure(axis, info)
-            if (info["position"] is None or tension is None
-                    or not 10. <= tension <= self.high * 1.25):
+            if tension is None:
                 raise gcmd.error(
-                    "Belt %s is outside the adjustment range" % axis)
+                    "%s belt tension module calibration is missing or invalid. "
+                    "Automatic adjustment stopped. %s"
+                    % (axis, CALIBRATION_GUIDE))
+            if info["position"] is None:
+                raise gcmd.error(
+                    "%s tensioner slider position is unknown. Contact Creality "
+                    "support to restore the slider reference before retrying."
+                    % axis)
+            self._check_tension_range(gcmd, axis, tension)
         for axis, info in readings.items():
             self._adjust_axis(gcmd, axis, info, target)
+
+    def _check_tension_range(self, gcmd, axis, tension):
+        if not 10. <= tension <= self.high * 1.25:
+            raise gcmd.error(
+                "%s belt tension measured %.1f N, outside the automatic "
+                "adjustment range. %s" % (axis, tension, MANUAL_GUIDE))
 
     def _adjust_axis(self, gcmd, axis, info, target):
         # Track acknowledged moves and persist once at the end of the operation.
@@ -156,17 +183,22 @@ class K2BeltTension:
         try:
             while True:
                 tension = self._measure(axis, info)
-                if not 10. <= tension <= self.high * 1.25:
-                    raise gcmd.error("Belt %s tension out of range" % axis)
+                self._check_tension_range(gcmd, axis, tension)
                 error = target - tension
                 if abs(error) <= target * self.tolerance:
                     break
                 if total_steps >= 120:
                     raise gcmd.error(
-                        "Belt %s did not reach target within the limit" % axis)
+                        "%s belt is still %s after automatic adjustment. "
+                        "Measured %.1f N, target %.1f N. %s"
+                        % (axis, "too loose" if error > 0 else "too tight",
+                           tension, target, MANUAL_GUIDE))
                 if (previous_error is not None
                         and abs(error) > abs(previous_error) + 2.):
-                    raise gcmd.error("Belt %s moved away from target" % axis)
+                    raise gcmd.error(
+                        "Automatic adjustment stopped because the %s belt "
+                        "tension moved farther from the target. %s"
+                        % (axis, MANUAL_GUIDE))
                 previous_error = error
                 steps = min(6, max(1, round(abs(error))), 120 - total_steps)
                 position = info["position"] + (steps if error > 0 else -steps)
@@ -181,8 +213,9 @@ class K2BeltTension:
                     self.uncertain_axes.add(axis)
                     info["position"] = None
                     raise gcmd.error(
-                        "Belt %s slider position is unknown after a MOVE "
-                        "failure. Reconcile the slider before retrying."
+                        "%s tensioner slider position is unknown after a move. "
+                        "Contact Creality support to restore the slider "
+                        "reference before retrying."
                         % axis) from exc
                 settle = steps * .007 + .15
                 self.reactor.pause(self.reactor.monotonic() + settle)
@@ -200,8 +233,9 @@ class K2BeltTension:
                 except self.printer.command_error as exc:
                     self.uncertain_axes.add(axis)
                     raise gcmd.error(
-                        "Belt %s slider position could not be saved. "
-                        "Reconcile the slider before retrying." % axis) from exc
+                        "%s tensioner slider position could not be saved. "
+                        "Contact Creality support to restore the slider "
+                        "reference before retrying." % axis) from exc
         gcmd.respond_info("Belt %s: %.1f N" % (axis, tension))
 
 

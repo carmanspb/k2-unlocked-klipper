@@ -127,3 +127,6 @@ policies, circulation, manual ventilation and PTC power limits.
 
 See [CFS integration](cfs.md) for discovery, filament operations, tool changes,
 runout, recovery and required companion profiles.
+
+See [K2 Plus belt tension recovery](belt-tension.md) for manual adjustment
+and Creality calibration firmware.

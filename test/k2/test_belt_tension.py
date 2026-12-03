@@ -71,6 +71,32 @@ class BeltTensionTest(unittest.TestCase):
             self.driver.cmd_adjust(self.command)
         self.bus.cmd_send_data_with_response.assert_not_called()
 
+    def test_adjustment_limit_points_to_manual_tensioning(self):
+        info = {"position": 100, "flash_calibration": b"12345678"}
+        self.driver._measure = mock.Mock(return_value=118.)
+        self.driver._request = mock.Mock(
+            side_effect=lambda axis, fn, data, size: data)
+        with self.assertRaisesRegex(
+                RuntimeError, r"X belt is still too loose.*118.0 N.*"
+                r"140.0 N.*K2 Series Manual Tensioning"):
+            self.driver._adjust_axis(self.command, "X", info, 140.)
+
+    def test_missing_calibration_points_to_creality_firmware(self):
+        self.driver.adjustment_enabled = True
+        self.driver.print_stats.get_status.return_value = {"state": "standby"}
+        toolhead = self.driver.printer.objects["toolhead"] = mock.Mock()
+        toolhead.get_status.return_value = {"homed_axes": "xyz"}
+        toolhead.get_position.return_value = [175., 175., 5., 0.]
+        self.command.get_int.return_value = 1
+        self.command.get_float.return_value = 140.
+        self.driver._read = mock.Mock(return_value={"position": 100})
+        self.driver._measure = mock.Mock(return_value=None)
+        with self.assertRaisesRegex(
+                RuntimeError, r"X belt tension module calibration.*"
+                r"Creality firmware.*Module Calibration Process"):
+            self.driver.cmd_adjust(self.command)
+        self.bus.cmd_send_data_with_response.assert_not_called()
+
     def test_adjustment_writes_position_once_after_convergence(self):
         info = {"position": 10, "flash_calibration": b"12345678"}
         self.driver._measure = mock.Mock(side_effect=[130., 137., 140.])
