@@ -13,7 +13,7 @@ if not all(importlib.util.find_spec(name) for name in ("greenlet", "typing_exten
     raise unittest.SkipTest("Cartographer runtime dependencies are required")
 
 from cartographer.adapters.klipper.logging import GCodeConsoleFormatter
-from cartographer.mcu.constants import SHORTED_FREQUENCY_VALUE
+from cartographer.mcu.constants import INVALID_FREQUENCY_COUNTS, SHORTED_FREQUENCY_VALUE
 from cartographer.mcu.mcu import CartographerMcu
 
 
@@ -37,6 +37,8 @@ class CartographerCoilFaultTests(unittest.TestCase):
         self.mcu._sensor_ready = True
 
         def receive_sample(predicate, **_kwargs):
+            self.assertFalse(predicate())
+            self.sample(next(iter(INVALID_FREQUENCY_COUNTS)))
             self.assertFalse(predicate())
             self.sample(30_000_001)
             return predicate()
