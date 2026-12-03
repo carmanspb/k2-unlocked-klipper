@@ -59,10 +59,11 @@ class ScanCalibrateMacro(Macro):
         if p.method == ScanCalibrateMethod.REFERENCE:
             return self._run_reference(name)
 
-        if not self._toolhead.is_homed("x") or not self._toolhead.is_homed("y"):
-            msg = "Must home x and y before calibration"
+        if not all(self._toolhead.is_homed(axis) for axis in ("x", "y", "z")):
+            msg = "Must home x, y and z before calibration"
             raise RuntimeError(msg)
 
+        self._retract_for_travel()
         self._toolhead.move(
             x=self._config.bed_mesh.zero_reference_position[0],
             y=self._config.bed_mesh.zero_reference_position[1],
@@ -117,15 +118,20 @@ class ScanCalibrateMacro(Macro):
             msg = "Reference calibration needs Z travel from 0.1 to 5.5 mm"
             raise RuntimeError(msg)
 
-        # Retract before moving the coil over the point touched by the nozzle.
-        # Preserve the real coordinate frame; never call set_z_position here.
-        self._toolhead.move(
-            z=max(5.5, pos.z, self._config.bed_mesh.horizontal_move_z), speed=self._config.general.lift_speed
-        )
-        self._toolhead.wait_moves()
+        # Preserve the external reference while positioning the coil.
+        self._retract_for_travel()
         self._toolhead.move(x=coil_x, y=coil_y, speed=self._config.general.travel_speed)
         self._toolhead.wait_moves()
         self._calibrate(name)
+
+    def _retract_for_travel(self) -> None:
+        clearance = max(5.5, self._toolhead.get_position().z, self._config.bed_mesh.horizontal_move_z)
+        z_min, z_max = self._toolhead.get_axis_limits("z")
+        if not z_min <= clearance <= z_max:
+            msg = "Calibration travel clearance exceeds Z travel limits"
+            raise RuntimeError(msg)
+        self._toolhead.move(z=clearance, speed=self._config.general.lift_speed)
+        self._toolhead.wait_moves()
 
     def _run_touch(self, name: str) -> None:
         trigger_pos = self._probe.perform_touch()
@@ -134,6 +140,7 @@ class ScanCalibrateMacro(Macro):
 
         x_offset = self._config.general.x_offset
         y_offset = self._config.general.y_offset
+        self._retract_for_travel()
         self._toolhead.move(x=pos.x - x_offset, y=pos.y - y_offset, speed=self._config.general.travel_speed)
         self._toolhead.wait_moves()
 

@@ -287,6 +287,12 @@ class BedMeshCalibrateMacro(Macro, SupportsFallbackMacro):
         if self.axis_twist_compensation:
             zero_measure += self.axis_twist_compensation.get_z_compensation_value(x=float(nx), y=float(ny))
 
+        if not isfinite(zero_measure):
+            self.toolhead.move(z=max(params.height, self.config.horizontal_move_z), speed=5)
+            self.toolhead.wait_moves()
+            msg = "Mesh scan failed: the external zero reference has no valid measurement"
+            raise RuntimeError(msg)
+
         return self.coordinate_transformer.normalize_to_zero_reference_point(positions, zero_height=zero_measure)
 
     def _generate_path(self, grid: MeshGrid, params: MeshScanParams) -> list[Point]:
