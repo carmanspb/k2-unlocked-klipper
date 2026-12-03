@@ -1,0 +1,78 @@
+# Machine-coordinate homing sequence for K2 Pro and K2 Plus.
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
+
+
+class K2Homing:
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        for section in ("homing_override", "safe_z_home"):
+            if config.has_section(section):
+                raise config.error("[k2_homing_sequence] replaces [%s]" % section)
+        if config.getsection("printer").get("kinematics") != "corexy":
+            raise config.error("[k2_homing_sequence] requires CoreXY kinematics")
+        self.reactor = self.printer.get_reactor()
+        self.homing = self.printer.load_object(config, "homing")
+        self.gcode = self.printer.lookup_object("gcode")
+        self.gcode.register_command("G28", None)
+        self.gcode.register_command("G28", self.cmd_G28)
+
+    def cmd_G28(self, gcmd):
+        toolhead = self.printer.lookup_object("toolhead")
+        probe = self.printer.lookup_object("prtouch")
+        zone = self.printer.lookup_object("extended_zone_transform")
+        homed = toolhead.get_status(self.reactor.monotonic())["homed_axes"]
+        axes = [axis for axis in "xyz" if gcmd.get(axis.upper(), None) is not None]
+        if not axes:
+            axes = [axis for axis in "xyz" if axis not in homed]
+        if not axes:
+            return
+        if "z" in axes and any(axis not in homed and axis not in axes
+                               for axis in "xy"):
+            raise gcmd.error("Home X and Y before Z, or use G28")
+
+        clearance = 5.
+        center = "z" in axes or ("x" in axes and "y" in axes)
+        if "z" in homed and toolhead.get_position()[2] < clearance:
+            self._move(toolhead, zone, [None, None, clearance], 5.)
+
+        # Back away from each switch at reduced acceleration.
+        _, previous_accel = toolhead.get_max_velocity()
+        try:
+            toolhead.set_max_velocities(None, min(previous_accel, 500.), None, None)
+            for axis in axes:
+                if axis == "z":
+                    continue
+                self._home_axis(axis)
+                index = "xy".index(axis)
+                rail = toolhead.get_kinematics().rails[index]
+                direction = -1. if rail.get_homing_info().positive_dir else 1.
+                target = [None, None, None]
+                target[index] = toolhead.get_position()[index] + direction * 10.
+                self._move(toolhead, zone, target, 60.)
+            if center:
+                self._move(toolhead, zone, [*probe.home_xy, None], 60.)
+        finally:
+            toolhead.set_max_velocities(None, previous_accel, None, None)
+
+        if "z" in axes:
+            self._home_axis("z")
+            self._move(toolhead, zone, [None, None, clearance], 5.)
+            if probe.register_as_probe:
+                probe.cmd_PRTOUCH_HOME(self.gcode.create_gcode_command(
+                    "PRTOUCH_HOME", "PRTOUCH_HOME", {}))
+                self._move(toolhead, zone, [None, None, clearance], 5.)
+
+    def _home_axis(self, axis):
+        axis = axis.upper()
+        self.homing.cmd_G28(self.gcode.create_gcode_command(
+            "G28", "G28 " + axis, {axis: ""}))
+
+    def _move(self, toolhead, zone, target, speed):
+        # Route around the rear service zone without applying bed compensation.
+        zone.manual_move(target, speed)
+        toolhead.wait_moves()
+
+
+def load_config(config):
+    return K2Homing(config)

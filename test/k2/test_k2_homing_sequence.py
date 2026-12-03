@@ -1,0 +1,98 @@
+# Regression tests for homing without applying the active bed mesh.
+# This file may be distributed under the terms of the GNU GPLv3 license.
+
+import configparser
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from test_managed_homing import EventPrinter
+from test_thermal_supervision import config_for
+from extras.k2_homing_sequence import load_config
+
+
+class K2HomingTest(unittest.TestCase):
+    def setUp(self):
+        self.printer = printer = EventPrinter()
+        self.homed = ""
+        self.moves = []
+        self.toolhead = printer.objects["toolhead"] = mock.Mock()
+        self.toolhead.get_status.side_effect = (
+            lambda now: {"homed_axes": self.homed})
+        self.toolhead.get_position.return_value = [350., -6., 2., 0.]
+        self.toolhead.get_max_velocity.return_value = (300., 3000.)
+        rails = [mock.Mock(), mock.Mock()]
+        for rail, positive in zip(rails, [True, False]):
+            rail.get_homing_info.return_value = SimpleNamespace(
+                positive_dir=positive)
+        self.toolhead.get_kinematics.return_value.rails = rails
+        self.zone = printer.objects["extended_zone_transform"] = mock.Mock()
+        self.zone.manual_move.side_effect = (
+            lambda target, speed: self.moves.append(tuple(target)))
+        self.probe = printer.objects["prtouch"] = mock.Mock()
+        self.probe.home_xy = (175., 175.)
+        self.probe.register_as_probe = True
+        gcode = printer.objects["gcode"] = mock.Mock()
+        gcode.create_gcode_command.side_effect = lambda cmd, line, params: params
+        self.native = mock.Mock()
+        self.native.cmd_G28.side_effect = self.native_home
+        printer.load_object = lambda config, name: self.native
+        printer.get_reactor = mock.Mock()
+        config = config_for(printer, "k2_homing_sequence")
+        config.fileconfig.read_dict({"printer": {"kinematics": "corexy"}})
+        self.sequence = load_config(config)
+
+    def native_home(self, params):
+        axis = next(iter(params))
+        self.moves.append(axis)
+        self.homed += axis.lower()
+
+    def home(self, axes=""):
+        command = mock.Mock()
+        command.get.side_effect = lambda key, default: "" if key in axes else default
+        command.error.side_effect = lambda message: RuntimeError(message)
+        self.sequence.cmd_G28(command)
+
+    def test_rejects_competing_homing_configuration(self):
+        self.printer.config_error = RuntimeError
+        for section in ("homing_override", "safe_z_home"):
+            cfg = config_for(self.printer, "k2_homing_sequence")
+            cfg.fileconfig.add_section(section)
+            with self.assertRaisesRegex(configparser.Error, "replaces"):
+                load_config(cfg)
+
+    def test_xy_moves_preserve_unhomed_z_and_use_machine_space(self):
+        self.home("XY")
+        self.assertEqual(self.moves, [
+            "X", (340., None, None), "Y", (None, 4., None),
+            (175., 175., None)])
+        self.printer.objects["gcode"].run_script_from_command.assert_not_called()
+        self.probe.cmd_PRTOUCH_HOME.assert_not_called()
+
+    def test_bare_g28_homes_missing_axes_and_uses_nozzle_probe(self):
+        self.homed = "xy"
+        self.home()
+        self.assertEqual(self.moves, [
+            (175., 175., None), "Z", (None, None, 5.), (None, None, 5.)])
+        self.probe.cmd_PRTOUCH_HOME.assert_called_once_with({})
+        self.moves.clear()
+        self.home()
+        self.assertEqual(self.moves, [])
+
+    def test_explicit_xy_lifts_known_low_z(self):
+        self.homed = "xyz"
+        self.home("X")
+        self.assertEqual(self.moves, [(None, None, 5.), "X", (340., None, None)])
+
+    def test_explicit_z_requires_xy_reference(self):
+        with self.assertRaisesRegex(RuntimeError, "Home X and Y"):
+            self.home("Z")
+        self.assertEqual(self.moves, [])
+
+    def test_restores_acceleration_if_backoff_fails(self):
+        self.zone.manual_move.side_effect = RuntimeError("move rejected")
+        with self.assertRaisesRegex(RuntimeError, "move rejected"):
+            self.home("X")
+        self.assertEqual(self.toolhead.set_max_velocities.call_args_list, [
+            mock.call(None, 500., None, None),
+            mock.call(None, 3000., None, None)])
