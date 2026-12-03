@@ -57,6 +57,44 @@ class CartographerCoilFaultTests(unittest.TestCase):
         dispatch = self.platform.create_trigger_dispatch.return_value
         dispatch.start.assert_not_called()
 
+    def test_active_preflight_waits_for_a_fresh_valid_sample(self):
+        def receive_sample(predicate, **_kwargs):
+            self.assertFalse(predicate())
+            self.assertTrue(self.mcu._sensor_ready)
+            self.sample(30_000_000)
+            return predicate()
+
+        with (mock.patch.object(self.mcu, "start_streaming") as start,
+              mock.patch.object(self.mcu, "stop_streaming") as stop):
+            self.sample(30_000_000)
+            with self.mcu.start_session() as session:
+                self.scheduler.wait_until.side_effect = receive_sample
+                self.mcu.check_coil()
+                self.assertEqual(len(session.items), 1)
+                start.assert_called_once()
+                stop.assert_not_called()
+        self.platform.invoke_shutdown.assert_not_called()
+
+    def test_active_preflight_keeps_fault_detection_enabled(self):
+        def receive_fault(predicate, **_kwargs):
+            self.assertFalse(predicate())
+            self.sample(SHORTED_FREQUENCY_VALUE)
+            return predicate()
+
+        with (mock.patch.object(self.mcu, "start_streaming"),
+              mock.patch.object(self.mcu, "stop_streaming") as stop):
+            self.sample(30_000_000)
+            with self.mcu.start_session() as session:
+                self.scheduler.wait_until.side_effect = receive_fault
+                with self.assertLogs("cartographer.mcu.mcu", level="ERROR"):
+                    with self.assertRaisesRegex(
+                            RuntimeError, "Cartographer coil signal"):
+                        self.mcu.check_coil()
+                with self.assertRaisesRegex(RuntimeError, "coil is shorted"):
+                    session.wait_for(bool)
+                stop.assert_not_called()
+        self.platform.invoke_shutdown.assert_called_once()
+
     def test_connect_leaves_measurement_stopped(self):
         self.mcu._commands = mock.Mock()
         with (mock.patch.object(self.mcu, "start_streaming") as start,

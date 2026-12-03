@@ -241,13 +241,13 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
     def check_coil(self) -> None:
         """Require a fresh reading before a calibration or mesh operation."""
         already_streaming = bool(self._stream.sessions)
-        self._sensor_ready = False
-        self._last_sample = None
         if not already_streaming:
+            self._sensor_ready = False
+            self._last_sample = None
             self._data_error = None
             self.start_streaming()
         try:
-            self._ensure_sensor_ready()
+            self._ensure_sensor_ready(fresh=already_streaming)
         except RuntimeError as exc:
             msg = f"Cartographer coil signal invalid. Check the coil wiring and connection. {exc}"
             raise RuntimeError(msg) from exc
@@ -355,7 +355,9 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
                 self._platform.invoke_shutdown(error)
         return False
 
-    def _ensure_sensor_ready(self, timeout: float = SENSOR_READY_TIMEOUT) -> None:
+    def _ensure_sensor_ready(
+        self, timeout: float = SENSOR_READY_TIMEOUT, *, fresh: bool = False
+    ) -> None:
         """
         Wait for the LDC sensor to return valid data.
 
@@ -365,16 +367,20 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
         """
         if self._data_error is not None:
             raise RuntimeError(self._data_error)
-        if self._sensor_ready:
-            return
-
-        if self._is_sensor_ready():
+        if not fresh and (self._sensor_ready or self._is_sensor_ready()):
             self._sensor_ready = True
             return
 
-        logger.debug("Cartographer sensor not ready, waiting for %.1f", timeout)
+        previous_sample = self._last_sample if fresh else None
+
+        def sample_or_fault() -> bool:
+            return self._data_error is not None or (
+                self._last_sample is not previous_sample and self._is_sensor_ready()
+            )
+
+        logger.debug("Waiting for a valid Cartographer sample for %.1fs", timeout)
         completed = self._scheduler.wait_until(
-            lambda: self._data_error is not None or self._is_sensor_ready(),
+            sample_or_fault,
             timeout=timeout,
             poll_interval=0.1,
         )
