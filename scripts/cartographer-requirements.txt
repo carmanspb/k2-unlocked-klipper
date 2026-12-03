@@ -1,0 +1,3 @@
+# Optional runtime dependencies for the bundled Cartographer V3 plugin.
+numpy>=1.26,<3
+typing-extensions~=4.12

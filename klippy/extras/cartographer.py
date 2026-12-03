@@ -1,0 +1,17 @@
+# Entry point for the bundled optional Cartographer plugin.
+import sys
+from pathlib import Path
+
+
+def load_config(config):
+    source = str(Path(__file__).resolve().parents[2] / "lib" / "cartographer")
+    if source not in sys.path:
+        sys.path.insert(0, source)
+    try:
+        from cartographer.extra import load_config as load_plugin
+    except ModuleNotFoundError as exc:
+        raise config.error(
+            "Cartographer could not import '%s'. Install the optional "
+            "Cartographer runtime dependencies in Klipper's Python environment."
+            % (exc.name,)) from exc
+    return load_plugin(config)
