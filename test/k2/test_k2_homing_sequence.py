@@ -89,6 +89,19 @@ class K2HomingTest(unittest.TestCase):
             self.home("Z")
         self.assertEqual(self.moves, [])
 
+    def test_native_homing_error_stops_before_center_and_z(self):
+        def native_home(params):
+            if "Y" in params:
+                raise RuntimeError("Y endstop failed")
+            self.native_home(params)
+
+        self.native.cmd_G28.side_effect = native_home
+        with self.assertRaisesRegex(RuntimeError, "Y endstop failed"):
+            self.home("XYZ")
+        self.assertEqual(self.moves, ["X", (340., None, None)])
+        self.probe.cmd_PRTOUCH_HOME.assert_not_called()
+        self.toolhead.set_max_velocities.assert_called_with(None, 3000., None, None)
+
     def test_restores_acceleration_if_backoff_fails(self):
         self.zone.manual_move.side_effect = RuntimeError("move rejected")
         with self.assertRaisesRegex(RuntimeError, "move rejected"):
