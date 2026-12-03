@@ -106,23 +106,39 @@ class CartographerCoilFaultTests(unittest.TestCase):
             self.mcu.start_session()
             start.assert_called_once()
 
-    def test_touch_session_can_wait_through_sensor_initialization(self):
+    def test_session_can_wait_through_sensor_initialization(self):
+        def receive_sample(predicate, **_kwargs):
+            self.sample(0)
+            self.assertFalse(predicate())
+            session = next(iter(self.mcu._stream.sessions))
+            self.assertEqual(session.items, [])
+            self.sample(30_000_001)
+            return predicate()
+
+        self.scheduler.wait_until.side_effect = receive_sample
         with (mock.patch.object(self.mcu, "start_streaming"),
               mock.patch.object(self.mcu, "stop_streaming")):
             with self.mcu.start_session() as session:
-                def receive_sample(predicate, **_kwargs):
-                    self.sample(0)
-                    self.assertFalse(predicate())
-                    self.assertEqual(session.items, [])
-                    self.sample(30_000_001)
-                    return predicate()
-
-                self.scheduler.wait_until.side_effect = receive_sample
-                self.mcu._ensure_sensor_ready()
                 self.assertEqual(session.items[-1].raw_count, 30_000_001)
         self.platform.invoke_shutdown.assert_not_called()
 
+    def test_session_timeout_stops_streaming_without_shutdown(self):
+        def receive_sample(predicate, **kwargs):
+            self.assertGreater(kwargs["timeout"], 0)
+            self.sample(0)
+            return predicate()
+
+        self.scheduler.wait_until.side_effect = receive_sample
+        with (mock.patch.object(self.mcu, "start_streaming"),
+              mock.patch.object(self.mcu, "stop_streaming") as stop):
+            with self.assertRaisesRegex(RuntimeError, "not ready after"):
+                self.mcu.start_session()
+        self.assertFalse(self.mcu._stream.sessions)
+        stop.assert_called_once()
+        self.platform.invoke_shutdown.assert_not_called()
+
     def test_fault_during_scan_aborts_and_discards_invalid_samples(self):
+        self.sample(30_000_000)
         with (mock.patch.object(self.mcu, "start_streaming"),
               mock.patch.object(self.mcu, "stop_streaming")):
             with self.mcu.start_session() as session:

@@ -187,7 +187,13 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
     def start_session(self, start_condition: Callable[[Sample], bool] | None = None) -> Session[Sample]:
         if self._data_error is not None:
             raise RuntimeError(self._data_error)
-        return self._stream.start_session(start_condition)
+        session = self._stream.start_session(start_condition)
+        try:
+            self._ensure_sensor_ready()
+        except Exception:
+            self._stream.end_session(session)
+            raise
+        return session
 
     @override
     def register_callback(self, callback: Callable[[Sample], None]) -> None:
@@ -319,10 +325,11 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
 
     def _validate_data(self, count: int) -> bool:
         error: str | None = None
+        ready = self._sensor_ready or self._is_sensor_ready()
         if count == SHORTED_FREQUENCY_VALUE:
             error = "Cartographer coil is shorted or not connected."
         elif count in INVALID_FREQUENCY_COUNTS:
-            if not self._sensor_ready and not self._is_sensor_ready():
+            if not ready:
                 # New sessions may already be waiting for the first sample.
                 return False
             error = "Cartographer coil returned an invalid frequency reading."
@@ -339,7 +346,7 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
             self._sensor_ready = False
             self._data_error = error
             logger.error("%s Raw count: %d", error, count)
-            if self._stream.sessions:
+            if ready and self._stream.sessions:
                 self._stream.abort_all_sessions(RuntimeError(error))
                 self._platform.invoke_shutdown(error)
         return False
