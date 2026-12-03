@@ -185,8 +185,12 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
 
     @override
     def start_session(self, start_condition: Callable[[Sample], bool] | None = None) -> Session[Sample]:
-        if self._data_error is not None:
-            raise RuntimeError(self._data_error)
+        if self._stream.sessions:
+            if self._data_error is not None:
+                raise RuntimeError(self._data_error)
+        else:
+            # A new stream must check the coil again after an idle fault.
+            self._data_error = None
         session = self._stream.start_session(start_condition)
         try:
             self._ensure_sensor_ready()

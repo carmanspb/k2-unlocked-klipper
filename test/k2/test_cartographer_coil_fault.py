@@ -85,26 +85,39 @@ class CartographerCoilFaultTests(unittest.TestCase):
                 self.assertFalse(self.mcu._sensor_ready)
         self.platform.invoke_shutdown.assert_not_called()
 
-    def test_idle_coil_fault_blocks_sessions_and_keeps_diagnostics(self):
+    def test_idle_coil_fault_can_be_rechecked_and_keeps_diagnostics(self):
         with self.assertLogs("cartographer.mcu.mcu", level="ERROR") as logs:
             self.sample(SHORTED_FREQUENCY_VALUE)
             self.sample(SHORTED_FREQUENCY_VALUE)
         self.assertEqual(len(logs.records), 1)
         console_message = GCodeConsoleFormatter().format(logs.records[0])
         self.assertTrue(console_message.startswith("!! Cartographer coil"))
-        with self.assertRaisesRegex(RuntimeError, "coil is shorted"):
-            self.mcu.start_session()
         self.assertIsNone(self.mcu.get_last_sample())
         sample = self.mcu.get_status(0)["last_sample"]
         self.assertEqual(sample["temperature"], 20.5)
         self.platform.invoke_shutdown.assert_not_called()
 
-        self.sample(30_000_000)
+        self.mcu._commands = mock.Mock()
+
+        def receive_sample(predicate, **kwargs):
+            self.assertGreater(kwargs["timeout"], 0)
+            self.assertFalse(predicate())
+            self.sample(next(counts))
+            return predicate()
+
+        counts = iter((SHORTED_FREQUENCY_VALUE, 30_000_000))
+        self.scheduler.wait_until.side_effect = receive_sample
+        with self.assertLogs("cartographer.mcu.mcu", level="ERROR"):
+            with self.assertRaisesRegex(RuntimeError, "coil is shorted"):
+                self.mcu.start_session()
+        self.assertFalse(self.mcu._stream.sessions)
+        with self.mcu.start_session() as session:
+            self.assertEqual(session.items[-1].raw_count, 30_000_000)
         self.assertIsNone(self.mcu.get_status(0)["data_error"])
-        self.assertEqual(self.mcu.get_last_sample().raw_count, 30_000_000)
-        with mock.patch.object(self.mcu._stream, "start_session") as start:
-            self.mcu.start_session()
-            start.assert_called_once()
+        self.assertEqual(
+            self.mcu._commands.send_stream_state.call_args_list,
+            [mock.call(enable=True), mock.call(enable=False)] * 2)
+        self.platform.invoke_shutdown.assert_not_called()
 
     def test_session_can_wait_through_sensor_initialization(self):
         def receive_sample(predicate, **_kwargs):
@@ -147,6 +160,8 @@ class CartographerCoilFaultTests(unittest.TestCase):
                     self.sample(SHORTED_FREQUENCY_VALUE)
                 with self.assertRaisesRegex(RuntimeError, "coil is shorted"):
                     session.wait_for(bool)
+                with self.assertRaisesRegex(RuntimeError, "coil is shorted"):
+                    self.mcu.start_session()
                 counts = [sample.raw_count for sample in session.items]
                 self.assertEqual(counts, [30_000_000])
         self.platform.invoke_shutdown.assert_called_once()
