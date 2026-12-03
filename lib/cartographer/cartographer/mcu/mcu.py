@@ -81,6 +81,8 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
     ) -> None:
         self._platform: McuPlatform = platform
         self._sensor_ready: bool = False
+        self._data_error: str | None = None
+        self._last_sample: Sample | None = None
         self._reconnect_callbacks: list[Callable[[], None]] = []
         reactor: Reactor = platform.get_reactor()
         self._stream: CartographerStream[Sample] = CartographerStream[Sample](self, reactor)
@@ -103,7 +105,8 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
     @override
     def get_status(self, eventtime: float) -> dict[str, object]:
         return {
-            "last_sample": asdict(self._stream.last_item) if self._stream.last_item else None,
+            "last_sample": asdict(self._last_sample) if self._last_sample else None,
+            "data_error": self._data_error,
             "constants": self._constants.get_status() if self._constants else None,
         }
 
@@ -120,6 +123,8 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
         self._commands.initialize()
         self._platform.register_data_response(self._handle_data, self._DATA_MSG_FORMAT, self._DATA_MSG_NAME)
         self._sensor_ready = False
+        self._data_error = None
+        self._last_sample = None
         logger.info("Initialized %s MCU", self.get_mcu_version() or "unknown")
 
     _DATA_MSG_FORMAT = "cartographer_data clock=%u data=%u temp=%u"
@@ -180,7 +185,19 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
 
     @override
     def start_session(self, start_condition: Callable[[Sample], bool] | None = None) -> Session[Sample]:
-        return self._stream.start_session(start_condition)
+        if self._stream.sessions:
+            if self._data_error is not None:
+                raise RuntimeError(self._data_error)
+        else:
+            # A new stream must check the coil again after an idle fault.
+            self._data_error = None
+        session = self._stream.start_session(start_condition)
+        try:
+            self._ensure_sensor_ready()
+        except Exception:
+            self._stream.end_session(session)
+            raise
+        return session
 
     @override
     def register_callback(self, callback: Callable[[Sample], None]) -> None:
@@ -192,6 +209,8 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
 
     @override
     def start_streaming(self) -> None:
+        self._sensor_ready = False
+        self._last_sample = None
         self.commands.send_stream_state(enable=True)
         self._async_processor.set_immediate(True)
 
@@ -217,6 +236,24 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
     def _handle_connect(self) -> None:
         if self._commands is not None and not self._platform.is_disconnected():
             self.stop_streaming()
+
+    @override
+    def check_coil(self) -> None:
+        """Require a fresh reading before a calibration or mesh operation."""
+        already_streaming = bool(self._stream.sessions)
+        if not already_streaming:
+            self._sensor_ready = False
+            self._last_sample = None
+            self._data_error = None
+            self.start_streaming()
+        try:
+            self._ensure_sensor_ready(fresh=already_streaming)
+        except RuntimeError as exc:
+            msg = f"Cartographer coil signal invalid. Check the coil wiring and connection. {exc}"
+            raise RuntimeError(msg) from exc
+        finally:
+            if not already_streaming and not self._platform.is_disconnected():
+                self.stop_streaming()
 
     def _handle_shutdown(self) -> None:
         try:
@@ -247,16 +284,13 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
         """
         Handle raw data from MCU response handler (runs on MCU thread).
 
-        This method is called from the MCU response thread and should not
-        access any state that requires thread synchronization. Instead, we
-        validate and queue the data for processing on the main reactor thread.
+        Queue the data for validation and processing on the main reactor thread.
 
         Parameters:
         -----------
         data : _RawData
             Raw data from the MCU.
         """
-        self._validate_data(data)
         self._async_processor.queue_item(data)
 
     def _process_raw_data(self, data: _RawData) -> None:
@@ -272,6 +306,7 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
             Raw data from the MCU to process.
         """
         count = data["data"]
+        valid = self._validate_data(count)
         clock = self._platform.clock32_to_clock64(data["clock"])
         time = self._platform.clock_to_print_time(clock)
         if time < 0:
@@ -288,44 +323,41 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
             temperature=temperature,
             position=position,
         )
-        self._stream.add_item(sample)
+        self._last_sample = sample
+        if valid:
+            self._stream.add_item(sample)
 
-    _data_error: str | None = None
-
-    def _validate_data(self, data: _RawData) -> None:
-        """
-        Validate raw data from MCU.
-
-        Called from the MCU response thread. Accesses ``_constants`` for
-        range validation; if constants are not yet initialized (early
-        startup), range validation is skipped.
-
-        Parameters:
-        -----------
-        data : _RawData
-            Raw data from the MCU to validate.
-        """
-        count = data["data"]
+    def _validate_data(self, count: int) -> bool:
         error: str | None = None
+        ready = self._sensor_ready or self._is_sensor_ready()
         if count == SHORTED_FREQUENCY_VALUE:
-            error = "coil is shorted or not connected."
+            error = "Cartographer coil is shorted or not connected."
+        elif count in INVALID_FREQUENCY_COUNTS:
+            if not ready:
+                # New sessions may already be waiting for the first sample.
+                return False
+            error = "Cartographer coil returned an invalid frequency reading."
         else:
             constants = self._constants
             if constants is not None and count > constants.minimum_count * FREQUENCY_RANGE_PERCENT:
-                error = "coil frequency reading exceeded max expected value, received %(count)d"
-
-        if self._data_error == error:
-            return
-        self._data_error = error
+                error = "Cartographer coil frequency exceeded the expected range."
 
         if error is None:
-            return
+            self._data_error = None
+            return True
 
-        logger.debug(error, {"count": count})
-        if len(self._stream.sessions) > 0:
-            self._platform.invoke_shutdown(error % {"count": count})
+        if self._data_error != error:
+            self._sensor_ready = False
+            self._data_error = error
+            logger.error("%s Raw count: %d", error, count)
+            if ready and self._stream.sessions:
+                self._stream.abort_all_sessions(RuntimeError(error))
+                self._platform.invoke_shutdown(error)
+        return False
 
-    def _ensure_sensor_ready(self, timeout: float = SENSOR_READY_TIMEOUT) -> None:
+    def _ensure_sensor_ready(
+        self, timeout: float = SENSOR_READY_TIMEOUT, *, fresh: bool = False
+    ) -> None:
         """
         Wait for the LDC sensor to return valid data.
 
@@ -333,20 +365,29 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
         83887360 (0x05000100) while initializing. This method polls until
         valid data is received.
         """
-        if self._sensor_ready:
-            return
-
-        if self._is_sensor_ready():
+        if self._data_error is not None:
+            raise RuntimeError(self._data_error)
+        if not fresh and (self._sensor_ready or self._is_sensor_ready()):
             self._sensor_ready = True
             return
 
-        logger.debug("Cartographer sensor not ready, waiting for %.1f", timeout)
-        if not self._scheduler.wait_until(
-            self._is_sensor_ready,
+        previous_sample = self._last_sample if fresh else None
+
+        def sample_or_fault() -> bool:
+            return self._data_error is not None or (
+                self._last_sample is not previous_sample and self._is_sensor_ready()
+            )
+
+        logger.debug("Waiting for a valid Cartographer sample for %.1fs", timeout)
+        completed = self._scheduler.wait_until(
+            sample_or_fault,
             timeout=timeout,
             poll_interval=0.1,
-        ):
-            last_sample = self._stream.last_item
+        )
+        if self._data_error is not None:
+            raise RuntimeError(self._data_error)
+        if not completed:
+            last_sample = self._last_sample
             count = int(last_sample.raw_count) if last_sample else 0
             msg = (
                 f"Cartographer not ready after {timeout:.1f}s. "
@@ -360,7 +401,9 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
 
     def _is_sensor_ready(self) -> bool:
         """Check if a frequency reading from the LDC sensor is valid."""
-        sample = self._stream.last_item
-        if sample is None:
-            return False
-        return sample.raw_count not in INVALID_FREQUENCY_COUNTS
+        sample = self._last_sample
+        return (
+            self._data_error is None
+            and sample is not None
+            and sample.raw_count not in INVALID_FREQUENCY_COUNTS
+        )
