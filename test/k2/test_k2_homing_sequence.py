@@ -33,7 +33,8 @@ class K2HomingTest(unittest.TestCase):
         self.probe.home_xy = (175., 175.)
         self.probe.register_as_probe = True
         gcode = printer.objects["gcode"] = mock.Mock()
-        gcode.create_gcode_command.side_effect = lambda cmd, line, params: params
+        gcode.create_gcode_command.side_effect = (
+            lambda cmd, line, params: params)
         self.native = mock.Mock()
         self.native.cmd_G28.side_effect = self.native_home
         printer.load_object = lambda config, name: self.native
@@ -49,7 +50,8 @@ class K2HomingTest(unittest.TestCase):
 
     def home(self, axes=""):
         command = mock.Mock()
-        command.get.side_effect = lambda key, default: "" if key in axes else default
+        command.get.side_effect = (
+            lambda key, default: "" if key in axes else default)
         command.error.side_effect = lambda message: RuntimeError(message)
         self.sequence.cmd_G28(command)
 
@@ -66,7 +68,8 @@ class K2HomingTest(unittest.TestCase):
         self.assertEqual(self.moves, [
             "X", (340., None, None), "Y", (None, 4., None),
             (175., 175., None)])
-        self.printer.objects["gcode"].run_script_from_command.assert_not_called()
+        gcode = self.printer.objects["gcode"]
+        gcode.run_script_from_command.assert_not_called()
         self.probe.cmd_PRTOUCH_HOME.assert_not_called()
 
     def test_bare_g28_homes_missing_axes_and_uses_nozzle_probe(self):
@@ -82,7 +85,8 @@ class K2HomingTest(unittest.TestCase):
     def test_explicit_xy_lifts_known_low_z(self):
         self.homed = "xyz"
         self.home("X")
-        self.assertEqual(self.moves, [(None, None, 5.), "X", (340., None, None)])
+        self.assertEqual(
+            self.moves, [(None, None, 5.), "X", (340., None, None)])
 
     def test_explicit_z_requires_xy_reference(self):
         with self.assertRaisesRegex(RuntimeError, "Home X and Y"):
@@ -100,7 +104,27 @@ class K2HomingTest(unittest.TestCase):
             self.home("XYZ")
         self.assertEqual(self.moves, ["X", (340., None, None)])
         self.probe.cmd_PRTOUCH_HOME.assert_not_called()
-        self.toolhead.set_max_velocities.assert_called_with(None, 3000., None, None)
+        self.toolhead.set_max_velocities.assert_called_with(
+            None, 3000., None, None)
+
+    def test_cancel_during_backoff_stops_the_managed_sequence(self):
+        self.printer.objects["motor_control"] = mock.Mock()
+        self.native.has_active_homing_session.return_value = False
+        self.native._session_active = True
+
+        def check_abort():
+            if self.moves == ["X", (340., None, None)]:
+                raise RuntimeError("Homing cancelled")
+
+        self.native._check_homing_cancelled.side_effect = check_abort
+        with self.assertRaisesRegex(RuntimeError, "Homing cancelled"):
+            self.home("XY")
+        start_session = self.native._start_managed_homing_session
+        start_session.assert_called_once_with("xy")
+        self.assertEqual(self.moves, ["X", (340., None, None)])
+        self.native.request_homing_abort.assert_called_once_with(
+            "Homing cancelled")
+        self.native.end_homing_session.assert_called_once()
 
     def test_restores_acceleration_if_backoff_fails(self):
         self.zone.manual_move.side_effect = RuntimeError("move rejected")

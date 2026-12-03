@@ -8,9 +8,11 @@ class K2Homing:
         self.printer = config.get_printer()
         for section in ("homing_override", "safe_z_home"):
             if config.has_section(section):
-                raise config.error("[k2_homing_sequence] replaces [%s]" % section)
+                raise config.error(
+                    "[k2_homing_sequence] replaces [%s]" % section)
         if config.getsection("printer").get("kinematics") != "corexy":
-            raise config.error("[k2_homing_sequence] requires CoreXY kinematics")
+            raise config.error(
+                "[k2_homing_sequence] requires CoreXY kinematics")
         self.reactor = self.printer.get_reactor()
         self.homing = self.printer.load_object(config, "homing")
         self.gcode = self.printer.lookup_object("gcode")
@@ -22,7 +24,8 @@ class K2Homing:
         probe = self.printer.lookup_object("prtouch")
         zone = self.printer.lookup_object("extended_zone_transform")
         homed = toolhead.get_status(self.reactor.monotonic())["homed_axes"]
-        axes = [axis for axis in "xyz" if gcmd.get(axis.upper(), None) is not None]
+        axes = [axis for axis in "xyz"
+                if gcmd.get(axis.upper(), None) is not None]
         if not axes:
             axes = [axis for axis in "xyz" if axis not in homed]
         if not axes:
@@ -31,6 +34,27 @@ class K2Homing:
                                for axis in "xy"):
             raise gcmd.error("Home X and Y before Z, or use G28")
 
+        managed = self.printer.lookup_object("motor_control", None)
+        owned = (managed is not None
+                 and not self.homing.has_active_homing_session())
+        try:
+            if owned:
+                self.homing._start_managed_homing_session("".join(axes))
+            self._run_sequence(toolhead, probe, zone, homed, axes)
+            if owned:
+                self.homing._finish_managed_homing_session()
+        except Exception as error:
+            if owned and self.homing._session_active:
+                self.homing.request_homing_abort(str(error))
+            raise
+        finally:
+            if owned and self.homing._session_active:
+                try:
+                    self.homing._restore_homing_stall_mode()
+                finally:
+                    self.homing.end_homing_session()
+
+    def _run_sequence(self, toolhead, probe, zone, homed, axes):
         clearance = 5.
         center = "z" in axes or ("x" in axes and "y" in axes)
         if "z" in homed and toolhead.get_position()[2] < clearance:
@@ -39,7 +63,8 @@ class K2Homing:
         # Back away from each switch at reduced acceleration.
         _, previous_accel = toolhead.get_max_velocity()
         try:
-            toolhead.set_max_velocities(None, min(previous_accel, 500.), None, None)
+            toolhead.set_max_velocities(
+                None, min(previous_accel, 500.), None, None)
             for axis in axes:
                 if axis == "z":
                     continue
@@ -64,14 +89,17 @@ class K2Homing:
                 self._move(toolhead, zone, [None, None, clearance], 5.)
 
     def _home_axis(self, axis):
+        self.homing._check_homing_cancelled()
         axis = axis.upper()
         self.homing.cmd_G28(self.gcode.create_gcode_command(
             "G28", "G28 " + axis, {axis: ""}))
 
     def _move(self, toolhead, zone, target, speed):
         # Route around the rear service zone without applying bed compensation.
+        self.homing._check_homing_cancelled()
         zone.manual_move(target, speed)
         toolhead.wait_moves()
+        self.homing._check_homing_cancelled()
 
 
 def load_config(config):
