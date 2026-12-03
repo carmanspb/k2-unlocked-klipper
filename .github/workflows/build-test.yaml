@@ -20,6 +20,9 @@ jobs:
     steps:
     - uses: actions/checkout@v5
 
+    - name: Parse K2 Plus and K2 Pro profiles
+      run: python3 scripts/check-k2-profiles.py config/k2
+
     - name: Setup cache
       uses: actions/cache@v5
       with:
