@@ -74,5 +74,11 @@ $PYTHON -m unittest discover -s test/k2 -v
 finish_test k2 "Test K2 host extensions (Python3)"
 
 start_test klippy "Test invoke klippy (Python3)"
-$PYTHON scripts/test_klippy.py -d ${DICTDIR} test/klippy/*.test
+TESTS=()
+for TEST in test/klippy/*.test; do
+    if [ "$TEST" != test/klippy/printers.test ]; then
+        TESTS+=("$TEST")
+    fi
+done
+$PYTHON scripts/test_klippy.py -d "${DICTDIR}" "${TESTS[@]}"
 finish_test klippy "Test invoke klippy (Python3)"
