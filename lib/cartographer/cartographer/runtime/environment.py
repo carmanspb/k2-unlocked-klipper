@@ -1,0 +1,29 @@
+from __future__ import annotations
+
+from enum import Enum
+
+
+class Environment(Enum):
+    Klipper = "klipper"
+    Kalico = "kalico"
+    KlipperV12 = "klipper_v12"
+
+
+def detect_environment(config: object) -> Environment:
+    del config
+    try:
+        from klippy import APP_NAME
+
+        if APP_NAME == "Kalico":
+            return Environment.Kalico
+    except ImportError:
+        pass
+
+    try:
+        from mcu import TriggerDispatch
+
+        del TriggerDispatch
+    except ImportError:
+        return Environment.KlipperV12
+
+    return Environment.Klipper

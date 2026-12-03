@@ -17,6 +17,7 @@ permissions and runtime dependencies belong in the platform package. Interfaces 
 - [Thermal supervision](thermal-supervision.md): fan and chamber interlocks.
 - [CFS](cfs.md): filament operations, runout and recovery.
 - [Accelerometer](accelerometer.md): modern and legacy sampling protocols.
+- [Cartographer V3](cartographer.md): optional native-USB scanning with a PRTouch Z reference.
 - [Hardware qualification](hardware-qualification.md): operator checks and
   acceptance evidence required before hardware claims.
 
