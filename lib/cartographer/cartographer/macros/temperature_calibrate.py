@@ -100,22 +100,26 @@ class TemperatureCalibrateMacro(Macro):
         heights = [1, 2, 3]
         csv_files: list[str] = []
 
-        for phase, height in enumerate(heights, 1):
-            logger.info("Starting Phase %d of %d (height=%.1fmm)", phase, len(heights), height)
-            self._cool_down_phase(cooling_height, p.min_temp, p.z_speed)
-            samples = self._heat_up_phase(height, p.bed_temp, p.min_temp, p.max_temp, p.z_speed)
-            data_per_height[height] = samples
+        try:
+            # Keep the MCU streaming without buffering the whole thermal cycle.
+            # The heating phase collects only the samples used for fitting.
+            with self.mcu.start_session(start_condition=lambda _sample: False):
+                for phase, height in enumerate(heights, 1):
+                    logger.info("Starting Phase %d of %d (height=%.1fmm)", phase, len(heights), height)
+                    self._cool_down_phase(cooling_height, p.min_temp, p.z_speed)
+                    samples = self._heat_up_phase(height, p.bed_temp, p.min_temp, p.max_temp, p.z_speed)
+                    data_per_height[height] = samples
 
-            logger.info("Phase %d complete: collected %d samples", phase, len(samples))
-            path = generate_filepath(f"temp_calib_h{height}mm")
-            try:
-                write_samples_to_csv(samples, path)
-                logger.info("Wrote raw data to: %s", path)
-                csv_files.append(path)
-            except Exception as e:
-                logger.warning("Failed to write samples to CSV: %s", e)
-
-        self.gcode.run_gcode("M140 S0")
+                    logger.info("Phase %d complete: collected %d samples", phase, len(samples))
+                    path = generate_filepath(f"temp_calib_h{height}mm")
+                    try:
+                        write_samples_to_csv(samples, path)
+                        logger.info("Wrote raw data to: %s", path)
+                        csv_files.append(path)
+                    except Exception as e:
+                        logger.warning("Failed to write samples to CSV: %s", e)
+        finally:
+            self.gcode.run_gcode("M140 S0")
         self.toolhead.move(z=cooling_height, speed=p.z_speed)
 
         model = self.task_executor.run(fit_coil_temperature_model, data_per_height, self.mcu.get_coil_reference())
@@ -163,11 +167,6 @@ class TemperatureCalibrateMacro(Macro):
 
         return samples
 
-    def _get_current_temperature(self) -> float | None:
-        """Get the current coil temperature from the last sample."""
-        sample = self.mcu.get_last_sample()
-        return sample.temperature if sample is not None else None
-
     def _wait_for_temperature(self, target_temp: int, cooling: bool) -> None:
         """
         Wait for coil temperature with progress monitoring.
@@ -189,12 +188,21 @@ class TemperatureCalibrateMacro(Macro):
         phase = "cool to" if cooling else "heat to"
         phase_start_time: float = time.monotonic()
 
+        last_sample = self.mcu.get_last_sample()
+        last_sample_time = phase_start_time
         while True:
             self.scheduler.sleep(TEMP_CHECK_INTERVAL)
 
-            current_temp = self._get_current_temperature()
-            if current_temp is None:
+            current_time = time.monotonic()
+            sample = self.mcu.get_last_sample()
+            if sample is None or sample is last_sample:
+                if current_time - last_sample_time >= STALL_ABORT_TIME:
+                    msg = "Temperature calibration stopped receiving Cartographer samples"
+                    raise TemperatureStallError(msg)
                 continue
+            last_sample = sample
+            last_sample_time = current_time
+            current_temp = sample.temperature
 
             # Check if we've reached the target
             if cooling and current_temp <= target_temp:
@@ -203,8 +211,6 @@ class TemperatureCalibrateMacro(Macro):
             if not cooling and current_temp >= target_temp:
                 logger.info("Reached target temperature: %.1f°C", current_temp)
                 return
-
-            current_time = time.monotonic()
 
             elapsed = current_time - phase_start_time
             if elapsed >= MAX_PHASE_TIME:
