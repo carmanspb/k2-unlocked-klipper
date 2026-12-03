@@ -58,6 +58,18 @@ class PrintWarmupTest(unittest.TestCase):
         self.assertEqual(self.now, 99.)
         self.bed.set_temp.assert_called_once_with(70.)
 
+    def test_bed_temperature_drop_restarts_soak(self):
+        self.bed.get_temp.side_effect = (
+            lambda now: (60. if 30. <= now < 35. else self.target,
+                         self.target))
+        self.run_warmup(65.)
+        self.assertEqual(self.now, 125.)
+
+    def test_zero_bed_target_skips_the_timer(self):
+        self.run_warmup(0.)
+        self.bed.set_temp.assert_called_once_with(0.)
+        self.reactor.pause.assert_not_called()
+
     def test_hot_bed_soaks_five_minutes(self):
         self.run_warmup(71.)
         self.assertEqual(self.now, 300.)
