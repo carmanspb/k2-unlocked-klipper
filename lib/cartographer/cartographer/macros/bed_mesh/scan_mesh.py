@@ -368,7 +368,11 @@ class BedMeshCalibrateMacro(Macro, SupportsFallbackMacro):
         positions: list[Position] = []
 
         total_samples = sum(r.sample_count for r in results)
-        invalid_points = [(r.point, r.sample_count) for r in results if not isfinite(r.z)]
+        invalid_points = [
+            (r.point, r.sample_count)
+            for r in results
+            if not isfinite(r.z) and not any(region.contains_point(r.point) for region in self.config.faulty_regions)
+        ]
         sparse_points = [(r.point, r.sample_count) for r in results if isfinite(r.z) and r.sample_count < 3]
 
         if invalid_points:

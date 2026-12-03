@@ -152,9 +152,27 @@ class ScanCalibrateMacro(Macro):
             self._toolhead.clear_z_homing_state()
             return
 
+        coil_x = pos.x - self._config.general.x_offset
+        coil_y = pos.y - self._config.general.y_offset
+        clearance = max(5.5, self._config.bed_mesh.horizontal_move_z)
+        targets: tuple[tuple[HomingAxis, float], ...] = (
+            ("x", coil_x),
+            ("y", coil_y),
+            ("z", clearance),
+        )
+        for axis, target in targets:
+            lower, upper = self._toolhead.get_axis_limits(axis)
+            if not lower <= target <= upper:
+                msg = f"Manual calibration exceeds {axis} travel limits"
+                raise RuntimeError(msg)
+
         # TODO: Should this nozzle offset be customizable?
         # We assume the user will move the nozzle to 0.1mm above the bed
         self._toolhead.set_z_position(0.1)
+        self._toolhead.move(z=clearance, speed=self._config.general.lift_speed)
+        self._toolhead.wait_moves()
+        self._toolhead.move(x=coil_x, y=coil_y, speed=self._config.general.travel_speed)
+        self._toolhead.wait_moves()
 
         self._calibrate(name)
 
