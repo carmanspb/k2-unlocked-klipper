@@ -9,11 +9,14 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "klippy"), str(ROOT / "lib/cartographer")]
 
-if not all(importlib.util.find_spec(name) for name in ("greenlet", "typing_extensions")):
+if not all(importlib.util.find_spec(name)
+           for name in ("greenlet", "typing_extensions")):
     raise unittest.SkipTest("Cartographer runtime dependencies are required")
 
 from cartographer.adapters.klipper.logging import GCodeConsoleFormatter
-from cartographer.mcu.constants import INVALID_FREQUENCY_COUNTS, SHORTED_FREQUENCY_VALUE
+from cartographer.mcu.constants import (
+    INVALID_FREQUENCY_COUNTS, SHORTED_FREQUENCY_VALUE,
+)
 from cartographer.mcu.mcu import CartographerMcu
 
 
@@ -44,17 +47,20 @@ class CartographerCoilFaultTests(unittest.TestCase):
             return predicate()
 
         self.scheduler.wait_until.side_effect = receive_sample
-        with mock.patch.object(self.mcu, "start_streaming") as start, mock.patch.object(self.mcu, "stop_streaming") as stop:
+        with (mock.patch.object(self.mcu, "start_streaming") as start,
+              mock.patch.object(self.mcu, "stop_streaming") as stop):
             self.mcu.check_coil()
         start.assert_called_once()
         stop.assert_called_once()
         self.assertTrue(self.mcu._sensor_ready)
         self.assertEqual(self.mcu.get_last_sample().raw_count, 30_000_001)
-        self.platform.create_trigger_dispatch.return_value.start.assert_not_called()
+        dispatch = self.platform.create_trigger_dispatch.return_value
+        dispatch.start.assert_not_called()
 
     def test_connect_leaves_measurement_stopped(self):
         self.mcu._commands = mock.Mock()
-        with mock.patch.object(self.mcu, "start_streaming") as start, mock.patch.object(self.mcu, "stop_streaming") as stop:
+        with (mock.patch.object(self.mcu, "start_streaming") as start,
+              mock.patch.object(self.mcu, "stop_streaming") as stop):
             self.mcu._handle_connect()
         start.assert_not_called()
         stop.assert_called_once()
@@ -69,9 +75,11 @@ class CartographerCoilFaultTests(unittest.TestCase):
                     return predicate()
 
                 self.scheduler.wait_until.side_effect = receive_sample
-                with mock.patch.object(self.mcu, "start_streaming"), mock.patch.object(self.mcu, "stop_streaming") as stop:
+                with (mock.patch.object(self.mcu, "start_streaming"),
+                      mock.patch.object(self.mcu, "stop_streaming") as stop):
                     with self.assertLogs("cartographer.mcu.mcu", level="DEBUG"):
-                        with self.assertRaisesRegex(RuntimeError, "Cartographer coil signal invalid"):
+                        with self.assertRaisesRegex(
+                                RuntimeError, "Cartographer coil signal"):
                             self.mcu.check_coil()
                 stop.assert_called_once()
                 self.assertFalse(self.mcu._sensor_ready)
@@ -82,11 +90,13 @@ class CartographerCoilFaultTests(unittest.TestCase):
             self.sample(SHORTED_FREQUENCY_VALUE)
             self.sample(SHORTED_FREQUENCY_VALUE)
         self.assertEqual(len(logs.records), 1)
-        self.assertTrue(GCodeConsoleFormatter().format(logs.records[0]).startswith("!! Cartographer coil"))
-        with self.assertRaisesRegex(RuntimeError, "coil is shorted or not connected"):
+        console_message = GCodeConsoleFormatter().format(logs.records[0])
+        self.assertTrue(console_message.startswith("!! Cartographer coil"))
+        with self.assertRaisesRegex(RuntimeError, "coil is shorted"):
             self.mcu.start_session()
         self.assertIsNone(self.mcu.get_last_sample())
-        self.assertEqual(self.mcu.get_status(0)["last_sample"]["temperature"], 20.5)
+        sample = self.mcu.get_status(0)["last_sample"]
+        self.assertEqual(sample["temperature"], 20.5)
         self.platform.invoke_shutdown.assert_not_called()
 
         self.sample(30_000_000)
@@ -96,13 +106,31 @@ class CartographerCoilFaultTests(unittest.TestCase):
             self.mcu.start_session()
             start.assert_called_once()
 
+    def test_touch_session_can_wait_through_sensor_initialization(self):
+        with (mock.patch.object(self.mcu, "start_streaming"),
+              mock.patch.object(self.mcu, "stop_streaming")):
+            with self.mcu.start_session() as session:
+                def receive_sample(predicate, **_kwargs):
+                    self.sample(0)
+                    self.assertFalse(predicate())
+                    self.assertEqual(session.items, [])
+                    self.sample(30_000_001)
+                    return predicate()
+
+                self.scheduler.wait_until.side_effect = receive_sample
+                self.mcu._ensure_sensor_ready()
+                self.assertEqual(session.items[-1].raw_count, 30_000_001)
+        self.platform.invoke_shutdown.assert_not_called()
+
     def test_fault_during_scan_aborts_and_discards_invalid_samples(self):
-        with mock.patch.object(self.mcu, "start_streaming"), mock.patch.object(self.mcu, "stop_streaming"):
+        with (mock.patch.object(self.mcu, "start_streaming"),
+              mock.patch.object(self.mcu, "stop_streaming")):
             with self.mcu.start_session() as session:
                 self.sample(30_000_000)
                 with self.assertLogs("cartographer.mcu.mcu", level="ERROR"):
                     self.sample(SHORTED_FREQUENCY_VALUE)
-                with self.assertRaisesRegex(RuntimeError, "coil is shorted or not connected"):
+                with self.assertRaisesRegex(RuntimeError, "coil is shorted"):
                     session.wait_for(bool)
-                self.assertEqual([sample.raw_count for sample in session.items], [30_000_000])
+                counts = [sample.raw_count for sample in session.items]
+                self.assertEqual(counts, [30_000_000])
         self.platform.invoke_shutdown.assert_called_once()

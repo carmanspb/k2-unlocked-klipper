@@ -199,6 +199,8 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
 
     @override
     def start_streaming(self) -> None:
+        self._sensor_ready = False
+        self._last_sample = None
         self.commands.send_stream_state(enable=True)
         self._async_processor.set_immediate(True)
 
@@ -320,8 +322,8 @@ class CartographerMcu(Mcu, CartographerStreamMcu):
         if count == SHORTED_FREQUENCY_VALUE:
             error = "Cartographer coil is shorted or not connected."
         elif count in INVALID_FREQUENCY_COUNTS:
-            if not self._stream.sessions:
-                # Let the bounded preflight wait for the sensor to initialize.
+            if not self._sensor_ready and not self._is_sensor_ready():
+                # New sessions may already be waiting for the first sample.
                 return False
             error = "Cartographer coil returned an invalid frequency reading."
         else:
