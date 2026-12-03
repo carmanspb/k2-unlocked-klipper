@@ -60,7 +60,8 @@ class PrintWarmup:
             if chamber_assist is None:
                 raise gcmd.error("Active chamber warmup is not configured")
             if chamber_assist.bed_temp > bed.max_temp:
-                raise gcmd.error("Chamber-assist bed temperature exceeds the heater limit")
+                raise gcmd.error(
+                    "Chamber-assist bed temperature exceeds the heater limit")
         self.cancelled = False
         try:
             self.gcode.run_script_from_command("M141 S%.3f" % chamber_target)
@@ -107,7 +108,7 @@ class PrintWarmup:
             return now - stable_since >= duration
 
         self._wait(gcmd, 1800. + duration, ready,
-                   "Bed did not settle at print temperature before warmup timed out")
+                   "Bed did not settle at print temperature before timeout")
 
 
 def load_config(config):
