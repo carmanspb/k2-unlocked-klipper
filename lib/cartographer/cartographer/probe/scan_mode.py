@@ -187,6 +187,9 @@ class ScanMode(ScanModelSelectorMixin, ProbeMode, Endstop):
     def home_wait(self, home_end_time: float) -> float:
         return self._mcu.stop_homing(home_end_time)
 
+    def check_coil(self) -> None:
+        self._mcu.check_coil()
+
     def start_session(self) -> Session[Sample]:
         time = self._toolhead.get_last_move_time()
         return self._mcu.start_session(lambda sample: sample.time >= time)

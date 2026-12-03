@@ -56,6 +56,7 @@ class ScanCalibrateMacro(Macro):
     def run(self, params: MacroParams) -> None:
         p = parse(ScanCalibrateParams, params)
         name = p.model.lower()
+        self._probe.scan.check_coil()
 
         if p.method == ScanCalibrateMethod.REFERENCE:
             return self._run_reference(name)

@@ -247,6 +247,7 @@ class BedMeshCalibrateMacro(Macro, SupportsFallbackMacro):
 
         # Parse parameters and validate
         scan_params = MeshScanParams.from_macro_params(params, self.config, self.adapter)
+        self.probe.scan.check_coil()
 
         # Create mesh grid and processors
         grid = MeshGrid(
