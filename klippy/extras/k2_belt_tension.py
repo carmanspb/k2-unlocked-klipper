@@ -36,21 +36,30 @@ class K2BeltTension:
         self.high = config.getfloat("calibration_high_tension", 160.,
                                     above=self.low)
         self.adjustment_enabled = config.getboolean("enable_adjustment", False)
+        self.print_stats = self.printer.load_object(config, "print_stats")
         self.results = {}
+        self.uncertain_axes = set()
         gcode = self.printer.lookup_object("gcode")
         gcode.register_command("BELT_TENSION_STATUS", self.cmd_status,
                                desc="Read K2 Plus belt tensioners")
         gcode.register_command("BELT_TENSION", self.cmd_adjust,
-                               desc="Adjust K2 Plus belts if enabled and confirmed")
+                               desc="Adjust K2 Plus belts after confirmation")
 
     def get_status(self, eventtime):
-        return {"adjustment_enabled": self.adjustment_enabled,
-                "belts": dict(self.results)}
+        belts = {axis: dict(reading) for axis, reading in self.results.items()}
+        for axis in self.uncertain_axes.intersection(belts):
+            belts[axis]["position"] = None
+        return {"adjustment_enabled": self.adjustment_enabled, "belts": belts}
 
     def _request(self, axis, function, payload, size):
         address = self.addresses[axis]
-        raw = self.bus.cmd_send_data_with_response(
-            build_485_body(address, function, payload), timeout=1., attempts=1)
+        request = build_485_body(address, function, payload)
+        try:
+            raw = self.bus.cmd_send_data_with_response(
+                request, timeout=1., attempts=1)
+        except (OSError, RuntimeError) as exc:
+            raise self.printer.command_error(
+                "Belt %s motor bus request failed: %s" % (axis, exc)) from exc
         if not raw or not check_485_frame_crc(raw)[0]:
             raise self.printer.command_error(
                 "Belt %s: missing response or invalid checksum" % axis)
@@ -64,14 +73,16 @@ class K2BeltTension:
         version = self._request(axis, READ_VERSION, b"", 4)
         flash = self._request(axis, READ_FLASH, b"\x03", 13)
         if flash[0] != 3:
-            raise self.printer.command_error("Belt %s: invalid flash record" % axis)
+            raise self.printer.command_error(
+                "Belt %s: invalid flash record" % axis)
         position, low, high = flash[1:5], flash[5:9], flash[9:13]
         low_adc = int.from_bytes(low, "big", signed=True)
         high_adc = int.from_bytes(high, "big", signed=True)
         calibrated = (low != UNSET and high != UNSET and low_adc != high_adc
                       and low_adc != 0 and high_adc != 0)
         return dict(version=version.hex(), position=(
-            None if position == UNSET else int.from_bytes(position, "big")),
+            None if position == UNSET or axis in self.uncertain_axes
+            else int.from_bytes(position, "big")),
             calibrated=calibrated, calibration=(low_adc, high_adc),
             flash_calibration=flash[5:])
 
@@ -101,35 +112,39 @@ class K2BeltTension:
         for axis in self._axes(gcmd):
             info = self._read(axis)
             tension = self._measure(axis, info)
-            label = "%.1f N" % tension if tension is not None else "uncalibrated"
+            label = ("%.1f N" % tension if tension is not None
+                     else "uncalibrated")
             gcmd.respond_info("Belt %s: %s, slider=%s, firmware=%s" %
                               (axis, label, info["position"], info["version"]))
 
     def cmd_adjust(self, gcmd):
         if not self.adjustment_enabled:
-            raise gcmd.error("Automatic belt adjustment needs printer qualification")
+            raise gcmd.error(
+                "Automatic belt adjustment needs printer qualification")
         if gcmd.get_int("CONFIRM", 0) != 1:
             raise gcmd.error("BELT_TENSION requires CONFIRM=1")
         target = gcmd.get_float("TARGET", self.target, minval=self.low,
                                 maxval=self.high)
         if not math.isfinite(target):
             raise gcmd.error("Belt tension target must be finite")
-        stats = self.printer.lookup_object("print_stats")
         now = self.reactor.monotonic()
-        if stats.get_status(now)["state"] in ("printing", "paused"):
+        if self.print_stats.get_status(now)["state"] in ("printing", "paused"):
             raise gcmd.error("Belt adjustment requires an idle printer")
         toolhead = self.printer.lookup_object("toolhead")
+        toolhead.wait_moves()
+        now = self.reactor.monotonic()
         if "xyz" not in toolhead.get_status(now)["homed_axes"]:
             raise gcmd.error("Home XYZ before adjusting belt tension")
         if toolhead.get_position()[2] < 5.:
-            raise gcmd.error("Move to at least Z5 before adjusting belt tension")
+            raise gcmd.error("Move to Z5 before adjusting belt tension")
         axes = self._axes(gcmd)
         readings = {axis: self._read(axis) for axis in axes}
         for axis, info in readings.items():
             tension = self._measure(axis, info)
             if (info["position"] is None or tension is None
                     or not 10. <= tension <= self.high * 1.25):
-                raise gcmd.error("Belt %s is outside the adjustment range" % axis)
+                raise gcmd.error(
+                    "Belt %s is outside the adjustment range" % axis)
         for axis, info in readings.items():
             self._adjust_axis(gcmd, axis, info, target)
 
@@ -147,26 +162,46 @@ class K2BeltTension:
                 if abs(error) <= target * self.tolerance:
                     break
                 if total_steps >= 120:
-                    raise gcmd.error("Belt %s did not reach target within the travel limit" % axis)
-                if previous_error is not None and abs(error) > abs(previous_error) + 2.:
+                    raise gcmd.error(
+                        "Belt %s did not reach target within the limit" % axis)
+                if (previous_error is not None
+                        and abs(error) > abs(previous_error) + 2.):
                     raise gcmd.error("Belt %s moved away from target" % axis)
                 previous_error = error
                 steps = min(6, max(1, round(abs(error))), 120 - total_steps)
                 position = info["position"] + (steps if error > 0 else -steps)
                 if not 0 <= position < 0xffffffff:
-                    raise gcmd.error("Belt %s slider position out of range" % axis)
+                    raise gcmd.error(
+                        "Belt %s slider position out of range" % axis)
                 move = bytes([int(error > 0.)]) + steps.to_bytes(4, "big")
-                if self._request(axis, MOVE, move, 5) != move:
-                    raise gcmd.error("Belt %s move was not acknowledged" % axis)
-                self.reactor.pause(self.reactor.monotonic() + steps * .007 + .15)
+                try:
+                    if self._request(axis, MOVE, move, 5) != move:
+                        raise gcmd.error("Move reply did not match the request")
+                except self.printer.command_error as exc:
+                    self.uncertain_axes.add(axis)
+                    info["position"] = None
+                    raise gcmd.error(
+                        "Belt %s slider position is unknown after a MOVE "
+                        "failure. Reconcile the slider before retrying."
+                        % axis) from exc
+                settle = steps * .007 + .15
+                self.reactor.pause(self.reactor.monotonic() + settle)
                 info["position"] = position
                 total_steps += steps
         finally:
             position = info["position"]
             if position != start_position:
-                flash = b"\x03" + position.to_bytes(4, "big") + info["flash_calibration"]
-                if self._request(axis, WRITE_FLASH, flash, 13) != flash:
-                    raise gcmd.error("Belt %s slider position did not save" % axis)
+                word = (UNSET if position is None
+                        else position.to_bytes(4, "big"))
+                flash = b"\x03" + word + info["flash_calibration"]
+                try:
+                    if self._request(axis, WRITE_FLASH, flash, 13) != flash:
+                        raise gcmd.error("Unexpected flash acknowledgement")
+                except self.printer.command_error as exc:
+                    self.uncertain_axes.add(axis)
+                    raise gcmd.error(
+                        "Belt %s slider position could not be saved. "
+                        "Reconcile the slider before retrying." % axis) from exc
         gcmd.respond_info("Belt %s: %.1f N" % (axis, tension))
 
 

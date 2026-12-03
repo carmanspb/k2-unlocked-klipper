@@ -46,7 +46,8 @@ class BeltTensionTest(unittest.TestCase):
         self.assertEqual(result["X"]["tension"], 155.)
         self.assertEqual(result["Y"]["position"], 100)
         self.assertEqual(
-            {call.args[0][0] for call in self.bus.cmd_send_data_with_response.call_args_list},
+            {call.args[0][0] for call in
+             self.bus.cmd_send_data_with_response.call_args_list},
             {0x21, 0x22})
         self.assertEqual(self.bus.cmd_send_data_with_response.call_count, 10)
 
@@ -66,16 +67,55 @@ class BeltTensionTest(unittest.TestCase):
         self.assertEqual(self.driver.get_status(0.)["belts"], {})
 
     def test_adjustment_disabled_before_sending_bus_requests(self):
-        with self.assertRaisesRegex(RuntimeError, "needs printer qualification"):
+        with self.assertRaisesRegex(RuntimeError, "needs printer"):
             self.driver.cmd_adjust(self.command)
         self.bus.cmd_send_data_with_response.assert_not_called()
 
     def test_adjustment_writes_position_once_after_convergence(self):
         info = {"position": 10, "flash_calibration": b"12345678"}
         self.driver._measure = mock.Mock(side_effect=[130., 137., 140.])
-        self.driver._request = mock.Mock(side_effect=lambda axis, fn, data, size: data)
+        self.driver._request = mock.Mock(
+            side_effect=lambda axis, fn, data, size: data)
         self.driver._adjust_axis(self.command, "X", info, 140.)
         self.assertEqual(info["position"], 19)
         calls = self.driver._request.call_args_list
         self.assertEqual([c.args[1] for c in calls],
                          [belt.MOVE, belt.MOVE, belt.WRITE_FLASH])
+
+
+    def test_waits_for_queued_motion_before_reading_clearance(self):
+        self.driver.adjustment_enabled = True
+        self.driver.print_stats = mock.Mock()
+        self.driver.print_stats.get_status.return_value = {"state": "standby"}
+        toolhead = self.driver.printer.objects["toolhead"] = mock.Mock()
+        toolhead.get_status.return_value = {"homed_axes": "xyz"}
+        toolhead.get_position.return_value = [175., 175., 4., 0.]
+        self.command.get_int.return_value = 1
+        self.command.get_float.return_value = 140.
+        with self.assertRaisesRegex(RuntimeError, "Z5"):
+            self.driver.cmd_adjust(self.command)
+        self.assertLess(
+            toolhead.mock_calls.index(mock.call.wait_moves()),
+            toolhead.mock_calls.index(mock.call.get_position()))
+        self.bus.cmd_send_data_with_response.assert_not_called()
+
+    def test_ambiguous_move_invalidates_flash_position(self):
+        info = {"position": 10, "flash_calibration": b"12345678"}
+        self.driver._measure = mock.Mock(side_effect=[130., 133.])
+        moves = 0
+
+        def request(axis, function, data, size):
+            nonlocal moves
+            if function == belt.MOVE:
+                moves += 1
+                if moves == 2:
+                    raise RuntimeError("No acknowledgement")
+            return data
+
+        self.driver._request = mock.Mock(side_effect=request)
+        with self.assertRaisesRegex(RuntimeError, "slider position is unknown"):
+            self.driver._adjust_axis(self.command, "X", info, 140.)
+        self.assertIsNone(info["position"])
+        self.assertIn("X", self.driver.uncertain_axes)
+        self.driver._request.assert_called_with(
+            "X", belt.WRITE_FLASH, b"\x03" + belt.UNSET + b"12345678", 13)
