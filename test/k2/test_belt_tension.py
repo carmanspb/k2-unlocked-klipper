@@ -56,6 +56,15 @@ class BeltTensionTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "unexpected motor-bus reply"):
             self.driver.cmd_status(self.command)
 
+    def test_bad_checksum_stops_before_reading_adc(self):
+        reply = bytearray(self.reply(0x21, belt.READ_VERSION, b"1234"))
+        reply[-1] ^= 1
+        self.bus.cmd_send_data_with_response.return_value = bytes(reply)
+        with self.assertRaisesRegex(RuntimeError, "invalid checksum"):
+            self.driver.cmd_status(self.command)
+        self.bus.cmd_send_data_with_response.assert_called_once()
+        self.assertEqual(self.driver.get_status(0.)["belts"], {})
+
     def test_adjustment_disabled_before_sending_bus_requests(self):
         with self.assertRaisesRegex(RuntimeError, "needs printer qualification"):
             self.driver.cmd_adjust(self.command)
