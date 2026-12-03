@@ -1,0 +1,109 @@
+# Regression tests for the two print warmup paths.
+# This file may be distributed under the terms of the GNU GPLv3 license.
+
+import unittest
+from unittest import mock
+
+from test_thermal_supervision import config_for
+from test_managed_homing import EventPrinter
+from extras.k2_print_warmup import load_config, load_config_prefix
+
+
+class PrintWarmupTest(unittest.TestCase):
+    def setUp(self):
+        self.printer = printer = EventPrinter()
+        printer.command_error = RuntimeError
+        printer.is_shutdown = lambda: False
+        printer.objects["gcode"] = mock.Mock()
+        self.reactor = mock.Mock()
+        self.now = 0.
+        self.reactor.monotonic.side_effect = lambda: self.now
+        self.reactor.pause.side_effect = self.advance
+        printer.get_reactor = lambda: self.reactor
+        self.warmup = load_config(config_for(printer, "k2_print_warmup"))
+        assist = "k2_print_warmup chamber_assist"
+        printer.objects[assist] = load_config_prefix(config_for(
+            printer, assist, {"bed_temperature": 105, "timeout": 10}))
+        self.bed = mock.Mock(max_temp=120)
+        self.bed.check_busy.return_value = False
+        self.target = 0.
+        self.bed.set_temp.side_effect = self.set_bed
+        self.bed.get_temp.side_effect = lambda now: (self.target, self.target)
+        self.chamber_ready = 3.
+        self.chamber = mock.Mock()
+        self.chamber.get_temp.side_effect = (
+            lambda now: (50. if now >= self.chamber_ready else 25., 50.))
+        self.heaters = printer.objects["heaters"] = mock.Mock()
+        self.heaters.lookup_heater.side_effect = {
+            "heater_bed": self.bed, "chamber_heater": self.chamber}.__getitem__
+
+    def advance(self, now):
+        self.now = now
+        return now
+
+    def set_bed(self, target):
+        self.target = target
+
+    def run_warmup(self, bed, chamber=0.):
+        command = mock.Mock()
+        command.get_float.side_effect = (
+            lambda key, *args, **kwargs: bed if key == "BED_TEMP" else chamber)
+        command.error.side_effect = lambda message: RuntimeError(message)
+        self.warmup.cmd_K2_PRINT_WARMUP(command)
+
+    def test_soak_starts_when_bed_is_stable(self):
+        self.bed.get_temp.side_effect = (
+            lambda now: (65. if now < 9. else 70., 70.))
+        self.run_warmup(70.)
+        self.assertEqual(self.now, 99.)
+        self.bed.set_temp.assert_called_once_with(70.)
+
+    def test_bed_temperature_drop_restarts_soak(self):
+        self.bed.get_temp.side_effect = (
+            lambda now: (60. if 30. <= now < 35. else self.target,
+                         self.target))
+        self.run_warmup(65.)
+        self.assertEqual(self.now, 125.)
+
+    def test_zero_bed_target_skips_the_timer(self):
+        self.run_warmup(0.)
+        self.bed.set_temp.assert_called_once_with(0.)
+        self.reactor.pause.assert_not_called()
+
+    def test_hot_bed_soaks_five_minutes(self):
+        self.run_warmup(71.)
+        self.assertEqual(self.now, 300.)
+
+    def test_chamber_assist_then_cools_to_print_target_without_soak(self):
+        self.bed.get_temp.side_effect = (
+            lambda now: (105. if now < 8. else self.target, self.target))
+        self.run_warmup(90., 50.)
+        self.assertEqual(self.bed.set_temp.call_args_list,
+                         [mock.call(105.), mock.call(90.)])
+        self.assertEqual(self.now, 8.)
+
+    def test_already_warm_chamber_skips_boost_and_soak(self):
+        self.chamber_ready = 0.
+        self.run_warmup(90., 50.)
+        self.assertEqual(self.now, 0.)
+        self.bed.set_temp.assert_called_once_with(90.)
+
+    def test_chamber_timeout_turns_off_heaters(self):
+        self.chamber_ready = 20.
+        with self.assertRaisesRegex(RuntimeError, "Chamber did not reach"):
+            self.run_warmup(90., 50.)
+        self.heaters.turn_off_all_heaters.assert_called_once()
+
+    def test_cancel_interrupts_soak_and_turns_off_heaters(self):
+        def cancel(now):
+            self.printer.send_event("pause_resume:cancel_requested")
+            return self.advance(now)
+
+        self.reactor.pause.side_effect = cancel
+        with self.assertRaisesRegex(RuntimeError, "Print warmup cancelled"):
+            self.run_warmup(65.)
+        self.heaters.turn_off_all_heaters.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,119 @@
+# Bed-only soak and bed-assisted chamber warmup.
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
+
+import math
+
+
+class ChamberAssist:
+    def __init__(self, config):
+        if config.get_name() != "k2_print_warmup chamber_assist":
+            raise config.error("Expected [k2_print_warmup chamber_assist]")
+        self.bed_temp = config.getfloat("bed_temperature", above=0.)
+        self.timeout = config.getfloat("timeout", above=0.)
+
+
+class PrintWarmup:
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        self.reactor = self.printer.get_reactor()
+        self.threshold = config.getfloat("high_temperature", 70., above=0.)
+        self.soak = config.getfloat("soak_seconds", 90., minval=0.)
+        self.hot_soak = config.getfloat("high_soak_seconds", 300., minval=0.)
+        self.cancelled = False
+        self.gcode = self.printer.lookup_object("gcode")
+        self.gcode.register_command(
+            "K2_PRINT_WARMUP", self.cmd_K2_PRINT_WARMUP,
+            desc="Heat the bed for printing and soak or assist chamber heating")
+        self.printer.register_event_handler(
+            "pause_resume:cancel_requested", self._cancel)
+
+    def _cancel(self):
+        self.cancelled = True
+
+    def _wait(self, gcmd, timeout, ready, error):
+        now = self.reactor.monotonic()
+        deadline = now + timeout
+        while True:
+            if self.cancelled or self.printer.is_shutdown():
+                raise gcmd.error("Print warmup cancelled")
+            if ready(now):
+                return
+            if now >= deadline:
+                raise gcmd.error(error)
+            now = self.reactor.pause(min(now + .25, deadline))
+
+    def cmd_K2_PRINT_WARMUP(self, gcmd):
+        bed_target = gcmd.get_float("BED_TEMP", minval=0.)
+        chamber_target = gcmd.get_float("CHAMBER_TEMP", 0., minval=0.,
+                                        maxval=60.)
+        if not math.isfinite(bed_target) or not math.isfinite(chamber_target):
+            raise gcmd.error("Print warmup requires finite temperatures")
+        heaters = self.printer.lookup_object("heaters")
+        bed = heaters.lookup_heater("heater_bed")
+        if bed_target > bed.max_temp:
+            raise gcmd.error("Print bed temperature exceeds the heater limit")
+        chamber_assist = None
+        if chamber_target > 40.:
+            chamber_assist = self.printer.lookup_object(
+                "k2_print_warmup chamber_assist", None)
+            if chamber_assist is None:
+                raise gcmd.error("Active chamber warmup is not configured")
+            if chamber_assist.bed_temp > bed.max_temp:
+                raise gcmd.error(
+                    "Chamber-assist bed temperature exceeds the heater limit")
+        self.cancelled = False
+        try:
+            self.gcode.run_script_from_command("M141 S%.3f" % chamber_target)
+            if chamber_assist is not None:
+                self._heat_chamber(gcmd, bed, bed_target, chamber_target,
+                                   chamber_assist)
+            self._settle_bed(gcmd, bed, bed_target, chamber_assist is not None)
+        except self.printer.command_error:
+            heaters.turn_off_all_heaters()
+            raise
+
+    def _heat_chamber(self, gcmd, bed, bed_target, chamber_target, assist):
+        chamber = self.printer.lookup_object("heaters").lookup_heater(
+            "chamber_heater")
+        if chamber.get_temp(self.reactor.monotonic())[0] >= chamber_target:
+            return
+        gcmd.respond_info("Warming chamber with bed assist")
+        bed.set_temp(max(bed_target, assist.bed_temp))
+        self._wait(gcmd, assist.timeout,
+                   lambda now: chamber.get_temp(now)[0] >= chamber_target,
+                   "Chamber did not reach its target before warmup timed out")
+
+    def _settle_bed(self, gcmd, bed, target, chamber_heated):
+        bed.set_temp(target)
+        if not target:
+            return
+        duration = self.hot_soak if target > self.threshold else self.soak
+        if chamber_heated:
+            duration = 0.
+        stable_since = None
+
+        def ready(now):
+            nonlocal stable_since
+            measured, setpoint = bed.get_temp(now)
+            if setpoint != target:
+                raise gcmd.error("Bed setpoint changed during print warmup")
+            if abs(measured - target) > 2. or bed.check_busy(now):
+                stable_since = None
+                return False
+            if stable_since is None:
+                stable_since = now
+                if duration:
+                    gcmd.respond_info("Soaking bed for %.0f seconds" % duration)
+            return now - stable_since >= duration
+
+        self._wait(gcmd, 1800. + duration, ready,
+                   "Bed did not settle at print temperature before timeout")
+
+
+def load_config(config):
+    return PrintWarmup(config)
+
+
+def load_config_prefix(config):
+    return ChamberAssist(config)
