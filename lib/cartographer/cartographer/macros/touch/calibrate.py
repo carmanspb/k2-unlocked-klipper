@@ -16,7 +16,7 @@ from cartographer.interfaces.configuration import (
 from cartographer.interfaces.errors import ProbeTriggerError
 from cartographer.interfaces.printer import Macro, MacroParams, Mcu
 from cartographer.macros.fields import computed_default, config_ref, param, parse
-from cartographer.macros.utils import force_home_z
+from cartographer.macros.utils import force_home_z, retract_for_calibration
 from cartographer.probe.touch_mode import (
     TouchError,
     TouchMode,
@@ -366,6 +366,9 @@ class TouchCalibrateMacro(Macro):
 
     def _move_to_calibration_position(self) -> None:
         """Move to the zero reference position for calibration."""
+        retract_for_calibration(
+            self._toolhead, self._config.bed_mesh.horizontal_move_z, self._config.general.lift_speed
+        )
         self._toolhead.move(
             x=self._config.bed_mesh.zero_reference_position[0],
             y=self._config.bed_mesh.zero_reference_position[1],

@@ -9,6 +9,19 @@ if TYPE_CHECKING:
 K = TypeVar("K", bound=str)
 
 
+def retract_for_calibration(toolhead: Toolhead, clearance: float, speed: float) -> None:
+    if not toolhead.is_homed("z"):
+        msg = "Must home Z before moving to the calibration position"
+        raise RuntimeError(msg)
+    target_z = max(clearance, toolhead.get_position().z)
+    z_min, z_max = toolhead.get_axis_limits("z")
+    if not z_min <= target_z <= z_max:
+        msg = "Calibration travel clearance exceeds Z travel limits"
+        raise RuntimeError(msg)
+    toolhead.move(z=target_z, speed=speed)
+    toolhead.wait_moves()
+
+
 def get_choice(params: MacroParams, option: str, choices: Iterable[K], default: K) -> K:
     choice = params.get(option, default=default)
     choice_str = choice.lower()

@@ -11,6 +11,7 @@ from typing_extensions import assert_never, override
 
 from cartographer.interfaces.printer import HomingAxis, Macro, MacroParams, Position, Toolhead
 from cartographer.macros.fields import param, parse
+from cartographer.macros.utils import retract_for_calibration
 from cartographer.probe import Probe, ScanModel
 
 if TYPE_CHECKING:
@@ -125,13 +126,9 @@ class ScanCalibrateMacro(Macro):
         self._calibrate(name)
 
     def _retract_for_travel(self) -> None:
-        clearance = max(5.5, self._toolhead.get_position().z, self._config.bed_mesh.horizontal_move_z)
-        z_min, z_max = self._toolhead.get_axis_limits("z")
-        if not z_min <= clearance <= z_max:
-            msg = "Calibration travel clearance exceeds Z travel limits"
-            raise RuntimeError(msg)
-        self._toolhead.move(z=clearance, speed=self._config.general.lift_speed)
-        self._toolhead.wait_moves()
+        retract_for_calibration(
+            self._toolhead, max(5.5, self._config.bed_mesh.horizontal_move_z), self._config.general.lift_speed
+        )
 
     def _run_touch(self, name: str) -> None:
         trigger_pos = self._probe.perform_touch()
