@@ -20,16 +20,8 @@ jobs:
     steps:
     - uses: actions/checkout@v5
 
-    - name: Check out K2 printer profiles
-      uses: actions/checkout@v5
-      with:
-        repository: carmanspb/k2-unlocked-config
-        ref: 4c370f851b2d52e5639c9010d21a8d54ffaca2e2
-        path: ci_config
-        persist-credentials: false
-
     - name: Parse K2 Plus and K2 Pro profiles
-      run: python3 scripts/check-k2-profiles.py ci_config/config/klipper
+      run: python3 scripts/check-k2-profiles.py test/k2/fixtures/printer-profiles
 
     - name: Setup cache
       uses: actions/cache@v5
