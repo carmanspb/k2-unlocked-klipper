@@ -10,6 +10,7 @@ from typing_extensions import override
 
 from cartographer.interfaces.printer import AxisTwistCompensation, Macro, MacroParams, Toolhead
 from cartographer.macros.fields import param, parse
+from cartographer.macros.utils import retract_for_calibration
 
 if TYPE_CHECKING:
     from cartographer.interfaces.configuration import Configuration
@@ -213,13 +214,14 @@ class AxisTwistCompensationMacro(Macro):
         )
 
     def _move_nozzle_to(self, axis: Literal["x", "y"], position: float, line_pos: float) -> None:
-        self.toolhead.move(z=self.adapter.move_height, speed=self.adapter.speed)
+        retract_for_calibration(self.toolhead, self.adapter.move_height, self.adapter.speed)
         if axis == "x":
             self.toolhead.move(x=position, y=line_pos, speed=self.adapter.speed)
         else:
             self.toolhead.move(x=line_pos, y=position, speed=self.adapter.speed)
 
     def _move_probe_to(self, axis: Literal["x", "y"], position: float, line_pos: float) -> None:
+        retract_for_calibration(self.toolhead, self.adapter.move_height, self.adapter.speed)
         x_offset = self.config.general.x_offset
         y_offset = self.config.general.y_offset
         if axis == "x":
