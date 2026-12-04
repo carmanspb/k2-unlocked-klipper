@@ -343,7 +343,9 @@ class BoxStore:
         for name, value in sections.items():
             if not isinstance(value, dict):
                 raise BoxError("%s.%s must be an object" % (self.path, name))
-        sections["materials"] = self._materials(sections["materials"])
+        sections["materials"] = self._materials(
+            data.get("materials", DEFAULT_MATERIALS)
+        )
         sections["rfid_mappings"] = self._rfid_mappings(
             sections["rfid_mappings"]
         )
