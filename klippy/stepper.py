@@ -93,15 +93,15 @@ class MCU_stepper:
         elif sbe and self._step_pulse_duration>MIN_OPTIMIZED_BOTH_EDGE_DURATION:
             # Older MCU and user has requested large pulse duration
             want_both_edges = False
-        elif not sbe and not ssbe:
-            # Older MCU that doesn't support step on both edges
-            want_both_edges = False
         elif sou:
             # MCU has optimized step/unstep - better to use that
             want_both_edges = False
-        if not ssbe:
-            configfile = self._mcu.get_printer().lookup_object("configfile")
-            configfile.deprecate_mcu_code(self._mcu, 'STEPPER_STEP_BOTH_EDGE')
+        elif not sbe and not ssbe:
+            # Warn only if missing support prevents the requested mode.
+            if want_both_edges:
+                configfile = self._mcu.get_printer().lookup_object("configfile")
+                configfile.deprecate_mcu_code(self._mcu, 'STEPPER_STEP_BOTH_EDGE')
+            want_both_edges = False
         if want_both_edges:
             self._step_both_edge = True
             invert_step = -1
