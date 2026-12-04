@@ -86,15 +86,12 @@ class MCU_SPI:
         if '%' in self.config_fmt:
             bus = resolve_bus_name(self.mcu, "spi_bus", self.bus)
             self.config_fmt = self.config_fmt % (bus,)
-        if self.config_fmt_ticks:
-            if self.mcu.try_lookup_command("spi_set_sw_bus oid=%c miso_pin=%u "
-                                           "mosi_pin=%u sclk_pin=%u "
-                                           "mode=%u pulse_ticks=%u"):
-                pulse_ticks = self.mcu.seconds_to_clock(1./self.speed)
-                self.config_fmt = self.config_fmt_ticks % (pulse_ticks,)
-            else:
-                configfile = self.mcu.get_printer().lookup_object('configfile')
-                configfile.deprecate_mcu_code(self.mcu, 'spi_set_sw_bus')
+        # Older MCUs use the rate-based software SPI command.
+        if self.config_fmt_ticks and self.mcu.try_lookup_command(
+                "spi_set_sw_bus oid=%c miso_pin=%u mosi_pin=%u sclk_pin=%u "
+                "mode=%u pulse_ticks=%u"):
+            pulse_ticks = self.mcu.seconds_to_clock(1./self.speed)
+            self.config_fmt = self.config_fmt_ticks % (pulse_ticks,)
         self.mcu.add_config_cmd(self.config_fmt)
         self.spi_send_cmd = self.mcu.lookup_command(
             "spi_send oid=%c data=%*s", cq=self.cmd_queue)

@@ -172,8 +172,22 @@ class ManualFloorTests(unittest.TestCase):
         fan.fan.get_mcu().estimated_print_time.side_effect = lambda t: t
         printer.objects['temperature_fan chamber'] = fan
         self.floor = manual_floor.TemperatureFanManualFloor(config_for(
-            printer, 'temperature_fan_manual_floor chamber'))
+            printer, 'temperature_fan_manual_floor chamber',
+            {'manual_fan': 'chamber_exhaust_manual'}))
         self.floor._handle_ready()
+
+    def test_dashboard_slider_sets_manual_floor(self):
+        alias = self.printer.objects['fan_generic chamber_exhaust_manual']
+        self.assertEqual(alias.get_status(100.), {'speed': 0.})
+        calls = self.printer.gcode.register_mux_command.call_args_list
+        command = next(c.args[3] for c in calls if c.args[:3] ==
+                       ('SET_FAN_SPEED', 'FAN', 'chamber_exhaust_manual'))
+        gcmd = mock.Mock()
+        gcmd.get_float.return_value = .25
+        command(gcmd)
+        self.assertEqual(alias.get_status(100.), {'speed': .25})
+        self.fan.set_tf_speed(100., 1.)
+        self.assertEqual(self.floor.last_effective_speed, 1.)
 
     def test_manual_floor_does_not_reduce_automatic_cooling(self):
         self.floor.manual_speed = .3
