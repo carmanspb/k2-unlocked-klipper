@@ -100,7 +100,8 @@ class MCU_stepper:
             # Warn only if missing support prevents the requested mode.
             if want_both_edges:
                 configfile = self._mcu.get_printer().lookup_object("configfile")
-                configfile.deprecate_mcu_code(self._mcu, 'STEPPER_STEP_BOTH_EDGE')
+                configfile.deprecate_mcu_code(
+                    self._mcu, 'STEPPER_STEP_BOTH_EDGE')
             want_both_edges = False
         if want_both_edges:
             self._step_both_edge = True

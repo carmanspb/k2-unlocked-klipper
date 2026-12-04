@@ -40,7 +40,8 @@ class StepperCapabilityWarningTests(unittest.TestCase):
                     round((duration if duration is not None else 2.e-6) * 100e6)
                 )
                 self.assertEqual(mcu.add_config_cmd.call_args_list[0].args[0],
-                                 'config_stepper oid=1 step_pin=PA0 dir_pin=PA1 '
+                                 'config_stepper oid=1 step_pin=PA0 '
+                                 'dir_pin=PA1 '
                                  'invert_step=%d step_pulse_ticks=%d'
                                  % (-1 if enabled else 0, ticks))
                 if warning:
