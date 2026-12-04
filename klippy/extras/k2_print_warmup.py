@@ -23,7 +23,7 @@ class PrintWarmup:
         self.cancelled = False
         self.gcode = self.printer.lookup_object("gcode")
         self.gcode.register_command(
-            "K2_PRINT_WARMUP", self.cmd_K2_PRINT_WARMUP,
+            "K_TWO_PRINT_WARMUP", self.cmd_K_TWO_PRINT_WARMUP,
             desc="Heat the bed for printing and soak or assist chamber heating")
         self.printer.register_event_handler(
             "pause_resume:cancel_requested", self._cancel)
@@ -43,7 +43,7 @@ class PrintWarmup:
                 raise gcmd.error(error)
             now = self.reactor.pause(min(now + .25, deadline))
 
-    def cmd_K2_PRINT_WARMUP(self, gcmd):
+    def cmd_K_TWO_PRINT_WARMUP(self, gcmd):
         bed_target = gcmd.get_float("BED_TEMP", minval=0.)
         chamber_target = gcmd.get_float("CHAMBER_TEMP", 0., minval=0.,
                                         maxval=60.)
