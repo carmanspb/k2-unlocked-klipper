@@ -20,6 +20,14 @@ def _klog(msg, *args, level=logging.info):
     level("temperature_fan_manual_floor: " + msg, *args)
 
 
+class ManualFanStatus:
+    def __init__(self, controller):
+        self.controller = controller
+
+    def get_status(self, eventtime):
+        return {"speed": self.controller.manual_speed}
+
+
 class TemperatureFanManualFloor:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -46,6 +54,14 @@ class TemperatureFanManualFloor:
             self.cmd_SET_TEMPERATURE_FAN_MANUAL_SPEED,
             desc=self.cmd_SET_TEMPERATURE_FAN_MANUAL_SPEED_help,
         )
+        alias = config.get("manual_fan", None)
+        if alias is not None:
+            self.printer.add_object("fan_generic " + alias, ManualFanStatus(self))
+            gcode.register_mux_command(
+                "SET_FAN_SPEED", "FAN", alias,
+                self.cmd_SET_TEMPERATURE_FAN_MANUAL_SPEED,
+                desc="Set the speed of a fan",
+            )
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
 
     def _handle_ready(self):
