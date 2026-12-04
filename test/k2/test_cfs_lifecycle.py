@@ -34,6 +34,19 @@ class CFSLifecycleTests(unittest.TestCase):
         self.box = box.Box(ConfigWrapper(printer, parser, {}, 'box'))
         printer.objects['box'] = self.box
 
+    def test_imported_slots_keep_default_materials(self):
+        path = Path(self.box.store.path)
+        path.write_text(
+            '{"slots":{"0102030405060708090a0b0c:3":'
+            '{"material":"PETG","color":"#C12E1F"}}}')
+        store = box.BoxStore(str(path))
+        self.assertEqual(store.materials, box.DEFAULT_MATERIALS)
+        self.assertEqual(store.profile("0102030405060708090a0b0c:3")["color"],
+                         "#C12E1F")
+
+        path.write_text('{"materials":{}}')
+        self.assertEqual(box.BoxStore(str(path)).materials, {})
+
     def test_startup_waits_for_transport_without_actuation(self):
         self.assertFalse(self.box.drivers_ready)
         self.assertEqual(self.box.drivers, {})
