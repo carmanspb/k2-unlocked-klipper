@@ -56,7 +56,8 @@ class TemperatureFanManualFloor:
         )
         alias = config.get("manual_fan", None)
         if alias is not None:
-            self.printer.add_object("fan_generic " + alias, ManualFanStatus(self))
+            self.printer.add_object(
+                "fan_generic " + alias, ManualFanStatus(self))
             gcode.register_mux_command(
                 "SET_FAN_SPEED", "FAN", alias,
                 self.cmd_SET_TEMPERATURE_FAN_MANUAL_SPEED,
