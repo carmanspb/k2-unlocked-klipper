@@ -49,7 +49,7 @@ class PrintWarmupTest(unittest.TestCase):
         command.get_float.side_effect = (
             lambda key, *args, **kwargs: bed if key == "BED_TEMP" else chamber)
         command.error.side_effect = lambda message: RuntimeError(message)
-        self.warmup.cmd_K2_PRINT_WARMUP(command)
+        self.warmup.cmd_K_TWO_PRINT_WARMUP(command)
 
     def test_soak_starts_when_bed_is_stable(self):
         self.bed.get_temp.side_effect = (
