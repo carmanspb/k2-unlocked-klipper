@@ -24,10 +24,10 @@ class K2Homing:
         probe = self.printer.lookup_object("prtouch")
         zone = self.printer.lookup_object("extended_zone_transform")
         homed = toolhead.get_status(self.reactor.monotonic())["homed_axes"]
-        axes = [axis for axis in "xyz"
+        axes = [axis for axis in "yxz"
                 if gcmd.get(axis.upper(), None) is not None]
         if not axes:
-            axes = [axis for axis in "xyz" if axis not in homed]
+            axes = [axis for axis in "yxz" if axis not in homed]
         if not axes:
             return
         if "z" in axes and any(axis not in homed and axis not in axes
