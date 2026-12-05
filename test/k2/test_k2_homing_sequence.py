@@ -66,11 +66,17 @@ class K2HomingTest(unittest.TestCase):
     def test_xy_moves_preserve_unhomed_z_and_use_machine_space(self):
         self.home("XY")
         self.assertEqual(self.moves, [
-            "X", (340., None, None), "Y", (None, 4., None),
+            "Y", (None, 4., None), "X", (340., None, None),
             (175., 175., None)])
         gcode = self.printer.objects["gcode"]
         gcode.run_script_from_command.assert_not_called()
         self.probe.cmd_PRTOUCH_HOME.assert_not_called()
+
+    def test_bare_g28_homes_y_then_x_then_z(self):
+        self.home()
+        self.assertEqual(self.moves, [
+            "Y", (None, 4., None), "X", (340., None, None),
+            (175., 175., None), "Z", (None, None, 5.), (None, None, 5.)])
 
     def test_bare_g28_homes_missing_axes_and_uses_nozzle_probe(self):
         self.homed = "xy"
@@ -95,14 +101,14 @@ class K2HomingTest(unittest.TestCase):
 
     def test_native_homing_error_stops_before_center_and_z(self):
         def native_home(params):
-            if "Y" in params:
-                raise RuntimeError("Y endstop failed")
+            if "X" in params:
+                raise RuntimeError("X endstop failed")
             self.native_home(params)
 
         self.native.cmd_G28.side_effect = native_home
-        with self.assertRaisesRegex(RuntimeError, "Y endstop failed"):
+        with self.assertRaisesRegex(RuntimeError, "X endstop failed"):
             self.home("XYZ")
-        self.assertEqual(self.moves, ["X", (340., None, None)])
+        self.assertEqual(self.moves, ["Y", (None, 4., None)])
         self.probe.cmd_PRTOUCH_HOME.assert_not_called()
         self.toolhead.set_max_velocities.assert_called_with(
             None, 3000., None, None)
@@ -113,15 +119,15 @@ class K2HomingTest(unittest.TestCase):
         self.native._session_active = True
 
         def check_abort():
-            if self.moves == ["X", (340., None, None)]:
+            if self.moves == ["Y", (None, 4., None)]:
                 raise RuntimeError("Homing cancelled")
 
         self.native._check_homing_cancelled.side_effect = check_abort
         with self.assertRaisesRegex(RuntimeError, "Homing cancelled"):
             self.home("XY")
         start_session = self.native._start_managed_homing_session
-        start_session.assert_called_once_with("xy")
-        self.assertEqual(self.moves, ["X", (340., None, None)])
+        start_session.assert_called_once_with("yx")
+        self.assertEqual(self.moves, ["Y", (None, 4., None)])
         self.native.request_homing_abort.assert_called_once_with(
             "Homing cancelled")
         self.native.end_homing_session.assert_called_once()
