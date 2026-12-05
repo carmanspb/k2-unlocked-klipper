@@ -89,6 +89,7 @@ class BeltTensionTest(unittest.TestCase):
         self.bus.cmd_send_data_with_response.assert_not_called()
 
     def test_range_limit_clips_moves_and_reports_manual_adjustment(self):
+        target = 150.125
         for start, measured, endpoint, direction, action in (
             (4248, 118., 4250, 1, "tighten"),
             (2, 162., 0, 0, "loosen"),
@@ -102,15 +103,19 @@ class BeltTensionTest(unittest.TestCase):
                 toolhead.get_status.return_value = {
                     "axis_minimum": (0., 0.), "axis_maximum": (350., 350.)}
                 with self.assertRaisesRegex(
-                        RuntimeError, rf"Belt X at the .*22.0 N.*"
-                        rf"Manually {action} the X belt"):
+                        RuntimeError,
+                        rf"Manually {action} the X belt") as raised:
                     self.driver._run_adjustment(
-                        self.command, toolhead, {"X": info}, 140.)
+                        self.command, toolhead, {"X": info}, target)
+                self.assertIn(
+                    "BELT_TENSION CONFIRM=1 AXES=X TARGET=150.125",
+                    str(raised.exception))
                 self.assertEqual(info["position"], endpoint)
                 calls = self.driver._request.call_args_list
                 self.assertEqual([c.args[1] for c in calls],
                                  [belt.MOVE, belt.WRITE_FLASH])
-                self.assertEqual(calls[0].args[2], bytes((direction, 0, 0, 0, 2)))
+                self.assertEqual(calls[0].args[2],
+                                 bytes((direction, 0, 0, 0, 2)))
                 self.assertEqual(toolhead.manual_move.call_args_list, [
                     mock.call([175., 330.], 60.),
                     mock.call([175., 130.], 60.),

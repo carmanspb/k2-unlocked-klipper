@@ -218,9 +218,10 @@ class K2BeltTension:
             errors.append(
                 "Belt %s at the %.3f mm limit: %.1f N, %.1f N %s the "
                 "%.1f N target. Manually %s the %s belt with its rear "
-                "adjustment screw, then rerun BELT_TENSION CONFIRM=1 AXES=%s. %s"
+                "adjustment screw, then rerun:\n"
+                "BELT_TENSION CONFIRM=1 AXES=%s TARGET=%s\n%s"
                 % (axis, info["position"] / UNITS_PER_MM, tension, abs(error),
-                   side, target, action, axis, axis, MANUAL_GUIDE))
+                   side, target, action, axis, axis, target, MANUAL_GUIDE))
         if errors:
             raise gcmd.error("\n".join(errors))
 
