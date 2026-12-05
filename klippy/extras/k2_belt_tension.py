@@ -49,11 +49,14 @@ class K2BeltTension:
                                     above=self.low)
         self.adjustment_enabled = config.getboolean("enable_adjustment", False)
         travel_mm = config.getfloat(
-            "max_travel_mm", minval=1. / UNITS_PER_MM,
+            "max_travel_mm", None, minval=1. / UNITS_PER_MM,
             maxval=(0xffffffff - 1) / UNITS_PER_MM)
-        if not math.isfinite(travel_mm):
+        if travel_mm is None and self.adjustment_enabled:
+            raise config.error("Set max_travel_mm to enable belt adjustment")
+        if travel_mm is not None and not math.isfinite(travel_mm):
             raise config.error("max_travel_mm must be finite")
-        self.slider_max = math.floor(travel_mm * UNITS_PER_MM)
+        self.slider_max = (math.floor(travel_mm * UNITS_PER_MM)
+                           if travel_mm is not None else None)
         self.print_stats = self.printer.load_object(config, "print_stats")
         self.results = {}
         self.uncertain_axes = set()

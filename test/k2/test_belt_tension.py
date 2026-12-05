@@ -30,14 +30,20 @@ class BeltTensionTest(unittest.TestCase):
         body = bytes((len(payload) + 3, 0, function)) + payload
         return bytes((0xf7, address)) + body + bytes((crc8(body),))
 
-    def test_section_requires_configured_travel(self):
-        for enabled in (True, False):
-            with self.subTest(enabled=enabled):
-                with self.assertRaisesRegex(configparser.Error,
-                                            "max_travel_mm"):
-                    belt.load_config(config_for(
-                        self.driver.printer, "k2_belt_tension",
-                        {"enable_adjustment": enabled}))
+    def test_enabled_adjustment_requires_configured_travel(self):
+        with self.assertRaisesRegex(configparser.Error, "max_travel_mm"):
+            belt.load_config(config_for(
+                self.driver.printer, "k2_belt_tension",
+                {"enable_adjustment": True}))
+
+    def test_disabled_adjustment_allows_missing_travel(self):
+        driver = belt.load_config(config_for(
+            self.driver.printer, "k2_belt_tension",
+            {"enable_adjustment": False}))
+        self.assertIsNone(driver.slider_max)
+        with self.assertRaisesRegex(RuntimeError, "needs printer"):
+            driver.cmd_adjust(self.command)
+        self.bus.cmd_send_data_with_response.assert_not_called()
 
     def test_reads_both_belts_on_the_existing_bus(self):
         lo = (-150000).to_bytes(4, "big", signed=True)
