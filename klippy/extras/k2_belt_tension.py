@@ -15,6 +15,11 @@ WRITE_FLASH = 0x04
 READ_ADC = 0x06
 MOVE = 0x08
 UNSET = b"\xff" * 4
+# Use the controller's calibrated coordinate: 1000 position units per mm.
+SLIDER_MAX = 5000
+MAX_STEP = 12
+MAX_ADJUSTMENTS = 200
+SETTLE_PASSES = 2
 MANUAL_GUIDE = (
     "Follow Creality's K2 Series Manual Tensioning guide for the K2 Plus, "
     "then recheck belt tension.")
@@ -153,6 +158,10 @@ class K2BeltTension:
             raise gcmd.error("Move to Z5 before adjusting belt tension")
         axes = self._axes(gcmd)
         readings = {axis: self._read(axis) for axis in axes}
+        self._validate_readings(gcmd, readings)
+        self._run_adjustment(gcmd, toolhead, readings, target)
+
+    def _validate_readings(self, gcmd, readings):
         for axis, info in readings.items():
             tension = self._measure(axis, info)
             if tension is None:
@@ -166,8 +175,45 @@ class K2BeltTension:
                     "support to restore the slider reference before retrying."
                     % axis)
             self._check_tension_range(gcmd, axis, tension)
+            if not 0 <= info["position"] <= SLIDER_MAX:
+                raise gcmd.error(
+                    "Belt %s slider is outside the 0-5 mm adjustment window"
+                    % axis)
+
+    def _run_adjustment(self, gcmd, toolhead, readings, target):
+        status = toolhead.get_status(self.reactor.monotonic())
+        minimum, maximum = status["axis_minimum"], status["axis_maximum"]
+        center_x = (minimum[0] + maximum[0]) / 2.
+        rear_y = maximum[1] - 20.
+        front_y = max(minimum[1] + 20., rear_y - 200.)
+        if front_y >= rear_y:
+            raise gcmd.error("Insufficient Y travel to settle the belts")
+        toolhead.manual_move([center_x, rear_y], 60.)
+        toolhead.wait_moves()
+        for _ in range(SETTLE_PASSES):
+            for axis, info in readings.items():
+                self._adjust_axis(gcmd, axis, info, target)
+            # Use normal CoreXY moves so Klipper checks the travel limits.
+            toolhead.manual_move([center_x, front_y], 60.)
+            toolhead.manual_move([center_x, rear_y], 60.)
+            toolhead.wait_moves()
+        errors = []
         for axis, info in readings.items():
-            self._adjust_axis(gcmd, axis, info, target)
+            tension = self._adjust_axis(gcmd, axis, info, target)
+            error = target - tension
+            if abs(error) <= target * self.tolerance:
+                gcmd.respond_info("Belt %s: %.1f N" % (axis, tension))
+                continue
+            action, side = ("tighten", "below") if error > 0 else (
+                "loosen", "above")
+            errors.append(
+                "Belt %s at the %.0f mm limit: %.1f N, %.1f N %s the "
+                "%.1f N target. Manually %s the %s belt with its rear "
+                "adjustment screw, then rerun BELT_TENSION CONFIRM=1 AXES=%s. %s"
+                % (axis, info["position"] / 1000., tension, abs(error),
+                   side, target, action, axis, axis, MANUAL_GUIDE))
+        if errors:
+            raise gcmd.error("\n".join(errors))
 
     def _check_tension_range(self, gcmd, axis, tension):
         if not 10. <= tension <= self.high * 1.25:
@@ -176,67 +222,71 @@ class K2BeltTension:
                 "adjustment range. %s" % (axis, tension, MANUAL_GUIDE))
 
     def _adjust_axis(self, gcmd, axis, info, target):
-        # Track acknowledged moves and persist once at the end of the operation.
         start_position = info["position"]
-        total_steps = 0
-        previous_error = None
         try:
-            while True:
-                tension = self._measure(axis, info)
-                self._check_tension_range(gcmd, axis, tension)
-                error = target - tension
-                if abs(error) <= target * self.tolerance:
-                    break
-                if total_steps >= 120:
-                    raise gcmd.error(
-                        "%s belt is still %s after automatic adjustment. "
-                        "Measured %.1f N, target %.1f N. %s"
-                        % (axis, "too loose" if error > 0 else "too tight",
-                           tension, target, MANUAL_GUIDE))
-                if (previous_error is not None
-                        and abs(error) > abs(previous_error) + 2.):
-                    raise gcmd.error(
-                        "Automatic adjustment stopped because the %s belt "
-                        "tension moved farther from the target. %s"
-                        % (axis, MANUAL_GUIDE))
-                previous_error = error
-                steps = min(6, max(1, round(abs(error))), 120 - total_steps)
-                position = info["position"] + (steps if error > 0 else -steps)
-                if not 0 <= position < 0xffffffff:
-                    raise gcmd.error(
-                        "Belt %s slider position out of range" % axis)
-                move = bytes([int(error > 0.)]) + steps.to_bytes(4, "big")
-                try:
-                    if self._request(axis, MOVE, move, 5) != move:
-                        raise gcmd.error("Move reply did not match the request")
-                except self.printer.command_error as exc:
-                    self.uncertain_axes.add(axis)
-                    info["position"] = None
-                    raise gcmd.error(
-                        "%s tensioner slider position is unknown after a move. "
-                        "Contact Creality support to restore the slider "
-                        "reference before retrying."
-                        % axis) from exc
-                settle = steps * .007 + .15
-                self.reactor.pause(self.reactor.monotonic() + settle)
-                info["position"] = position
-                total_steps += steps
+            return self._adjust_steps(gcmd, axis, info, target)
         finally:
+            if info["position"] != start_position:
+                self._save_position(gcmd, axis, info)
+
+    def _adjust_steps(self, gcmd, axis, info, target):
+        tolerance = target * self.tolerance
+        previous_error = None
+        step_limit = MAX_STEP
+        for attempt in range(MAX_ADJUSTMENTS + 1):
+            tension = self._measure(axis, info)
+            self._check_tension_range(gcmd, axis, tension)
+            error = target - tension
+            tightening = error > 0.
             position = info["position"]
-            if position != start_position:
-                word = (UNSET if position is None
-                        else position.to_bytes(4, "big"))
-                flash = b"\x03" + word + info["flash_calibration"]
-                try:
-                    if self._request(axis, WRITE_FLASH, flash, 13) != flash:
-                        raise gcmd.error("Unexpected flash acknowledgement")
-                except self.printer.command_error as exc:
-                    self.uncertain_axes.add(axis)
+            remaining = SLIDER_MAX - position if tightening else position
+            if abs(error) <= tolerance or remaining == 0:
+                return tension
+            if attempt == MAX_ADJUSTMENTS:
+                raise gcmd.error(
+                    "Belt %s did not converge after %d adjustments. "
+                    "Measured %.1f N, target %.1f N. %s"
+                    % (axis, MAX_ADJUSTMENTS, tension, target, MANUAL_GUIDE))
+            if previous_error is not None:
+                if abs(error) > abs(previous_error) + 2.:
                     raise gcmd.error(
-                        "%s tensioner slider position could not be saved. "
-                        "Contact Creality support to restore the slider "
-                        "reference before retrying." % axis) from exc
-        gcmd.respond_info("Belt %s: %.1f N" % (axis, tension))
+                        "Belt %s tension moved farther from the target. %s"
+                        % (axis, MANUAL_GUIDE))
+                if error * previous_error < 0.:
+                    step_limit = max(1, step_limit // 2)
+            previous_error = error
+            steps = min(remaining, step_limit,
+                        max(1, round(abs(error) - tolerance)))
+            self._move_slider(gcmd, axis, info, tightening, steps)
+
+    def _move_slider(self, gcmd, axis, info, tightening, steps):
+        move = bytes([int(tightening)]) + steps.to_bytes(4, "big")
+        try:
+            if self._request(axis, MOVE, move, 5) != move:
+                raise gcmd.error("Move reply did not match the request")
+        except self.printer.command_error as exc:
+            self.uncertain_axes.add(axis)
+            info["position"] = None
+            raise gcmd.error(
+                "%s tensioner slider position is unknown after a move. "
+                "Contact Creality support to restore the slider reference "
+                "before retrying." % axis) from exc
+        info["position"] += steps if tightening else -steps
+        self.reactor.pause(self.reactor.monotonic() + steps * .007 + .15)
+
+    def _save_position(self, gcmd, axis, info):
+        position = info["position"]
+        word = UNSET if position is None else position.to_bytes(4, "big")
+        flash = b"\x03" + word + info["flash_calibration"]
+        try:
+            if self._request(axis, WRITE_FLASH, flash, 13) != flash:
+                raise gcmd.error("Unexpected flash acknowledgement")
+        except self.printer.command_error as exc:
+            self.uncertain_axes.add(axis)
+            raise gcmd.error(
+                "%s tensioner slider position could not be saved. "
+                "Contact Creality support to restore the slider reference "
+                "before retrying." % axis) from exc
 
 
 def load_config(config):
