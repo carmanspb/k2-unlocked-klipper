@@ -1,6 +1,7 @@
 # Motor-bus and qualification guards for K2 Plus belt tensioners.
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
+import configparser
 import unittest
 from unittest import mock
 
@@ -19,7 +20,8 @@ class BeltTensionTest(unittest.TestCase):
         printer.objects["gcode"] = mock.Mock()
         self.bus = mock.Mock()
         printer.load_object = mock.Mock(return_value=self.bus)
-        self.driver = belt.load_config(config_for(printer, "k2_belt_tension"))
+        self.driver = belt.load_config(config_for(
+            printer, "k2_belt_tension", {"max_travel_mm": 4.25}))
         self.command = mock.Mock()
         self.command.get.side_effect = lambda name, default: default
         self.command.error.side_effect = lambda message: RuntimeError(message)
@@ -27,6 +29,15 @@ class BeltTensionTest(unittest.TestCase):
     def reply(self, address, function, payload):
         body = bytes((len(payload) + 3, 0, function)) + payload
         return bytes((0xf7, address)) + body + bytes((crc8(body),))
+
+    def test_section_requires_configured_travel(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                with self.assertRaisesRegex(configparser.Error,
+                                            "max_travel_mm"):
+                    belt.load_config(config_for(
+                        self.driver.printer, "k2_belt_tension",
+                        {"enable_adjustment": enabled}))
 
     def test_reads_both_belts_on_the_existing_bus(self):
         lo = (-150000).to_bytes(4, "big", signed=True)
@@ -73,7 +84,7 @@ class BeltTensionTest(unittest.TestCase):
 
     def test_range_limit_clips_moves_and_reports_manual_adjustment(self):
         for start, measured, endpoint, direction, action in (
-            (4998, 118., 5000, 1, "tighten"),
+            (4248, 118., 4250, 1, "tighten"),
             (2, 162., 0, 0, "loosen"),
         ):
             with self.subTest(direction=direction):
@@ -109,7 +120,7 @@ class BeltTensionTest(unittest.TestCase):
             side_effect=lambda axis, fn, data, size: data)
         with self.assertRaisesRegex(RuntimeError, r"did not converge"):
             self.driver._adjust_axis(self.command, "X", info, 140.)
-        self.assertLess(info["position"], belt.SLIDER_MAX)
+        self.assertLess(info["position"], self.driver.slider_max)
 
     def test_missing_calibration_points_to_creality_firmware(self):
         self.driver.adjustment_enabled = True
@@ -144,7 +155,7 @@ class BeltTensionTest(unittest.TestCase):
             self.driver._measure = mock.Mock(return_value=140.)
             self.driver._validate_readings(
                 self.command, {"X": {"position": 2500},
-                               "Y": {"position": 5001}})
+                               "Y": {"position": 4251}})
         self.bus.cmd_send_data_with_response.assert_not_called()
 
     def test_waits_for_queued_motion_before_reading_clearance(self):

@@ -16,7 +16,7 @@ READ_ADC = 0x06
 MOVE = 0x08
 UNSET = b"\xff" * 4
 # Use the controller's calibrated coordinate: 1000 position units per mm.
-SLIDER_MAX = 5000
+UNITS_PER_MM = 1000
 MAX_STEP = 12
 MAX_ADJUSTMENTS = 200
 SETTLE_PASSES = 2
@@ -48,6 +48,12 @@ class K2BeltTension:
         self.high = config.getfloat("calibration_high_tension", 160.,
                                     above=self.low)
         self.adjustment_enabled = config.getboolean("enable_adjustment", False)
+        travel_mm = config.getfloat(
+            "max_travel_mm", minval=1. / UNITS_PER_MM,
+            maxval=(0xffffffff - 1) / UNITS_PER_MM)
+        if not math.isfinite(travel_mm):
+            raise config.error("max_travel_mm must be finite")
+        self.slider_max = math.floor(travel_mm * UNITS_PER_MM)
         self.print_stats = self.printer.load_object(config, "print_stats")
         self.results = {}
         self.uncertain_axes = set()
@@ -175,10 +181,10 @@ class K2BeltTension:
                     "support to restore the slider reference before retrying."
                     % axis)
             self._check_tension_range(gcmd, axis, tension)
-            if not 0 <= info["position"] <= SLIDER_MAX:
+            if not 0 <= info["position"] <= self.slider_max:
                 raise gcmd.error(
-                    "Belt %s slider is outside the 0-5 mm adjustment window"
-                    % axis)
+                    "Belt %s slider is outside the 0-%.3f mm adjustment window"
+                    % (axis, self.slider_max / UNITS_PER_MM))
 
     def _run_adjustment(self, gcmd, toolhead, readings, target):
         status = toolhead.get_status(self.reactor.monotonic())
@@ -207,10 +213,10 @@ class K2BeltTension:
             action, side = ("tighten", "below") if error > 0 else (
                 "loosen", "above")
             errors.append(
-                "Belt %s at the %.0f mm limit: %.1f N, %.1f N %s the "
+                "Belt %s at the %.3f mm limit: %.1f N, %.1f N %s the "
                 "%.1f N target. Manually %s the %s belt with its rear "
                 "adjustment screw, then rerun BELT_TENSION CONFIRM=1 AXES=%s. %s"
-                % (axis, info["position"] / 1000., tension, abs(error),
+                % (axis, info["position"] / UNITS_PER_MM, tension, abs(error),
                    side, target, action, axis, axis, MANUAL_GUIDE))
         if errors:
             raise gcmd.error("\n".join(errors))
@@ -239,7 +245,7 @@ class K2BeltTension:
             error = target - tension
             tightening = error > 0.
             position = info["position"]
-            remaining = SLIDER_MAX - position if tightening else position
+            remaining = self.slider_max - position if tightening else position
             if abs(error) <= tolerance or remaining == 0:
                 return tension
             if attempt == MAX_ADJUSTMENTS:
