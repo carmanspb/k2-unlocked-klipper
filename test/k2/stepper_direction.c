@@ -1,4 +1,5 @@
 // Regression for physical DIR tracking during address discovery.
+// Copyright (C) 2026 Simon Petkov <219259732+carmanspb@users.noreply.github.com>
 // This file may be distributed under the terms of the GNU GPLv3 license.
 #include <assert.h>
 #include <stdarg.h>

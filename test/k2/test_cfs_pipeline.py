@@ -1,4 +1,5 @@
 # CFS load sequencing against a synthetic controller and printhead sensor.
+# Copyright (C) 2026 Simon Petkov <219259732+carmanspb@users.noreply.github.com>
 # This file may be distributed under the terms of the GNU GPLv3 license.
 from contextlib import nullcontext
 from pathlib import Path
@@ -271,7 +272,7 @@ class CFSPipelineTests(unittest.TestCase):
                    self.printer.gcode.run_script_from_command.call_args_list]
         self.assertIn('G1 E50.0000 F498.9', scripts)
         self.assertTrue(any(line.startswith('G1 E13.') for line in scripts))
-        self.assertIn('M83\nM221 S100', scripts)
+        self.assertIn('M83\nM220 S100\nM221 S100', scripts)
         self.assertIn('M104 S0', scripts)
 
     def configure_cutter(self):
@@ -434,7 +435,9 @@ class CFSPipelineTests(unittest.TestCase):
         command = mock.Mock()
         command.get_int.return_value = 1
         engine.select_tool(command, 0)
-        engine.change.assert_called_once_with(command, 2, True, logical_tool=0)
+        engine.change.assert_called_once_with(
+            command, 2, True, logical_tool=0, chute_flush_volume=None
+        )
         request.runout_recovery = False
         request.target = 3
         engine._commit_print_tool(request)
