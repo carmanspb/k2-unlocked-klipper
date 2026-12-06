@@ -1,0 +1,86 @@
+# Copyright (C) 2026 Simon Petkov <219259732+carmanspb@users.noreply.github.com>
+# This file may be distributed under the terms of the GNU GPLv3 license.
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import mock
+
+import test_managed_homing  # Initializes the Klipper test path.
+from extras.box_change import (
+    BoxChangeEngine, ChangeRequest, UserStep, FILAMENT_AREA)
+
+
+class ExternalColorChangeTest(unittest.TestCase):
+    def setUp(self):
+        self.engine = BoxChangeEngine.__new__(BoxChangeEngine)
+        self.engine.box = mock.Mock(external_slot=0)
+        self.engine._check_abort = mock.Mock()
+        self.engine._capture_service_origin = mock.Mock()
+        self.engine._release_external = mock.Mock()
+        self.engine._op_step = mock.Mock()
+        self.engine._target_ready = mock.Mock(
+            side_effect=RuntimeError("Reached filament preparation"))
+        self.request = ChangeRequest(
+            0, 0, True, True, source_tool=0, target_tool=1)
+        self.live = SimpleNamespace(filament_detected=True)
+
+    def test_tool_change_pauses_and_requires_removal_before_preparation(self):
+        self.engine.box.filament_detected.return_value = True
+        with self.assertRaisesRegex(UserStep, "Change the spool for T1"):
+            self.engine._execute(None, self.request, self.live, 0, False)
+        self.engine._release_external.assert_called_once()
+        self.engine.external_released = True
+        with self.assertRaisesRegex(UserStep, "change is incomplete"):
+            self.engine._execute(None, self.request, self.live, 0, False)
+        self.engine._target_ready.assert_not_called()
+        self.engine.printhead_cleared()
+        with self.assertRaisesRegex(
+                RuntimeError, "Reached filament preparation"):
+            self.engine._execute(None, self.request, self.live, 0, False)
+
+    def test_flush_uses_logical_tools_sharing_one_physical_path(self):
+        self.engine._parsed_is_current = mock.Mock(return_value=True)
+        self.engine.mapping_filename = "colors.gcode"
+        self.engine.pending = self.request
+        self.engine.matrix = [[0.0, 130.0], [70.0, 0.0]]
+        length, reason = self.engine._purge_plan(0, 0, True)
+        self.assertAlmostEqual(length, 130.0 / FILAMENT_AREA)
+        self.assertIn("T0 -> T1", reason)
+
+    def test_print_source_selection_across_discovery_topologies(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "colors.gcode"
+            path.write_text("; filament used [mm] = 20,30\n")
+            sd = mock.Mock(sdcard_dirname=folder)
+            sd.get_status.return_value = {"file_path": str(path)}
+            self.engine.printer = mock.Mock()
+            self.engine.printer.lookup_object.return_value = sd
+            self.engine._print_epoch = mock.Mock(return_value=1)
+            self.engine._info = mock.Mock()
+            self.engine.box.drivers_ready = True
+            for count, source, mapped, loaded, expected in (
+                (0, "AUTO", False, -1, True),
+                (1, "AUTO", False, 0, False),
+                (3, "AUTO", False, 0, False),
+                (3, "AUTO", False, 12, True),
+                (3, "AUTO", True, 12, False),
+                (3, "EXTERNAL", True, -1, True),
+            ):
+                with self.subTest(count=count, source=source, mapped=mapped):
+                    self.engine.mapping_filename = (
+                        "colors.gcode" if mapped else None)
+                    self.engine.box.external_slot = count * 4
+                    self.engine.box.drivers = dict.fromkeys(range(1, count + 1))
+                    self.engine.box.read_live_state.return_value.loaded_slot = (
+                        loaded)
+                    self.engine.box._install_print_map.reset_mock()
+                    gcmd = mock.Mock()
+                    gcmd.get.return_value = source
+                    self.engine.parse_flush_volumes(gcmd)
+                    if expected:
+                        install_map = self.engine.box._install_print_map
+                        install_map.assert_called_once_with(
+                            {0: count * 4, 1: count * 4}, "colors.gcode")
+                    else:
+                        self.engine.box._install_print_map.assert_not_called()

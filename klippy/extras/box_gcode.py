@@ -2,7 +2,7 @@
 # Ported from Jacob10383/kalico at
 # ae3c05e7449bfa6343ae26e9a7fe59dafed14350, klippy/extras/box_gcode.py.
 # This file may be distributed under the terms of the GNU GPLv3 license.
-"""Read Orca's tool usage, filament profiles, temperatures, and purge matrix."""
+"""Read slicer tool usage, filament profiles, and purge settings."""
 
 import math
 import os
@@ -13,6 +13,7 @@ def read_metadata(path):
     limit = 1024 * 1024
     with open(path, "rb") as stream:
         offset = max(0, os.fstat(stream.fileno()).st_size - limit)
+        header = stream.read(limit).rpartition(b"\n")[0] if offset else b""
         stream.seek(offset)
         footer = stream.read(limit)
     if offset:
@@ -23,9 +24,9 @@ def read_metadata(path):
             r"^;[ \t]*(filament used"
             r" \[mm\]|filament_colour|filament_type|filament_settings_id|"
             r"flush_volumes_matrix|nozzle_temperature|"
-            r"nozzle_temperature_initial_layer)"
+            r"nozzle_temperature_initial_layer|filament_max_volumetric_speed)"
             r"[ \t]*=[ \t]*([^\r\n]*)",
-            footer.decode("utf-8", errors="replace"),
+            (header + b"\n" + footer).decode("utf-8", errors="replace"),
             re.M,
         )
     )
@@ -78,4 +79,7 @@ def read_metadata(path):
         "matrix": matrix,
         "temp_print": numbers("nozzle_temperature"),
         "temp_initial_layer": numbers("nozzle_temperature_initial_layer"),
+        "filament_max_volumetric_speed": numbers(
+            "filament_max_volumetric_speed"
+        ),
     }
