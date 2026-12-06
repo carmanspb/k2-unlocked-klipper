@@ -1,6 +1,7 @@
 # ADXL345 controller protocol compatibility.
 # Legacy formats and FIFO accounting follow Klipper v0.11.0, adxl345.py
 # and src/sensor_adxl345.c, Copyright Kevin O'Connor and Dmitry Butyugin.
+# Copyright (C) 2026 Simon Petkov <219259732+carmanspb@users.noreply.github.com>
 # This file may be distributed under the terms of the GNU GPLv3 license.
 from . import bulk_sensor
 

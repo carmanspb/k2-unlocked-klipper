@@ -2,6 +2,9 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 # Ported from Jacob10383/kalico, commit
 # ae3c05e7449bfa6343ae26e9a7fe59dafed14350 (klippy/extras/serial_485.py).
+# Modified for K2 Unlocked Klipper on 2026-11-27.
+# Source for these modifications:
+# https://github.com/carmanspb/k2-unlocked-klipper
 import logging
 import math
 import threading
