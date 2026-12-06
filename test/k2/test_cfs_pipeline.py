@@ -1,4 +1,5 @@
 # CFS load sequencing against a synthetic controller and printhead sensor.
+# Copyright (C) 2026 Simon Petkov <219259732+carmanspb@users.noreply.github.com>
 # This file may be distributed under the terms of the GNU GPLv3 license.
 from contextlib import nullcontext
 from pathlib import Path
@@ -271,7 +272,7 @@ class CFSPipelineTests(unittest.TestCase):
                    self.printer.gcode.run_script_from_command.call_args_list]
         self.assertIn('G1 E50.0000 F498.9', scripts)
         self.assertTrue(any(line.startswith('G1 E13.') for line in scripts))
-        self.assertIn('M83\nM221 S100', scripts)
+        self.assertIn('M83\nM220 S100\nM221 S100', scripts)
         self.assertIn('M104 S0', scripts)
 
     def configure_cutter(self):
@@ -434,11 +435,37 @@ class CFSPipelineTests(unittest.TestCase):
         command = mock.Mock()
         command.get_int.return_value = 1
         engine.select_tool(command, 0)
-        engine.change.assert_called_once_with(command, 2, True, logical_tool=0)
+        engine.change.assert_called_once_with(
+            command, 2, True, logical_tool=0, chute_flush_volume=None
+        )
         request.runout_recovery = False
         request.target = 3
         engine._commit_print_tool(request)
         self.assertEqual(engine.tool_map, {0: 2, 1: 1})
+
+    def test_external_color_change_resumes_at_incoming_temperature(self):
+        from extras.box_change import ChangeRequest, PauseThermalState
+
+        engine = self.box.change_engine
+        slot = self.box.external_slot
+        engine.mapping_filename = "colors.gcode"
+        engine.active_tool, engine.active_slot = 0, slot
+        engine.pause_thermal = PauseThermalState(target=210)
+        self.printer.objects["pause_resume"].is_paused = True
+        self.controller.sensor = True
+        request = ChangeRequest(
+            target=slot, source=slot, source_tool=0, target_tool=1,
+            flush=True, print_context=True,
+        )
+        engine.pending = request
+
+        def finish_change(gcmd, current, live, generation, report_noop):
+            current.settled_temperature = 240
+            return False
+
+        engine._execute = mock.Mock(side_effect=finish_change)
+        self.assertTrue(engine.change(mock.Mock(), slot, within_resume=True))
+        self.assertEqual(engine._resume_temperature(slot), 240)
 
     def test_initial_file_state_failure_preserves_mapping_and_retry(self):
         engine = self.box.change_engine

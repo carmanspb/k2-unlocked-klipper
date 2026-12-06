@@ -1,4 +1,8 @@
 # Entry point for the bundled optional Cartographer plugin.
+# Loads the K2 fork of the Cartographer3D plugin bundled in lib/cartographer.
+# https://github.com/carmanspb/cartographer3d-plugin-k2
+# Copyright (C) 2026 Simon Petkov <219259732+carmanspb@users.noreply.github.com>
+# This file may be distributed under the terms of the GNU GPLv3 license.
 import sys
 from pathlib import Path
 

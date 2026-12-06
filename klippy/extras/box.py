@@ -1,6 +1,9 @@
 # Copyright (C) 2026  36573259+Jacob10383@users.noreply.github.com
 # Ported from Jacob10383/kalico at
 # ae3c05e7449bfa6343ae26e9a7fe59dafed14350, klippy/extras/box.py.
+# Modified for K2 Unlocked Klipper on 2026-12-05.
+# Source for these modifications:
+# https://github.com/carmanspb/k2-unlocked-klipper
 # This file may be distributed under the terms of the GNU GPLv3 license.
 """Klipper integration for CFS boxes, filament state, and nozzle operations.
 
@@ -621,6 +624,24 @@ class Box:
         self.clean_pad_left_x = config.getfloat("clean_pad_left_x", 154.0)
         self.clean_pad_right_x = config.getfloat("clean_pad_right_x", 166.0)
         self.clean_pad_front_y = config.getfloat("clean_pad_front_y", 367.0)
+        self.service_park_lift = config.getfloat(
+            "service_park_lift", 5., above=0.)
+        self.service_park_z_speed = config.getfloat(
+            "service_park_z_speed", 300., above=0.)
+        self.manual_purge_max_length = config.getfloat(
+            "manual_purge_max_length", 100., above=0.)
+        self.pause_retract_length = config.getfloat(
+            "pause_retract_length", 2., minval=0., maxval=5.)
+        self.pause_retract_speed = config.getfloat(
+            "pause_retract_speed", 360., above=0.)
+        self.pause_standby_temperature = config.getfloat(
+            "pause_standby_temperature", 140., minval=0.)
+        self.intermediate_release_dwell_ms = config.getint(
+            "intermediate_release_dwell_ms", None, minval=0
+        )
+        self.scrub_between_purge_chunks = config.getboolean(
+            "scrub_between_purge_chunks", True
+        )
         self.clean_pad_passes = config.getint("clean_pad_passes", 1, minval=1)
         for legacy_name in (
             "clean_left_pos_x",
@@ -753,6 +774,10 @@ class Box:
         self.registered_tools = set()
         self.print_info = None
         self.next_print_map = None
+        # END_PRINT retains nozzle heat only for a verified CFS path.
+        # The completion event hands ownership to the unload callback.
+        self.finish_unload_job = None
+        self.finish_unload_ready = False
         self._register_commands()
         self.printer.register_event_handler(
             "serial_485:ready", self._serial_ready
@@ -801,6 +826,16 @@ class Box:
             self.printer.register_event_handler(
                 event, lambda *args: self._report_tail_after_print(False)
             )
+
+        self.printer.register_event_handler(
+            "print_stats:complete_printing", self._schedule_finish_unload
+        )
+        for event in (
+            "print_stats:error_printing", "print_stats:cancelled_printing",
+            "print_stats:reset",
+        ):
+            self.printer.register_event_handler(
+                event, self._cancel_finish_unload)
 
         self.api = CFSAPI(self)
 
@@ -852,6 +887,22 @@ class Box:
                 self.cmd_buffer_retract,
                 "Run the CFS buffer retract phase",
             ),
+            ("CFS_SELECT_TOOL", self.cmd_cfs_select_tool,
+             "Select a print tool with an optional chute-only flush volume"
+             " in mm³"),
+            ("CFS_PURGE_AT_CHUTE", self.cmd_cfs_purge_at_chute,
+             "Purge hot filament and clear waste at the chute"),
+            ("CFS_ARM_FINISH_UNLOAD", self.cmd_cfs_arm_finish_unload,
+             "Schedule hot CFS unload for the current print completion"),
+            ("FILAMENT_RETURN_FROM_PAUSE", self.cmd_filament_return_from_pause,
+             "Return above the paused print before lowering to the saved Z"),
+            ("CFS_FINISH_PRINT_UNLOAD", self.cmd_cfs_finish_print_unload,
+             "Unload CFS filament after a completed print and cool the nozzle"),
+            ("CFS_RECORD_PAUSE_RETRACT",
+             self.change_engine.record_pause_retract,
+             "Record filament retracted by the pause macro"),
+            ("CFS_READ_PRINT_SETTINGS", self.change_engine.parse_flush_volumes,
+             "Read slicer temperatures, flush volumes, and flow limits"),
             ("BOX_CUT", self.cmd_cut, "Cut the active filament"),
             (
                 "NOZZLE_CLEAN",
@@ -2096,6 +2147,94 @@ class Box:
             )
         self._info(gcmd, "Box %d buffer retract complete" % address)
 
+    def cmd_cfs_select_tool(self, gcmd):
+        tool = gcmd.get_int("TOOL", minval=0, maxval=255)
+        volume = gcmd.get_float("FLUSH_VOLUME", None, minval=0.0)
+        if volume is not None and not math.isfinite(volume):
+            raise gcmd.error("Chute flush volume must be finite")
+        self.change_engine.select_tool(gcmd, tool, chute_flush_volume=volume)
+
+    def cmd_cfs_purge_at_chute(self, gcmd):
+        length = gcmd.get_float(
+            "LENGTH", 25.0, above=0.0, maxval=self.manual_purge_max_length
+        )
+        toolhead = self.printer.lookup_object("toolhead")
+        status = toolhead.get_status(self.reactor.monotonic())
+        if self.change_engine._is_print_active():
+            raise gcmd.error("Manual purge requires an idle printer")
+        if status["homed_axes"] != "xyz":
+            raise gcmd.error("Home the printer before purging")
+        x, y = self._zone().service_position()[:2]
+        if abs(x - self.wastebin_x) > 0.01 or abs(y - self.wastebin_y) > 0.01:
+            raise gcmd.error("Park at the waste chute before purging")
+        if not self._extruder_can_move() or not self.filament_detected():
+            raise gcmd.error("Heat the nozzle and load filament before purging")
+        try:
+            self.change_engine.purge_at_wastebin(length)
+        except Exception as exc:
+            raise gcmd.error("Filament purge failed: %s" % exc)
+
+    def cmd_cfs_arm_finish_unload(self, gcmd):
+        stats = self.printer.lookup_object("print_stats")
+        try:
+            live = self.read_live_state()
+            if (self.unload_after_print_enabled and stats.state == "printing"
+                    and self.is_physical_slot(live.loaded_slot)):
+                self.finish_unload_job = stats.filename
+                return
+        except Exception as exc:
+            self._warn(
+                "Unable to verify filament for automatic unload: %s" % exc)
+        self.gcode.run_script_from_command("M104 S0")
+
+    def _schedule_finish_unload(self, *args):
+        if self.finish_unload_job is None:
+            return
+        self.finish_unload_ready = True
+        self.reactor.register_callback(
+            lambda eventtime: self.gcode.run_script("CFS_FINISH_PRINT_UNLOAD")
+        )
+
+    def _cancel_finish_unload(self, *args):
+        self.finish_unload_job = None
+        self.finish_unload_ready = False
+
+    def cmd_cfs_finish_print_unload(self, gcmd):
+        if not self.finish_unload_ready:
+            return
+        stats = self.printer.lookup_object("print_stats")
+        job = self.finish_unload_job
+        self._cancel_finish_unload()
+        if stats.state != "complete" or stats.filename != job:
+            return
+        try:
+            if self.unload_after_print_enabled:
+                self.change_engine.unload(
+                    gcmd, cfs_only=True, cool_nozzle=False)
+        finally:
+            self.gcode.run_script_from_command("M104 S0")
+
+    def cmd_filament_return_from_pause(self, gcmd):
+        move = self.printer.lookup_object("gcode_move")
+        saved = move.saved_states.get("PAUSE_STATE")
+        if saved is None:
+            raise gcmd.error("Saved print position is unavailable")
+        position = list(move.last_position)
+        target = saved["last_position"]
+        if position[:2] == target[:2]:
+            return
+        if position[2] <= target[2]:
+            raise gcmd.error("Lift clear of the print before resuming")
+        # RESUME_BASE will lower Z and restore extrusion state after this
+        # horizontal move at clearance height.
+        position[:2] = target[:2]
+        speed = gcmd.get_float(
+            "VELOCITY", self.pause_resume.recover_velocity, above=0.0
+        )
+        move.move_with_transform(position, speed)
+        move.last_position[:] = position
+        self.printer.lookup_object("toolhead").wait_moves()
+
     def cmd_cut(self, gcmd):
         try:
             self.cut_filament(force=bool(gcmd.get_int("FORCE", 0)))
@@ -3212,7 +3351,7 @@ class Box:
         spots of the pad every clean."""
         return random.uniform(0.0, 2.0 * math.pi)
 
-    def nozzle_clean(self):
+    def nozzle_clean(self, scrub_pad=True):
         toolhead = self.printer.lookup_object("toolhead")
         zone = self._zone()
         with self._clean_motion("_box_clean_limits"):
@@ -3234,6 +3373,10 @@ class Box:
                     x=self.wastebin_x, velocity=self.clean_velocity
                 )
                 zone.service_move(x=left, velocity=self.clean_velocity)
+            if not scrub_pad:
+                self.move_to_wastebin()
+                toolhead.wait_moves()
+                return
             # The scraper leaves the nozzle at the left edge; slide along the
             # back row to wherever this clean's zig-zag starts.
             phase = self._wipe_phase()
@@ -3255,7 +3398,12 @@ class Box:
             self.move_to_wastebin()
             toolhead.wait_moves()
 
-    def flush_clean_snap(self, fan_after=None):
+    def flush_clean_snap(self, fan_after=None, final_chunk=True):
+        # The final wipe can keep a longer cooling dwell even when an
+        # intermediate blob releases reliably with a shorter pulse.
+        dwell = self.snap_fan_dwell_ms
+        if not final_chunk and self.intermediate_release_dwell_ms is not None:
+            dwell = self.intermediate_release_dwell_ms
         toolhead = self.printer.lookup_object("toolhead")
         toolhead.wait_moves()
         self.gcode.run_script_from_command(
@@ -3266,15 +3414,17 @@ class Box:
                 self.snap_fan_speed, restore=fan_after
             ):
                 self.gcode.run_script_from_command(
-                    "G4 P%d" % self.snap_fan_dwell_ms
+                    "G4 P%d" % dwell
                 )
-                self.gcode.run_script_from_command("M83\nM221 S100")
+                self.gcode.run_script_from_command("M83\nM220 S100\nM221 S100")
                 self.gcode.run_script_from_command(
                     "G1 E-%.1f F%.0f"
                     % (SNAP_RETRACT_MM, self.retract_velocity)
                 )
                 toolhead.wait_moves()
-                self.nozzle_clean()
+                self.nozzle_clean(
+                    scrub_pad=final_chunk or self.scrub_between_purge_chunks
+                )
                 toolhead.wait_moves()
         finally:
             self.gcode.run_script_from_command(
@@ -4971,7 +5121,8 @@ class Box:
                         "SAVE_GCODE_STATE NAME=_box_unload_retract"
                     )
                     saved_gcode = True
-                    self.gcode.run_script_from_command("M83\nM221 S100")
+                    self.gcode.run_script_from_command(
+                        "M83\nM220 S100\nM221 S100")
                     retract_toolhead = self.printer.lookup_object("toolhead")
                     self._buffer_retract(driver, "before extruder retract")
                     total = 0.0
@@ -5147,7 +5298,7 @@ class Box:
                 "SAVE_GCODE_STATE NAME=_box_retract_cut"
             )
             try:
-                self.gcode.run_script_from_command("M83\nM221 S100")
+                self.gcode.run_script_from_command("M83\nM220 S100\nM221 S100")
                 self._set_tracking(
                     driver, address, None, "disable CFS tracking"
                 )
