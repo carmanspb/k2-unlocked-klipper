@@ -1,0 +1,502 @@
+{
+  "schema": 1,
+  "attribution": [
+    "Copyright (C) 2026  36573259+Jacob10383@users.noreply.github.com",
+    "Source: https://github.com/Jacob10383/kalico/blob/ae3c05e7449bfa6343ae26e9a7fe59dafed14350/klippy/extras/box_catalog.py",
+    "Modified for K2 Unlocked Klipper on 2026-12-06 to combine the RFID records with generic filament presets.",
+    "Source for these modifications: https://github.com/carmanspb/k2-unlocked-klipper",
+    "This file may be distributed under the terms of the GNU GPLv3 license."
+  ],
+  "presets": {
+    "generic-abs": {
+      "name": "Generic ABS",
+      "material": "ABS",
+      "target_temp": 245
+    },
+    "generic-asa": {
+      "name": "Generic ASA",
+      "material": "ASA",
+      "target_temp": 245
+    },
+    "generic-petg": {
+      "name": "Generic PETG",
+      "material": "PETG",
+      "target_temp": 245
+    },
+    "generic-pla": {
+      "name": "Generic PLA",
+      "material": "PLA",
+      "target_temp": 220
+    },
+    "rfid-00001": {
+      "name": "Generic PLA",
+      "material": "PLA",
+      "target_temp": 215,
+      "brand": "Generic"
+    },
+    "rfid-00002": {
+      "name": "Generic PLA-Silk",
+      "material": "PLA",
+      "target_temp": 215,
+      "brand": "Generic"
+    },
+    "rfid-00003": {
+      "name": "Generic PETG",
+      "material": "PETG",
+      "target_temp": 245,
+      "brand": "Generic"
+    },
+    "rfid-00004": {
+      "name": "Generic ABS",
+      "material": "ABS",
+      "target_temp": 260,
+      "brand": "Generic"
+    },
+    "rfid-00005": {
+      "name": "Generic TPU",
+      "material": "TPU",
+      "target_temp": 225,
+      "brand": "Generic"
+    },
+    "rfid-00006": {
+      "name": "Generic PLA-CF",
+      "material": "PLA-CF",
+      "target_temp": 215,
+      "brand": "Generic"
+    },
+    "rfid-00007": {
+      "name": "Generic ASA",
+      "material": "ASA",
+      "target_temp": 260,
+      "brand": "Generic"
+    },
+    "rfid-00008": {
+      "name": "Generic PA",
+      "material": "PA",
+      "target_temp": 250,
+      "brand": "Generic"
+    },
+    "rfid-00009": {
+      "name": "Generic PA-CF",
+      "material": "PA-CF",
+      "target_temp": 280,
+      "brand": "Generic"
+    },
+    "rfid-00010": {
+      "name": "Generic BVOH",
+      "material": "BVOH",
+      "target_temp": 210,
+      "brand": "Generic"
+    },
+    "rfid-00011": {
+      "name": "Generic PVA",
+      "material": "PVA",
+      "target_temp": 220,
+      "brand": "Generic"
+    },
+    "rfid-00012": {
+      "name": "Generic HIPS",
+      "material": "HIPS",
+      "target_temp": 235,
+      "brand": "Generic"
+    },
+    "rfid-00013": {
+      "name": "Generic PET-CF",
+      "material": "PET-CF",
+      "target_temp": 300,
+      "brand": "Generic"
+    },
+    "rfid-00014": {
+      "name": "Generic PETG-CF",
+      "material": "PETG-CF",
+      "target_temp": 250,
+      "brand": "Generic"
+    },
+    "rfid-00015": {
+      "name": "Generic PA6-CF",
+      "material": "PA6-CF",
+      "target_temp": 290,
+      "brand": "Generic"
+    },
+    "rfid-00016": {
+      "name": "Generic PAHT-CF",
+      "material": "PAHT-CF",
+      "target_temp": 310,
+      "brand": "Generic"
+    },
+    "rfid-00017": {
+      "name": "Generic PPS",
+      "material": "PPS",
+      "target_temp": 335,
+      "brand": "Generic"
+    },
+    "rfid-00018": {
+      "name": "Generic PPS-CF",
+      "material": "PPS-CF",
+      "target_temp": 325,
+      "brand": "Generic"
+    },
+    "rfid-00019": {
+      "name": "Generic PP",
+      "material": "PP",
+      "target_temp": 235,
+      "brand": "Generic"
+    },
+    "rfid-00020": {
+      "name": "Generic PET",
+      "material": "PET",
+      "target_temp": 260,
+      "brand": "Generic"
+    },
+    "rfid-00021": {
+      "name": "Generic PC",
+      "material": "PC",
+      "target_temp": 260,
+      "brand": "Generic"
+    },
+    "rfid-00022": {
+      "name": "Generic PA612-CF",
+      "material": "PA-CF",
+      "target_temp": 290,
+      "brand": "Generic"
+    },
+    "rfid-00023": {
+      "name": "Generic Support for PA",
+      "material": "PA",
+      "target_temp": 280,
+      "brand": "Generic"
+    },
+    "rfid-00024": {
+      "name": "Generic Support for PLA",
+      "material": "PLA",
+      "target_temp": 215,
+      "brand": "Generic"
+    },
+    "rfid-00025": {
+      "name": "Generic PA12-CF",
+      "material": "PA-CF",
+      "target_temp": 290,
+      "brand": "Generic"
+    },
+    "rfid-00026": {
+      "name": "Generic TPU 64D",
+      "material": "TPU",
+      "target_temp": 225,
+      "brand": "Generic"
+    },
+    "rfid-00027": {
+      "name": "Generic PETG-GF",
+      "material": "PETG-GF",
+      "target_temp": 260,
+      "brand": "Generic"
+    },
+    "rfid-00031": {
+      "name": "Generic PP-CF",
+      "material": "PP-CF",
+      "target_temp": 245,
+      "brand": "Generic"
+    },
+    "rfid-00032": {
+      "name": "Generic PCTG",
+      "material": "PCTG",
+      "target_temp": 260,
+      "brand": "Generic"
+    },
+    "rfid-00033": {
+      "name": "Generic ASA-CF",
+      "material": "ASA-CF",
+      "target_temp": 265,
+      "brand": "Generic"
+    },
+    "rfid-00034": {
+      "name": "Generic PA6-GF",
+      "material": "PA-GF",
+      "target_temp": 270,
+      "brand": "Generic"
+    },
+    "rfid-00035": {
+      "name": "PLA-LW",
+      "material": "PLA",
+      "target_temp": 230,
+      "brand": "eSUN"
+    },
+    "rfid-01001": {
+      "name": "Hyper PLA",
+      "material": "PLA",
+      "target_temp": 215,
+      "brand": "Creality"
+    },
+    "rfid-01002": {
+      "name": "Hyper L-W PLA",
+      "material": "PLA",
+      "target_temp": 235,
+      "brand": "Creality"
+    },
+    "rfid-01004": {
+      "name": "Hyper Stardust",
+      "material": "PLA",
+      "target_temp": 215,
+      "brand": "Creality"
+    },
+    "rfid-01601": {
+      "name": "Soleyin Ultra PLA",
+      "material": "PLA",
+      "target_temp": 215,
+      "brand": "Creality"
+    },
+    "rfid-02001": {
+      "name": "Hyper PLA-CF",
+      "material": "PLA-CF",
+      "target_temp": 215,
+      "brand": "Creality"
+    },
+    "rfid-03001": {
+      "name": "Hyper ABS",
+      "material": "ABS",
+      "target_temp": 260,
+      "brand": "Creality"
+    },
+    "rfid-04001": {
+      "name": "CR-PLA",
+      "material": "PLA",
+      "target_temp": 215,
+      "brand": "Creality"
+    },
+    "rfid-05001": {
+      "name": "CR-Silk",
+      "material": "PLA",
+      "target_temp": 215,
+      "brand": "Creality"
+    },
+    "rfid-06001": {
+      "name": "CR-PETG",
+      "material": "PETG",
+      "target_temp": 245,
+      "brand": "Creality"
+    },
+    "rfid-06002": {
+      "name": "Hyper PETG",
+      "material": "PETG",
+      "target_temp": 245,
+      "brand": "Creality"
+    },
+    "rfid-06003": {
+      "name": "Hyper PETG-CF",
+      "material": "PETG-CF",
+      "target_temp": 250,
+      "brand": "Creality"
+    },
+    "rfid-07001": {
+      "name": "CR-ABS",
+      "material": "ABS",
+      "target_temp": 260,
+      "brand": "Creality"
+    },
+    "rfid-07002": {
+      "name": "Hyper PC",
+      "material": "PC",
+      "target_temp": 260,
+      "brand": "Creality"
+    },
+    "rfid-08001": {
+      "name": "Ender-PLA",
+      "material": "PLA",
+      "target_temp": 215,
+      "brand": "Creality"
+    },
+    "rfid-09001": {
+      "name": "EN-PLA+",
+      "material": "PLA",
+      "target_temp": 215,
+      "brand": "Creality"
+    },
+    "rfid-09002": {
+      "name": "ENDER FAST PLA",
+      "material": "PLA",
+      "target_temp": 215,
+      "brand": "Creality"
+    },
+    "rfid-10001": {
+      "name": "HP-TPU",
+      "material": "TPU",
+      "target_temp": 215,
+      "brand": "Creality"
+    },
+    "rfid-11001": {
+      "name": "CR-Nylon",
+      "material": "PA",
+      "target_temp": 260,
+      "brand": "Creality"
+    },
+    "rfid-12002": {
+      "name": "Hyper PPA-CF",
+      "material": "PA-CF",
+      "target_temp": 300,
+      "brand": "Creality"
+    },
+    "rfid-12003": {
+      "name": "Hyper PAHT-CF",
+      "material": "PA-CF",
+      "target_temp": 300,
+      "brand": "Creality"
+    },
+    "rfid-12004": {
+      "name": "Hyper PA612-CF",
+      "material": "PA612-CF",
+      "target_temp": 305,
+      "brand": "Creality"
+    },
+    "rfid-12005": {
+      "name": "Hyper PA6-CF",
+      "material": "PA6-CF",
+      "target_temp": 305,
+      "brand": "Creality"
+    },
+    "rfid-13001": {
+      "name": "CR-PLA Carbon",
+      "material": "PLA",
+      "target_temp": 215,
+      "brand": "Creality"
+    },
+    "rfid-14001": {
+      "name": "CR-PLA Matte",
+      "material": "PLA",
+      "target_temp": 215,
+      "brand": "Creality"
+    },
+    "rfid-15001": {
+      "name": "CR-PLA Fluo",
+      "material": "PLA",
+      "target_temp": 215,
+      "brand": "Creality"
+    },
+    "rfid-16001": {
+      "name": "CR-TPU",
+      "material": "TPU",
+      "target_temp": 225,
+      "brand": "Creality"
+    },
+    "rfid-17001": {
+      "name": "CR-Wood",
+      "material": "PLA",
+      "target_temp": 215,
+      "brand": "Creality"
+    },
+    "rfid-18001": {
+      "name": "HP Ultra PLA",
+      "material": "PLA",
+      "target_temp": 215,
+      "brand": "Creality"
+    },
+    "rfid-19001": {
+      "name": "HP-ASA",
+      "material": "ASA",
+      "target_temp": 260,
+      "brand": "Creality"
+    },
+    "rfid-29001": {
+      "name": "Hyper Marble",
+      "material": "PLA",
+      "target_temp": 215,
+      "brand": "Creality"
+    },
+    "rfid-e1001": {
+      "name": "PLA+",
+      "material": "PLA",
+      "target_temp": 220,
+      "brand": "eSUN"
+    },
+    "rfid-p1001": {
+      "name": "Panchroma PLA Satin",
+      "material": "PLA",
+      "target_temp": 210,
+      "brand": "Polymaker"
+    },
+    "rfid-p1002": {
+      "name": "PolySonic PLA Pro",
+      "material": "PLA",
+      "target_temp": 210,
+      "brand": "Polymaker"
+    },
+    "rfid-p1003": {
+      "name": "Panchroma PLA Matte",
+      "material": "PLA",
+      "target_temp": 210,
+      "brand": "Polymaker"
+    }
+  },
+  "rfid": {
+    "00001": "rfid-00001",
+    "00002": "rfid-00002",
+    "00003": "rfid-00003",
+    "00004": "rfid-00004",
+    "00005": "rfid-00005",
+    "00006": "rfid-00006",
+    "00007": "rfid-00007",
+    "00008": "rfid-00008",
+    "00009": "rfid-00009",
+    "00010": "rfid-00010",
+    "00011": "rfid-00011",
+    "00012": "rfid-00012",
+    "00013": "rfid-00013",
+    "00014": "rfid-00014",
+    "00015": "rfid-00015",
+    "00016": "rfid-00016",
+    "00017": "rfid-00017",
+    "00018": "rfid-00018",
+    "00019": "rfid-00019",
+    "00020": "rfid-00020",
+    "00021": "rfid-00021",
+    "00022": "rfid-00022",
+    "00023": "rfid-00023",
+    "00024": "rfid-00024",
+    "00025": "rfid-00025",
+    "00026": "rfid-00026",
+    "00027": "rfid-00027",
+    "00031": "rfid-00031",
+    "00032": "rfid-00032",
+    "00033": "rfid-00033",
+    "00034": "rfid-00034",
+    "00035": "rfid-00035",
+    "01001": "rfid-01001",
+    "01002": "rfid-01002",
+    "01004": "rfid-01004",
+    "01601": "rfid-01601",
+    "02001": "rfid-02001",
+    "03001": "rfid-03001",
+    "04001": "rfid-04001",
+    "05001": "rfid-05001",
+    "06001": "rfid-06001",
+    "06002": "rfid-06002",
+    "06003": "rfid-06003",
+    "07001": "rfid-07001",
+    "07002": "rfid-07002",
+    "08001": "rfid-08001",
+    "09001": "rfid-09001",
+    "09002": "rfid-09002",
+    "10001": "rfid-10001",
+    "11001": "rfid-11001",
+    "12002": "rfid-12002",
+    "12003": "rfid-12003",
+    "12004": "rfid-12004",
+    "12005": "rfid-12005",
+    "13001": "rfid-13001",
+    "14001": "rfid-14001",
+    "15001": "rfid-15001",
+    "16001": "rfid-16001",
+    "17001": "rfid-17001",
+    "18001": "rfid-18001",
+    "19001": "rfid-19001",
+    "29001": "rfid-29001",
+    "E1001": "rfid-e1001",
+    "P1001": "rfid-p1001",
+    "P1002": "rfid-p1002",
+    "P1003": "rfid-p1003"
+  },
+  "manual_defaults": {
+    "ABS": "generic-abs",
+    "ASA": "generic-asa",
+    "PETG": "generic-petg",
+    "PLA": "generic-pla"
+  }
+}

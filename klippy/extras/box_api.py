@@ -1,5 +1,5 @@
 # Shared CFS request and result interface.
-# Copyright (C) 2026 Simon Petkov <219259732+carmanspb@users.noreply.github.com>
+# Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
 """Generic CFS webhooks; printer-specific execution stays in the box backend."""
 
@@ -141,6 +141,7 @@ class CFSAPI:
             json.dumps(values, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
         values = dict(values)
+        values.pop("target_temp", None)
         values["target_temperature"] = self.box.slot_target_temp(slot)
         values.update({name: None for name in UNSUPPORTED_FIELDS})
         return {
@@ -178,6 +179,17 @@ class CFSAPI:
                 )
             if key in UNSUPPORTED_FIELDS:
                 raise APIError("unsupported_field", key + " is unavailable")
+            if key == "target_temp":
+                if value is not None:
+                    heaters = self.printer.lookup_object("heaters")
+                    heater = heaters.lookup_heater("extruder")
+                    if (type(value) is not int
+                            or not max(170, heater.min_extrude_temp)
+                            <= value <= min(350, heater.max_temp)):
+                        raise APIError("invalid_temperature",
+                                       "Unsafe slot service temperature")
+                normalized[key] = value
+                continue
             if key not in PROFILE_FIELDS:
                 raise APIError("read_only_field", key + " is not writable")
             if type(value) is not str or len(value) > PROFILE_FIELDS[key]:
@@ -198,6 +210,12 @@ class CFSAPI:
             if request.get("if_revision") != self._profile(slot)["revision"]:
                 raise APIError("profile_conflict", "Stored profile changed")
             values = self.box.profile(slot)
+            # Legacy clients changing material must not inherit a previous
+            # spool's service temperature.
+            if normalized.get("material", values["material"]) != (
+                values["material"]
+            ):
+                values["target_temp"] = None
             values.update(normalized)
             try:
                 self.box.store.set_profile(self.box._profile_key(slot), values)
@@ -540,7 +558,7 @@ class CFSAPI:
             "active_request_id": self.active,
             "capabilities": {
                 "operations": ["rfid_refresh", "load", "unload"],
-                "profile_write": list(PROFILE_FIELDS),
+                "profile_write": [*PROFILE_FIELDS, "target_temp"],
                 "profile_read_only": list(READ_ONLY_FIELDS),
                 "profile_unsupported": list(UNSUPPORTED_FIELDS),
                 "temperature_policy": "minimum_service_temperature",

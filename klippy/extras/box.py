@@ -34,7 +34,7 @@ from extras.box_change import (
 )
 from extras.box_gcode import read_metadata
 from extras.box_api import CFSAPI
-from extras.box_catalog import resolve_material
+from extras.filament_catalog import FilamentCatalog
 from extras.motion_limits import saved_motion, set_service_motion
 
 SLOTS_PER_BOX = box_protocol.SLOTS_PER_BOX
@@ -310,8 +310,10 @@ def box_profile_key(uniid, local_slot):
 class BoxStore:
     """Small atomic JSON store for profiles, settings, and runtime identity."""
 
-    def __init__(self, path):
+    def __init__(self, path, catalog=None):
         self.path = path
+        self.catalog = catalog if catalog is not None else FilamentCatalog()
+        self.defaults = self.catalog.family_defaults() or DEFAULT_MATERIALS
         self.data = self._load()
 
     def _load(self):
@@ -319,7 +321,7 @@ class BoxStore:
             return {
                 "materials": {
                     name: dict(value)
-                    for name, value in DEFAULT_MATERIALS.items()
+                    for name, value in self.defaults.items()
                 },
                 "slots": {},
                 "rfid_mappings": {},
@@ -347,7 +349,7 @@ class BoxStore:
             if not isinstance(value, dict):
                 raise BoxError("%s.%s must be an object" % (self.path, name))
         sections["materials"] = self._materials(
-            data.get("materials", DEFAULT_MATERIALS)
+            data.get("materials", self.defaults)
         )
         sections["rfid_mappings"] = self._rfid_mappings(
             sections["rfid_mappings"]
@@ -370,11 +372,10 @@ class BoxStore:
             result[name] = {"target_temp": target}
         return result
 
-    @staticmethod
-    def _rfid_mappings(values):
+    def _rfid_mappings(self, values):
         result = {}
         for key, value in values.items():
-            code, _product = resolve_material(key)
+            code = self.catalog.normalize_code(key)
             if not code or not isinstance(value, dict):
                 raise BoxError("Invalid RFID mapping %r" % key)
             material = str(value.get("material", "")).strip().upper()
@@ -441,6 +442,12 @@ class BoxStore:
             "brand": str(value.get("brand", "")).strip(),
             "name": str(value.get("name", "")).strip(),
             "spoolman_id": value.get("spoolman_id"),
+            "target_temp": (
+                value["target_temp"]
+                if type(value.get("target_temp")) is int
+                and 170 <= value["target_temp"] <= 350
+                else None
+            ),
             "rfid_reserve": (
                 str(value.get("rfid_reserve", ""))
                 .strip()
@@ -457,6 +464,8 @@ class BoxStore:
             "name": str(profile.get("name", "")).strip(),
             "spoolman_id": profile.get("spoolman_id"),
         }
+        if profile.get("target_temp") is not None:
+            clean["target_temp"] = profile["target_temp"]
         reserve = (
             str(profile.get("rfid_reserve", "")).strip().strip("\x00").strip()
         )
@@ -539,12 +548,12 @@ class BoxStore:
             self.save()
 
     def rfid_mapping(self, code):
-        normalized, _product = resolve_material(code)
+        normalized = self.catalog.normalize_code(code)
         value = self.data["rfid_mappings"].get(normalized)
         return None if value is None else dict(value)
 
     def set_rfid_mapping(self, code, value):
-        normalized, _product = resolve_material(code)
+        normalized = self.catalog.normalize_code(code)
         if not normalized:
             raise ValueError("RFID code is required")
         clean = self._rfid_mappings({normalized: value})
@@ -553,7 +562,7 @@ class BoxStore:
         return normalized
 
     def delete_rfid_mapping(self, code):
-        normalized, _product = resolve_material(code)
+        normalized = self.catalog.normalize_code(code)
         if self.data["rfid_mappings"].pop(normalized, None) is not None:
             self.save()
         return normalized
@@ -591,12 +600,15 @@ class Box:
         config_dir = os.path.dirname(
             os.path.abspath(self.printer.get_start_args()["config_file"])
         )
+        catalog = FilamentCatalog()
+        self.printer.add_object("filament_catalog", catalog)
         self.store = BoxStore(
             os.path.expanduser(
                 config.get(
                     "state_path", os.path.join(config_dir, "filament_box.json")
                 )
-            )
+            ),
+            catalog,
         )
 
         # Positions are kept to 3 decimals. Service moves land within 1e-9
@@ -1485,6 +1497,7 @@ class Box:
             "rfid_percent": None if external else self.rfid_percent.get(slot),
             "rfid_reserve": profile["rfid_reserve"],
             "external": external,
+            "target_temp": self.slot_target_temp(slot, profile),
         }
 
     def _load_path_status(self, snap):
@@ -1664,9 +1677,11 @@ class Box:
     def rfid_startup_reading_enabled(self):
         return bool(self.store.setting("rfid_startup_reading_enabled", False))
 
-    def slot_target_temp(self, slot):
-        material = self.profile(slot)["material"]
-        value = self.store.materials.get(material)
+    def slot_target_temp(self, slot, profile=None):
+        profile = self.profile(slot) if profile is None else profile
+        if profile.get("target_temp") is not None:
+            return profile["target_temp"]
+        value = self.store.data["materials"].get(profile["material"])
         return value.get("target_temp") if value else None
 
     def activate_spool(self, slot):
@@ -2272,7 +2287,12 @@ class Box:
             raise gcmd.error("[BOX]: COLOR must be #RRGGBB")
         profile = self.profile(slot)
         params = gcmd.get_command_parameters()
-        profile["material"] = str(material).strip().upper()
+        material = str(material).strip().upper()
+        target = gcmd.get_int("TARGET_TEMP", None, minval=170, maxval=350)
+        # A spool-specific service temperature must not affect other slots.
+        if target is not None or material != profile["material"]:
+            profile["target_temp"] = target
+        profile["material"] = material
         profile["color"] = color
         for field in ("BRAND", "NAME"):
             if field in params:
@@ -2715,18 +2735,13 @@ class Box:
         )
 
     def _resolve_rfid(self, raw_code):
-        code, product = resolve_material(raw_code)
+        catalog = self.store.catalog
+        code = catalog.normalize_code(raw_code)
         mapping = self.store.rfid_mapping(code)
         if mapping:
             return code, mapping
-        if product:
-            return code, {
-                "material": product["material"],
-                "brand": product["brand"],
-                "name": product["name"],
-                "target_temp": product["default_temp"],
-            }
-        return code, None
+        product = catalog.resolve_rfid(code)
+        return code, None if product is None else dict(product)
 
     def _record_unknown_rfid(self, slot, code, raw_code, record, fields):
         if not code:

@@ -5,7 +5,14 @@ The CFS stack was ported from
 retaining GPLv3 attribution. `box_protocol` handles wire formats, `box_addr`
 handles stable identity/address assignment, `box` owns live state and physical
 operations, and `box_change` coordinates tool changes and recovery.
-`box_catalog` and `box_gcode` supply material and slicer metadata parsing.
+`box_gcode` parses slicer metadata.
+
+Klipper ships the filament catalog in
+[`klippy/extras/filament_catalog.json`](../../klippy/extras/filament_catalog.json).
+Klipper loads it when `[box]` starts. Clients read presets through Moonraker's
+`printer.objects.query` or `printer.objects.subscribe` using the
+`filament_catalog` object. The same file maps RFID codes to presets.
+Restart Klipper to apply catalog changes.
 
 The [shared CFS API](cfs-api.md) exposes versioned requests and bounded
 results for Moonraker clients without duplicating native execution.

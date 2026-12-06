@@ -1,5 +1,5 @@
 # CFS load sequencing against a synthetic controller and printhead sensor.
-# Copyright (C) 2026 Simon Petkov <219259732+carmanspb@users.noreply.github.com>
+# Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
 from contextlib import nullcontext
 from pathlib import Path
