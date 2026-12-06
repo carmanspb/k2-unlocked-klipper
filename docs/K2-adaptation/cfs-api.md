@@ -198,7 +198,8 @@ pending metadata for that slot and return saved readback and revision.
 | Metadata | Version 1 policy |
 | --- | --- |
 | `spoolman_id`, `rfid_reserve` | Read-only; native RFID/Spoolman owns them |
-| `target_temperature` | Read-only native material target, possibly null |
+| `target_temperature` | Read-only effective service temperature, possibly null |
+| `changes.target_temp` | Optional whole-degree service temperature for this slot. Send null to use the material family default. |
 | `temperature_min`, `temperature_max` | Unsupported, returned as null |
 | `pressure_advance` | Unsupported, returned as null |
 

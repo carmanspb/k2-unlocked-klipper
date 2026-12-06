@@ -407,6 +407,19 @@ class CFSAPITests(unittest.TestCase):
             topology="obsolete",
         )
 
+    def test_catalog_temperature_does_not_overwrite_family_defaults(self):
+        catalog = self.printer.objects["filament_catalog"]
+        self.assertEqual(catalog.normalize_code("x01001"), "01001")
+        self.assertEqual(catalog.resolve_rfid("01001")["name"], "Hyper PLA")
+        self.assertNotIn("rfid", catalog.get_status(0))
+        updated = self.update_profile({"material": "PLA", "target_temp": 215})
+        self.assertEqual(updated["profile"]["target_temperature"], 215)
+        self.assertEqual(self.box.store.materials["PLA"]["target_temp"], 220)
+        self.assert_error("invalid_temperature", self.update_profile,
+                          {"target_temp": 351})
+        updated = self.update_profile({"target_temp": None})
+        self.assertEqual(updated["profile"]["target_temperature"], 220)
+
     def test_failed_profile_persistence_restores_memory_and_file(self):
         self.update_profile({"name": "Before"})
         before = self.read_profile()
