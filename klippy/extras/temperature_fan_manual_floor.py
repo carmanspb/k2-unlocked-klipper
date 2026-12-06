@@ -2,9 +2,6 @@
 # Ported from Jacob10383/kalico at
 # ae3c05e7449bfa6343ae26e9a7fe59dafed14350,
 # klippy/extras/temperature_fan_manual_floor.py.
-# Modified for K2 Unlocked Klipper on 2026-12-04.
-# Source for these modifications:
-# https://github.com/carmanspb/k2-unlocked-klipper
 # This file may be distributed under the terms of the GNU GPLv3 license.
 # Add a manual speed floor to an existing temperature_fan object.
 #

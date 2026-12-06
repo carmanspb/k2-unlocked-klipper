@@ -3,9 +3,6 @@
 #
 # Ported from Jacob10383/kalico at
 # ae3c05e7449bfa6343ae26e9a7fe59dafed14350, klippy/extras/z_align.py.
-# Modified for K2 Unlocked Klipper on 2026-11-27.
-# Source for these modifications:
-# https://github.com/carmanspb/k2-unlocked-klipper
 # MCU-assisted Z prep helper for integrated homing.
 #
 # Coordinates the MCU-side photoelectric bottom alignment (one switch per Z

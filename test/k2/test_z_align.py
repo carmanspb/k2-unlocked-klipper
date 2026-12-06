@@ -1,5 +1,4 @@
 # K2 Z alignment protocol and state regression tests.
-# Copyright (C) 2026 Simon Petkov <219259732+carmanspb@users.noreply.github.com>
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import sys
 import configparser

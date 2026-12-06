@@ -1,5 +1,3 @@
-# Copyright (C) 2026 Simon Petkov <219259732+carmanspb@users.noreply.github.com>
-# This file may be distributed under the terms of the GNU GPLv3 license.
 """Regression coverage for rejecting bad Cartographer coil samples."""
 
 import importlib.util

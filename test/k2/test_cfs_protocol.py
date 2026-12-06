@@ -1,5 +1,4 @@
 # CFS protocol regressions; frames and identities are synthetic.
-# Copyright (C) 2026 Simon Petkov <219259732+carmanspb@users.noreply.github.com>
 # This file may be distributed under the terms of the GNU GPLv3 license.
 from pathlib import Path
 import struct

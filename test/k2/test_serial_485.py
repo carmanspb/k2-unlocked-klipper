@@ -1,5 +1,4 @@
 # Tests for the K2 RS-485 transport without printer hardware.
-# Copyright (C) 2026 Simon Petkov <219259732+carmanspb@users.noreply.github.com>
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import importlib.util
 import logging
