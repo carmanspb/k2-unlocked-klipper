@@ -443,6 +443,30 @@ class CFSPipelineTests(unittest.TestCase):
         engine._commit_print_tool(request)
         self.assertEqual(engine.tool_map, {0: 2, 1: 1})
 
+    def test_external_color_change_resumes_at_incoming_temperature(self):
+        from extras.box_change import ChangeRequest, PauseThermalState
+
+        engine = self.box.change_engine
+        slot = self.box.external_slot
+        engine.mapping_filename = "colors.gcode"
+        engine.active_tool, engine.active_slot = 0, slot
+        engine.pause_thermal = PauseThermalState(target=210)
+        self.printer.objects["pause_resume"].is_paused = True
+        self.controller.sensor = True
+        request = ChangeRequest(
+            target=slot, source=slot, source_tool=0, target_tool=1,
+            flush=True, print_context=True,
+        )
+        engine.pending = request
+
+        def finish_change(gcmd, current, live, generation, report_noop):
+            current.settled_temperature = 240
+            return False
+
+        engine._execute = mock.Mock(side_effect=finish_change)
+        self.assertTrue(engine.change(mock.Mock(), slot, within_resume=True))
+        self.assertEqual(engine._resume_temperature(slot), 240)
+
     def test_initial_file_state_failure_preserves_mapping_and_retry(self):
         engine = self.box.change_engine
         engine.mapping_filename = 'synthetic.gcode'

@@ -738,7 +738,9 @@ class BoxChangeEngine:
         self.pending = None
         self.resume_prepared = bool(request.prepared_filament)
         if (
-            request.source != request.target
+            (request.source != request.target
+             or (request.target_tool is not None
+                 and request.source_tool != request.target_tool))
             and request.settled_temperature is not None
             and self._is_print_paused()
         ):
