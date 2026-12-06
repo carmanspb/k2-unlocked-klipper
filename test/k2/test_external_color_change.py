@@ -7,7 +7,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 import test_managed_homing  # Initializes the Klipper test path.
-from extras.box_change import BoxChangeEngine, ChangeRequest, UserStep, FILAMENT_AREA
+from extras.box_change import (
+    BoxChangeEngine, ChangeRequest, UserStep, FILAMENT_AREA)
 
 
 class ExternalColorChangeTest(unittest.TestCase):
@@ -20,7 +21,8 @@ class ExternalColorChangeTest(unittest.TestCase):
         self.engine._op_step = mock.Mock()
         self.engine._target_ready = mock.Mock(
             side_effect=RuntimeError("Reached filament preparation"))
-        self.request = ChangeRequest(0, 0, True, True, source_tool=0, target_tool=1)
+        self.request = ChangeRequest(
+            0, 0, True, True, source_tool=0, target_tool=1)
         self.live = SimpleNamespace(filament_detected=True)
 
     def test_tool_change_pauses_and_requires_removal_before_preparation(self):
@@ -33,7 +35,8 @@ class ExternalColorChangeTest(unittest.TestCase):
             self.engine._execute(None, self.request, self.live, 0, False)
         self.engine._target_ready.assert_not_called()
         self.engine.printhead_cleared()
-        with self.assertRaisesRegex(RuntimeError, "Reached filament preparation"):
+        with self.assertRaisesRegex(
+                RuntimeError, "Reached filament preparation"):
             self.engine._execute(None, self.request, self.live, 0, False)
 
     def test_flush_uses_logical_tools_sharing_one_physical_path(self):
@@ -65,17 +68,19 @@ class ExternalColorChangeTest(unittest.TestCase):
                 (3, "EXTERNAL", True, -1, True),
             ):
                 with self.subTest(count=count, source=source, mapped=mapped):
-                    self.engine.mapping_filename = "colors.gcode" if mapped else None
+                    self.engine.mapping_filename = (
+                        "colors.gcode" if mapped else None)
                     self.engine.box.external_slot = count * 4
                     self.engine.box.drivers = dict.fromkeys(range(1, count + 1))
-                    self.engine.box.read_live_state.return_value.loaded_slot = loaded
+                    self.engine.box.read_live_state.return_value.loaded_slot = (
+                        loaded)
                     self.engine.box._install_print_map.reset_mock()
                     gcmd = mock.Mock()
                     gcmd.get.return_value = source
                     self.engine.parse_flush_volumes(gcmd)
                     if expected:
-                        self.engine.box._install_print_map.assert_called_once_with(
-                            {0: count * 4, 1: count * 4}, "colors.gcode"
-                        )
+                        install_map = self.engine.box._install_print_map
+                        install_map.assert_called_once_with(
+                            {0: count * 4, 1: count * 4}, "colors.gcode")
                     else:
                         self.engine.box._install_print_map.assert_not_called()

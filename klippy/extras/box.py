@@ -2,7 +2,8 @@
 # Ported from Jacob10383/kalico at
 # ae3c05e7449bfa6343ae26e9a7fe59dafed14350, klippy/extras/box.py.
 # Modified for K2 Unlocked Klipper on 2026-12-05.
-# Source for these modifications: https://github.com/carmanspb/k2-unlocked-klipper
+# Source for these modifications:
+# https://github.com/carmanspb/k2-unlocked-klipper
 # This file may be distributed under the terms of the GNU GPLv3 license.
 """Klipper integration for CFS boxes, filament state, and nozzle operations.
 
@@ -623,7 +624,8 @@ class Box:
         self.clean_pad_left_x = config.getfloat("clean_pad_left_x", 154.0)
         self.clean_pad_right_x = config.getfloat("clean_pad_right_x", 166.0)
         self.clean_pad_front_y = config.getfloat("clean_pad_front_y", 367.0)
-        self.service_park_lift = config.getfloat("service_park_lift", 5., above=0.)
+        self.service_park_lift = config.getfloat(
+            "service_park_lift", 5., above=0.)
         self.service_park_z_speed = config.getfloat(
             "service_park_z_speed", 300., above=0.)
         self.manual_purge_max_length = config.getfloat(
@@ -832,7 +834,8 @@ class Box:
             "print_stats:error_printing", "print_stats:cancelled_printing",
             "print_stats:reset",
         ):
-            self.printer.register_event_handler(event, self._cancel_finish_unload)
+            self.printer.register_event_handler(
+                event, self._cancel_finish_unload)
 
         self.api = CFSAPI(self)
 
@@ -885,7 +888,8 @@ class Box:
                 "Run the CFS buffer retract phase",
             ),
             ("CFS_SELECT_TOOL", self.cmd_cfs_select_tool,
-             "Select a print tool with an optional chute-only flush volume in mm³"),
+             "Select a print tool with an optional chute-only flush volume"
+             " in mm³"),
             ("CFS_PURGE_AT_CHUTE", self.cmd_cfs_purge_at_chute,
              "Purge hot filament and clear waste at the chute"),
             ("CFS_ARM_FINISH_UNLOAD", self.cmd_cfs_arm_finish_unload,
@@ -894,7 +898,8 @@ class Box:
              "Return above the paused print before lowering to the saved Z"),
             ("CFS_FINISH_PRINT_UNLOAD", self.cmd_cfs_finish_print_unload,
              "Unload CFS filament after a completed print and cool the nozzle"),
-            ("CFS_RECORD_PAUSE_RETRACT", self.change_engine.record_pause_retract,
+            ("CFS_RECORD_PAUSE_RETRACT",
+             self.change_engine.record_pause_retract,
              "Record filament retracted by the pause macro"),
             ("CFS_READ_PRINT_SETTINGS", self.change_engine.parse_flush_volumes,
              "Read slicer temperatures, flush volumes, and flow limits"),
@@ -2178,7 +2183,8 @@ class Box:
                 self.finish_unload_job = stats.filename
                 return
         except Exception as exc:
-            self._warn("Unable to verify filament for automatic unload: %s" % exc)
+            self._warn(
+                "Unable to verify filament for automatic unload: %s" % exc)
         self.gcode.run_script_from_command("M104 S0")
 
     def _schedule_finish_unload(self, *args):
@@ -2203,7 +2209,8 @@ class Box:
             return
         try:
             if self.unload_after_print_enabled:
-                self.change_engine.unload(gcmd, cfs_only=True, cool_nozzle=False)
+                self.change_engine.unload(
+                    gcmd, cfs_only=True, cool_nozzle=False)
         finally:
             self.gcode.run_script_from_command("M104 S0")
 
@@ -5114,7 +5121,8 @@ class Box:
                         "SAVE_GCODE_STATE NAME=_box_unload_retract"
                     )
                     saved_gcode = True
-                    self.gcode.run_script_from_command("M83\nM220 S100\nM221 S100")
+                    self.gcode.run_script_from_command(
+                        "M83\nM220 S100\nM221 S100")
                     retract_toolhead = self.printer.lookup_object("toolhead")
                     self._buffer_retract(driver, "before extruder retract")
                     total = 0.0

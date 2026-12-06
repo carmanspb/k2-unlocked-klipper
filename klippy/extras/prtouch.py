@@ -3,7 +3,8 @@
 # Ported from Jacob10383/kalico at
 # ae3c05e7449bfa6343ae26e9a7fe59dafed14350, klippy/extras/prtouch.py.
 # Modified for K2 Unlocked Klipper on 2026-11-27.
-# Source for these modifications: https://github.com/carmanspb/k2-unlocked-klipper
+# Source for these modifications:
+# https://github.com/carmanspb/k2-unlocked-klipper
 # prtouch - K2 nozzle load-cell Z probe (CS1237 + cross-MCU swap endstop)
 import logging
 import math

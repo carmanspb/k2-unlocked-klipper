@@ -2,7 +2,8 @@
 # Ported from Jacob10383/kalico at
 # ae3c05e7449bfa6343ae26e9a7fe59dafed14350, klippy/extras/box_change.py.
 # Modified for K2 Unlocked Klipper on 2026-12-05.
-# Source for these modifications: https://github.com/carmanspb/k2-unlocked-klipper
+# Source for these modifications:
+# https://github.com/carmanspb/k2-unlocked-klipper
 # This file may be distributed under the terms of the GNU GPLv3 license.
 """Tool-change, unload, runout, and purge sequencing for the CFS box.
 
@@ -1014,7 +1015,9 @@ class BoxChangeEngine:
             # The tool IDs describe colors even when every color uses one
             # physical spool holder. Register the K2's sixteen logical tools
             # even when the slicer omitted its filament usage metadata.
-            tools = {item["tool"] for item in metadata["tools"]} or set(range(16))
+            tools = (
+                {item["tool"] for item in metadata["tools"]} or set(range(16))
+            )
             mapping = dict.fromkeys(tools, self.box.external_slot)
             self.box._register_tools(mapping)
             self.box._install_print_map(
@@ -1338,7 +1341,8 @@ class BoxChangeEngine:
                 temperature, generation
             )
             x, y = self.box._zone().service_position()[:2]
-            if abs(x - self.box.wastebin_x) < 0.01 and abs(y - self.box.wastebin_y) < 0.01:
+            if (abs(x - self.box.wastebin_x) < 0.01
+                    and abs(y - self.box.wastebin_y) < 0.01):
                 self._clean_after_temperature_wait(elapsed, generation, None)
             if prime:
                 self.repush_after_filament_prepare()
@@ -1492,13 +1496,15 @@ class BoxChangeEngine:
                 self._op_step("insert")
                 raise UserStep(
                     "Change the spool for T%d" % request.target_tool,
-                    "Remove the old filament, insert the new filament, then resume.",
+                    "Remove the old filament, insert the new filament,"
+                    " then resume.",
                     release_extruder=True,
                 )
             if self.external_released or not live.filament_detected:
                 raise UserStep(
                     "The external spool change is incomplete",
-                    "Remove the old filament, insert the new filament, then resume.",
+                    "Remove the old filament, insert the new filament,"
+                    " then resume.",
                     release_extruder=True,
                 )
         ready = self._target_ready(target, live)
@@ -1831,7 +1837,8 @@ class BoxChangeEngine:
                     "SAVE_GCODE_STATE NAME=box_tail_eject"
                 )
                 try:
-                    self.gcode.run_script_from_command("M83\nM220 S100\nM221 S100")
+                    self.gcode.run_script_from_command(
+                        "M83\nM220 S100\nM221 S100")
                     remaining = self.box.tail_budget()
                     purged = 0.0
                     while self.box.filament_detected():
@@ -2085,7 +2092,8 @@ class BoxChangeEngine:
         )
         # A slicer can assign only part of the flush to the chute. An
         # explicit zero still permits the short prime for a newly fed path.
-        if allow_purge and request is not None and request.chute_flush_volume is not None:
+        if (allow_purge and request is not None
+                and request.chute_flush_volume is not None):
             purge = request.chute_flush_volume / FILAMENT_AREA
             purge_reason = "slicer chute volume"
         else:
@@ -2119,7 +2127,8 @@ class BoxChangeEngine:
         if self._parsed_is_current() and self.filament_max_volumetric_speed:
             tool = self._metadata_tool(target)
             limits = self.filament_max_volumetric_speed
-            if tool is not None and 0 <= tool < len(limits) and limits[tool] > 0:
+            if (tool is not None and 0 <= tool < len(limits)
+                    and limits[tool] > 0):
                 purge_flow = min(purge_flow, limits[tool])
         purge_f = purge_flow / FILAMENT_AREA * 60.0
         prime_f = self.print_prime_speed / FILAMENT_AREA * 60.0
@@ -2192,12 +2201,12 @@ class BoxChangeEngine:
         if source == target == self.box.external_slot:
             old_tool = self._metadata_tool(source, source=True)
             new_tool = self._metadata_tool(target)
-            if old_tool is not None and new_tool is not None and old_tool != new_tool:
+            if (old_tool is not None and new_tool is not None
+                    and old_tool != new_tool):
                 volume = self._matrix_volume(source, target)
                 if volume is not None:
-                    return volume / FILAMENT_AREA, "slicer matrix T%d -> T%d" % (
-                        old_tool, new_tool
-                    )
+                    return (volume / FILAMENT_AREA,
+                            "slicer matrix T%d -> T%d" % (old_tool, new_tool))
                 return self.fallback_purge_length, "external spool color change"
         if self._same_slot_material_changed(source, target):
             return self.fallback_purge_length, (
@@ -2294,9 +2303,11 @@ class BoxChangeEngine:
             if current >= minimum and (maximum is None or current <= maximum):
                 break
             if target < minimum or (maximum is not None and target > maximum):
-                raise RuntimeError("Extruder target changed during filament service")
+                raise RuntimeError(
+                    "Extruder target changed during filament service")
             if now >= deadline:
-                raise RuntimeError("Extruder did not reach the service temperature in time")
+                raise RuntimeError(
+                    "Extruder did not reach the service temperature in time")
             reactor.pause(min(deadline, now + TEMP_POLL))
         self._check_abort(fault_generation)
 
@@ -2816,8 +2827,11 @@ class BoxChangeEngine:
         # A pause with insufficient Z clearance can leave the head over
         # the part. Only push a runout tail when the chute was reached.
         x, y = self.box._zone().service_position()[:2]
-        if abs(x - self.box.wastebin_x) > 0.01 or abs(y - self.box.wastebin_y) > 0.01:
-            self._warn("Runout tail was left in place because the chute was not reached")
+        if (abs(x - self.box.wastebin_x) > 0.01
+                or abs(y - self.box.wastebin_y) > 0.01):
+            self._warn(
+                "Runout tail was left in place because the chute was not"
+                " reached")
             return
         self._info(
             gcmd, "Feeding %.0fmm to clear the extruder gears" % distance

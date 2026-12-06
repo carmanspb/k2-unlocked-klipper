@@ -1,6 +1,7 @@
 # K2 Plus automatic belt tensioners on the shared motor bus.
 # Protocol and factory calibration layout reference:
-# https://github.com/Jacob10383/kalico/blob/ae3c05e7449bfa6343ae26e9a7fe59dafed14350/klippy/extras/belt_mdl.py
+# Jacob10383/kalico commit ae3c05e7449bfa6343ae26e9a7fe59dafed14350
+# Path: klippy/extras/belt_mdl.py
 # Copyright (C) 2026 Simon Petkov <219259732+carmanspb@users.noreply.github.com>
 # This file may be distributed under the terms of the GNU GPLv3 license.
 

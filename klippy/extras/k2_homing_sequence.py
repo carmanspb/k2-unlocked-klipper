@@ -16,9 +16,11 @@ class K2Homing:
                 "[k2_homing_sequence] requires CoreXY kinematics")
         self.clearance = config.getfloat("clearance", 5., above=0.)
         self.xy_backoff = config.getfloat("xy_backoff", 10., above=0.)
-        self.xy_service_speed = config.getfloat("xy_service_speed", 60., above=0.)
+        self.xy_service_speed = config.getfloat(
+            "xy_service_speed", 60., above=0.)
         self.z_service_speed = config.getfloat("z_service_speed", 5., above=0.)
-        self.xy_backoff_accel = config.getfloat("xy_backoff_accel", 500., above=0.)
+        self.xy_backoff_accel = config.getfloat(
+            "xy_backoff_accel", 500., above=0.)
         config.getfloat("probe_max_temperature", 150., above=0.)
         self.reactor = self.printer.get_reactor()
         self.homing = self.printer.load_object(config, "homing")
@@ -65,7 +67,8 @@ class K2Homing:
         clearance = self.clearance
         center = "z" in axes or ("x" in axes and "y" in axes)
         if "z" in homed and toolhead.get_position()[2] < clearance:
-            self._move(toolhead, zone, [None, None, clearance], self.z_service_speed)
+            self._move(toolhead, zone, [None, None, clearance],
+                       self.z_service_speed)
 
         # Back away from each switch at reduced acceleration.
         _, previous_accel = toolhead.get_max_velocity()
@@ -80,20 +83,24 @@ class K2Homing:
                 rail = toolhead.get_kinematics().rails[index]
                 direction = -1. if rail.get_homing_info().positive_dir else 1.
                 target = [None, None, None]
-                target[index] = toolhead.get_position()[index] + direction * self.xy_backoff
+                target[index] = (toolhead.get_position()[index]
+                                 + direction * self.xy_backoff)
                 self._move(toolhead, zone, target, self.xy_service_speed)
             if center:
-                self._move(toolhead, zone, [*probe.home_xy, None], self.xy_service_speed)
+                self._move(toolhead, zone, [*probe.home_xy, None],
+                           self.xy_service_speed)
         finally:
             toolhead.set_max_velocities(None, previous_accel, None, None)
 
         if "z" in axes:
             self._home_axis("z")
-            self._move(toolhead, zone, [None, None, clearance], self.z_service_speed)
+            self._move(toolhead, zone, [None, None, clearance],
+                       self.z_service_speed)
             if probe.register_as_probe:
                 probe.cmd_PRTOUCH_HOME(self.gcode.create_gcode_command(
                     "PRTOUCH_HOME", "PRTOUCH_HOME", {}))
-                self._move(toolhead, zone, [None, None, clearance], self.z_service_speed)
+                self._move(toolhead, zone, [None, None, clearance],
+                           self.z_service_speed)
 
     def _home_axis(self, axis):
         self.homing._check_homing_cancelled()

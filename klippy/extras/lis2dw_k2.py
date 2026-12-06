@@ -9,9 +9,11 @@
 # <36573259+Jacob10383@users.noreply.github.com>
 #
 # Compatibility shim ported from Jacob10383/kalico:
-# https://github.com/Jacob10383/kalico/blob/ae3c05e7449bfa6343ae26e9a7fe59dafed14350/klippy/extras/lis2dw.py
+# Commit: ae3c05e7449bfa6343ae26e9a7fe59dafed14350
+# Path: klippy/extras/lis2dw.py
 # Modified for K2 Unlocked Klipper on 2026-11-27.
-# Source for these modifications: https://github.com/carmanspb/k2-unlocked-klipper
+# Source for these modifications:
+# https://github.com/carmanspb/k2-unlocked-klipper
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging
 
