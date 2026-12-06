@@ -1,5 +1,5 @@
 # CFS lifecycle regressions using synthetic profiles and no hardware I/O.
-# Copyright (C) 2026 Simon Petkov <219259732+carmanspb@users.noreply.github.com>
+# Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import configparser
 from pathlib import Path
