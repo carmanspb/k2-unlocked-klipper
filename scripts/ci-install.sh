@@ -20,7 +20,7 @@ PKGS="virtualenv python3-dev libffi-dev build-essential"
 PKGS="${PKGS} gcc-avr avr-libc"
 PKGS="${PKGS} libnewlib-arm-none-eabi gcc-arm-none-eabi binutils-arm-none-eabi"
 sudo apt-get update
-sudo apt-get install ${PKGS}
+sudo apt-get install --no-install-recommends ${PKGS}
 
 
 ######################################################################
