@@ -7,6 +7,10 @@ on:
         description: Reviewed release tag (vX.Y.Z)
         type: string
         required: true
+      highlights:
+        description: Optional release highlights (one or two sentences)
+        type: string
+        required: false
 
 permissions: {}
 
@@ -64,8 +68,10 @@ jobs:
     needs: package
     permissions:
       contents: write
+      pull-requests: read
     uses: carmanspb/k2-unlocked-package-feed/.github/workflows/publish-component-release.yml@main
     with:
       version: ${{ inputs.version }}
       base-branch: master
       architecture: armv7
+      highlights: ${{ inputs.highlights }}
