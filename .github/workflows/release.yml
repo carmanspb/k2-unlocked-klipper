@@ -32,7 +32,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.version }}
         run: |
           mkdir -p payload/runtime release-assets
-          git archive HEAD klippy scripts COPYING | tar -x -C payload/runtime
+          git archive HEAD klippy scripts lib/cartographer COPYING | tar -x -C payload/runtime
           cp packaging/k2-klipper.init payload/
           printf '%s\n' "$RELEASE_TAG" > payload/runtime/klippy/.version
           compiler="$PWD/toolchain/bin/arm-buildroot-linux-musleabihf-gcc"
