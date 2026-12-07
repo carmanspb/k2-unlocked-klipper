@@ -1,0 +1,63 @@
+#!/sbin/openrc-run
+
+description="K2 Unlocked Klipper host"
+
+# Alpine prerequisite: apk add util-linux-misc (provides /usr/bin/taskset).
+# Optional overrides belong in /etc/conf.d/k2-klipper. Keep paths space-free
+# for OpenRC's command_args. Stop any manually launched Klipper before starting.
+: "${klipper_cpu:=1}"
+: "${klipper_nice:=-5}"
+: "${klipper_user:=klipper:klipper}"
+: "${klipper_data:=/mnt/UDISK/.k2-unlocked/printer_data}"
+: "${klipper_runtime:=/run/k2-unlocked/klipper}"
+: "${klipper_logs:=$klipper_data/logs/klipper}"
+
+klipper_python="/usr/lib/k2-unlocked/venvs/klipper/bin/python"
+klipper_entry="/usr/lib/k2-unlocked/klipper/klippy/klippy.py"
+: "${klipper_config:=$klipper_data/config/printer/klipper/printer.cfg}"
+klipper_state_dir="$klipper_data/state"
+
+command="/usr/bin/taskset"
+command_args="-c $klipper_cpu $klipper_python $klipper_entry $klipper_config -l $klipper_logs/klippy.log -a $klipper_runtime/klippy.sock"
+command_user="$klipper_user"
+umask="0007"
+supervisor="supervise-daemon"
+supervise_daemon_args="--nicelevel $klipper_nice"
+respawn_delay=5
+respawn_max=3
+respawn_period=60
+retry="TERM/10/KILL/2"
+
+depend() {
+    need k2-application-settings
+}
+
+start_pre() {
+    if ! mountpoint -q /mnt/UDISK; then
+        eerror "Mount persistent storage at /mnt/UDISK before starting Klipper."
+        return 1
+    fi
+
+    if [ ! -x "$command" ] || [ ! -x "$klipper_python" ] ||
+        [ ! -r "$klipper_entry" ] || [ ! -s "$klipper_config" ]; then
+        eerror "Klipper requires taskset, its packaged Python environment and code, and $klipper_config."
+        return 1
+    fi
+
+    # Keep the Platform-managed parent directories root-owned.
+    if [ -L "$klipper_state_dir" ]; then
+        eerror "Klipper state directory must not be a symlink: $klipper_state_dir"
+        return 1
+    fi
+    checkpath --directory --mode 0700 --owner "$klipper_user" "$klipper_state_dir" || return 1
+
+    box_state="$klipper_state_dir/filament_box.json"
+    if [ -L "$box_state" ] || { [ -e "$box_state" ] && [ ! -f "$box_state" ]; }; then
+        eerror "Invalid CFS state file: $box_state"
+        return 1
+    fi
+
+    mkdir -p "${klipper_runtime%/*}" "${klipper_logs%/*}" || return 1
+    checkpath --directory --mode 0750 --owner "$klipper_user" "$klipper_runtime" || return 1
+    checkpath --directory --mode 0750 --owner "$klipper_user" "$klipper_logs"
+}
