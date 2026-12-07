@@ -27,7 +27,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - id: changes
-        uses: carmanspb/k2-unlocked-package-feed/.github/actions/build-changes@5792c2ac7e37ec2ca557749f7280c442c0b29651
+        uses: carmanspb/k2-unlocked-package-feed/.github/actions/build-changes@d5493744770a939f13eafe9dd0cdf8094eae9686
 
   build:
     needs: changes
