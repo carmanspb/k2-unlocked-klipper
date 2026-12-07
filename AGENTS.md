@@ -8,6 +8,6 @@ Use the [upstream Klipper contribution guide](docs/CONTRIBUTING.md) for coding c
 
 - Keep Klipper host and controller integration here. Put reusable printer profiles and shared macros in `k2-unlocked-config`. Keep K2-specific technical documentation in [`docs/K2-adaptation/`](docs/K2-adaptation/README.md).
 - Use the `KTU_` prefix for K2 Unlocked G-code helper commands, such as `KTU_PRINT_WARMUP`. Preserve standard slicer-facing commands such as `M191`. When renaming a helper, update its registration and all config callers together.
-- Verify that `origin` identifies `carmanspb/k2-unlocked-klipper`. Target `master` for standalone K2 PRs and the dependency branch for stacked PRs.
+- Verify that `origin` identifies `carmanspb/k2-unlocked-klipper`. Target `develop` for standalone K2 PRs and the dependency branch for stacked PRs.
 - For K2 behavior changes, run `python3 -m unittest discover -s test/k2 -v` in the Klipper environment. Use the [integration verification guide](docs/K2-adaptation/integration-verification.md) and [CI build workflow](.github/workflows/build-test.yaml) for applicable host, configuration, and MCU build checks.
 - Keep software verification and printer qualification separate. Follow the [hardware qualification guide](docs/K2-adaptation/hardware-qualification.md) and get task-specific authorization before live printer checks.
