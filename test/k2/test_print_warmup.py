@@ -8,6 +8,22 @@ from unittest import mock
 from test_thermal_supervision import config_for
 from test_managed_homing import EventPrinter
 from extras.k2_print_warmup import load_config, load_config_prefix
+from gcode import GCodeDispatch
+
+
+class WarmupCommandRegistrationTest(unittest.TestCase):
+    def test_warmup_commands_register_with_klipper(self):
+        printer = EventPrinter()
+        printer.config_error = RuntimeError
+        printer.get_start_args = lambda: {}
+        printer.get_reactor = mock.Mock()
+        gcode = GCodeDispatch(printer)
+        printer.objects["gcode"] = gcode
+
+        load_config(config_for(printer, "k2_print_warmup"))
+
+        self.assertIn("KTU_PRINT_WARMUP", gcode.ready_gcode_handlers)
+        self.assertIn("KTU_WAIT_FOR_CHAMBER", gcode.ready_gcode_handlers)
 
 
 class PrintWarmupTest(unittest.TestCase):
@@ -50,7 +66,7 @@ class PrintWarmupTest(unittest.TestCase):
         command.get_float.side_effect = (
             lambda key, *args, **kwargs: bed if key == "BED_TEMP" else chamber)
         command.error.side_effect = lambda message: RuntimeError(message)
-        self.warmup.cmd_K_TWO_PRINT_WARMUP(command)
+        self.warmup.cmd_KTU_PRINT_WARMUP(command)
 
     def test_soak_starts_when_bed_is_stable(self):
         self.bed.get_temp.side_effect = (

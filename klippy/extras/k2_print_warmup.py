@@ -30,10 +30,10 @@ class PrintWarmup:
         self.cancelled = False
         self.gcode = self.printer.lookup_object("gcode")
         self.gcode.register_command(
-            "K_TWO_PRINT_WARMUP", self.cmd_K_TWO_PRINT_WARMUP,
+            "KTU_PRINT_WARMUP", self.cmd_KTU_PRINT_WARMUP,
             desc="Heat the bed for printing and soak or assist chamber heating")
         self.gcode.register_command(
-            "K2_WAIT_FOR_CHAMBER", self.cmd_K2_WAIT_FOR_CHAMBER,
+            "KTU_WAIT_FOR_CHAMBER", self.cmd_KTU_WAIT_FOR_CHAMBER,
             desc="Wait for the active chamber target with the model timeout")
         self.printer.register_event_handler(
             "pause_resume:cancel_requested", self._cancel)
@@ -53,7 +53,7 @@ class PrintWarmup:
                 raise gcmd.error(error)
             now = self.reactor.pause(min(now + .25, deadline))
 
-    def cmd_K2_WAIT_FOR_CHAMBER(self, gcmd):
+    def cmd_KTU_WAIT_FOR_CHAMBER(self, gcmd):
         target = gcmd.get_float("TARGET", minval=0.,
                                 maxval=self.max_chamber_target)
         assist = self.printer.lookup_object("k2_print_warmup chamber_assist")
@@ -70,7 +70,7 @@ class PrintWarmup:
         self._wait(gcmd, assist.timeout, ready,
                    "Chamber did not reach its target before warmup timed out")
 
-    def cmd_K_TWO_PRINT_WARMUP(self, gcmd):
+    def cmd_KTU_PRINT_WARMUP(self, gcmd):
         bed_target = gcmd.get_float("BED_TEMP", minval=0.)
         chamber_target = gcmd.get_float("CHAMBER_TEMP", 0., minval=0.,
                                         maxval=self.max_chamber_target)
