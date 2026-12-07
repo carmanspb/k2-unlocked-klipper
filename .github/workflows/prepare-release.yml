@@ -1,0 +1,26 @@
+name: Prepare release metadata
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release tag (vX.Y.Z)
+        type: string
+        required: true
+      starting-tag:
+        description: Override previous stable release tag (optional)
+        type: string
+        default: ''
+
+permissions: {}
+
+jobs:
+  prepare:
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: carmanspb/k2-unlocked-package-feed/.github/workflows/prepare-component-release.yml@main
+    with:
+      version: ${{ inputs.version }}
+      starting-tag: ${{ inputs.starting-tag }}
+      base-branch: master
