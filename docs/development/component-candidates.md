@@ -31,6 +31,7 @@ If an unchanged version has no surviving verified payload, preparation fails.
 A forced recovery rebuild must match the previously recorded payload checksum.
 Prepare source or packaging fixes through a feature PR when the bytes differ.
 
-The separate **Release** workflow retains its existing publication behavior
-until the coordinated promotion and publication rollout replaces it. GitHub
-Pages publication remains a separate manual action.
+The [coordinated K2 Unlocked release workflow](https://github.com/carmanspb/k2-unlocked/actions/workflows/prepare-selected-release.yml)
+publishes verified artifacts after dependency approval and integration
+validation. To rebuild for troubleshooting, run **Prepare component candidate**
+with **force-rebuild**. GitHub Pages publication remains a separate manual action.
