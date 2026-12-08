@@ -34,3 +34,15 @@ Prepare source or packaging fixes through a feature PR when the bytes differ.
 The separate **Release** workflow retains its existing publication behavior
 until the coordinated promotion and publication rollout replaces it. GitHub
 Pages publication remains a separate manual action.
+
+## K2 and upstream tags
+
+The shared project registry selects `k2-v` for new K2 release tags in this fork.
+Package versions remain numeric. Existing upstream `v` tags remain in history;
+they do not select the initial K2 version. Set `K2_INITIAL_VERSION` before the
+first K2 stable baseline. Existing owned legacy prereleases reserve their numbers.
+
+Fetch upstream branches with `git fetch --no-tags upstream`; configure an existing
+local upstream remote with `git config remote.upstream.tagopt --no-tags`. Do not
+force-fetch or force-push release tags. The shared prefix providers, loader, and
+publisher must deploy together before the first prefixed preparation.
