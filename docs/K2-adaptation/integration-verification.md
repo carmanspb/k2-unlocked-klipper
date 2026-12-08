@@ -31,8 +31,8 @@ git diff --check
 ## GitHub Actions and required checks
 
 The [Build test workflow](../../.github/workflows/build-test.yaml) runs for
-all pull requests and pushes to `master`. It also supports manual runs from
-Actions. Superseded runs for the same PR are cancelled. The job uses a
+all pull requests and pushes to `develop`, `main`, and `Upstream_Klipper`.
+It also supports manual runs from Actions. Superseded runs for the same PR are cancelled. The job uses a
 GitHub-hosted Ubuntu 22.04 runner; no printer or self-hosted runner is needed.
 
 `build` runs whitespace checks, compiles every MCU test configuration,
