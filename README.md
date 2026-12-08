@@ -1,9 +1,9 @@
 ![K2 Unlocked](https://raw.githubusercontent.com/carmanspb/k2-unlocked/main/assets/banner.png)
 
+
 <h1 align="center"> K2 Unlocked • Klipper </h1>
 
-Adaptation and improvements of mainstream Klipper for 
-part of [K2 Unlocked](https://github.com/carmanspb/k2-unlocked).
+Adaptation and improvements of mainstream Klipper for [K2 Unlocked](https://github.com/carmanspb/k2-unlocked).
 
 This repository is a fork of [upstream Klipper](https://github.com/Klipper3d/klipper).
 It adds K2-specific hardware support while retaining upstream functionality
