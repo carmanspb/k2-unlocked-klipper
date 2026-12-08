@@ -4,6 +4,9 @@ inputs:
   version:
     description: Selected release tag
     required: true
+  package-version:
+    description: Numeric package version, separate from the exact release tag
+    default: ''
 runs:
   using: composite
   steps:
