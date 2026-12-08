@@ -10,5 +10,22 @@ permissions:
 
 jobs:
   branches:
-    name: Release branches
-    uses: carmanspb/k2-unlocked-package-feed/.github/workflows/release-branch-checks.yml@0a1eb36897ee627e9a58e5099eea87f470fbd9c6
+    name: Release branches / Check promotion source
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify the pull request source
+        env:
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [[ "$BASE_BRANCH" == main ]]; then
+            if [[ "$HEAD_BRANCH" != develop || "$HEAD_REPOSITORY" != "$GITHUB_REPOSITORY" ]]; then
+              echo "::error::Promote develop from this repository into main."
+              exit 1
+            fi
+          elif [[ "$BASE_BRANCH" != develop ]]; then
+            echo "::error::Unexpected release branch."
+            exit 1
+          fi
