@@ -2,7 +2,7 @@
 name: CI - Build and test Klipper
 on:
   push:
-    branches: [develop, main, master]
+    branches: [develop, main, Upstream_Klipper, master]
   pull_request:
   workflow_dispatch:
 

@@ -12,7 +12,7 @@ on:
 jobs:
   deploy:
     # Keep upstream automation; fork Pages publication is a manual action.
-    if: github.repository == 'Klipper3d/klipper' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master')
+    if: github.repository == 'Klipper3d/klipper' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
