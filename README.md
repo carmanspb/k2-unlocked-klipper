@@ -1,34 +1,31 @@
-# K2 Unlocked — Klipper
+![K2 Unlocked](https://raw.githubusercontent.com/carmanspb/k2-unlocked/main/assets/banner.png)
 
-Klipper host and controller integration for Creality K2 printers, developed as
+<h1 align="center"> K2 Unlocked • Klipper </h1>
+
+Adaptation and improvements of mainstream Klipper for 
 part of [K2 Unlocked](https://github.com/carmanspb/k2-unlocked).
 
 This repository is a fork of [upstream Klipper](https://github.com/Klipper3d/klipper).
 It adds K2-specific hardware support while retaining upstream functionality
 and history.
 
-## Purpose
+## Relationship to K2 Unlocked
 
-This component owns the Python extensions and any necessary Klipper core
-changes for:
-
-- Closed-loop motor communication, initialization and fault handling.
-- CFS communication, filament operations and recovery.
-- K2 probing and Z-alignment integration.
-- Hardware feedback, monitoring and safety behavior.
+This repository supplies the Klipper component. The main
+[K2 Unlocked repository](https://github.com/carmanspb/k2-unlocked) selects
+compatible component versions and owns distribution assembly, installation,
+updates and recovery.
 
 Printer profiles, reusable G-code macros and configuration files are maintained
 separately in
 [k2-unlocked-config](https://github.com/carmanspb/k2-unlocked-config).
-OS builds, interfaces, cameras and distribution updates belong to their
-respective K2 Unlocked components.
 
 See the [project structure](https://github.com/carmanspb/k2-unlocked/blob/main/docs/development/repository-layout.md)
 for component responsibilities.
 
 ## Sources and attribution
 
-Development draws on:
+Implementation combines improvements I did for my own printer and some cherry-picked implementations from :
 
 - **[Klipper](https://github.com/Klipper3d/klipper)** — the upstream foundation,
   created by Kevin O’Connor and maintained by its contributors.
@@ -46,17 +43,11 @@ local adaptations are documented in [K2 adaptation](docs/K2-adaptation/README.md
 Referencing an implementation does not mean that all of its features have
 been incorporated or validated here.
 
-## Development status
-
-K2 support is under development. This repository does not yet provide a
-complete, hardware-qualified K2 implementation.
-
-## Relationship to K2 Unlocked
-
-This repository supplies the Klipper component. The main
-[K2 Unlocked repository](https://github.com/carmanspb/k2-unlocked) selects
-compatible component versions and owns distribution assembly, installation,
-updates and recovery.
+## Affiliation
+K2 Unlocked  is an independent open-source project for Creality K2 printers.
+Creality has no affiliation with K2 Unlocked and does not endorse it.
+K2 Unlocked does not bundle proprietary Creality code, scripts, or binaries.
+The printer's controllers and MCUs continue to run the Creality firmware already installed on them.
 
 ## License
 
