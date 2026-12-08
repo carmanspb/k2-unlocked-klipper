@@ -8,12 +8,12 @@ The repository owner reviews and applies the rulesets after the workflows are av
    A same-repository `develop` promotion must pass. A different source branch must fail.
 3. In **Settings → Rules → Rulesets**, import the three JSON files under `.github/rulesets/` whose names start with `k2-`.
    Review overlapping rulesets and preserve existing owner access restrictions and upstream branch protections.
-4. Confirm the owner is the sole repository administrator and disable auto-merge.
+4. Set the default branch to `main`, confirm the owner is the sole repository administrator, and disable auto-merge.
 5. Verify that `develop` accepts feature PRs and `main` accepts merge-commit promotions from `develop`.
    Confirm both branches reject direct pushes, force pushes, and deletion.
 
 The owner access ruleset reserves branch updates for administrators. The separate
-PR and required-check rulesets apply to administrators as well.
+PR and required-check rulesets allow administrator bypass through a pull request only.
 Upstream branches such as `master` retain their existing synchronization procedure.
 
 Use [component candidate preparation](component-candidates.md) to select the

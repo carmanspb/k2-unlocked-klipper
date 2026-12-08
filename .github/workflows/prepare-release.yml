@@ -1,11 +1,11 @@
-name: Prepare component candidate
-run-name: Prepare ${{ inputs.channel }} component candidate ${{ inputs.request_id }}
+name: 01 Prepare release assets
+run-name: Prepare Klipper ${{ github.ref_name == 'main' && 'stable' || inputs.channel }} ${{ inputs.request_id }}
 
 on:
   workflow_dispatch:
     inputs:
       channel:
-        description: Release channel
+        description: Alpha or beta on develop; main always prepares stable
         type: choice
         options: [alpha, beta, stable]
         default: alpha
@@ -23,7 +23,7 @@ on:
         default: ''
 
 concurrency:
-  group: component-candidate-${{ github.ref }}-${{ inputs.channel }}
+  group: component-candidate-${{ github.repository }}
   cancel-in-progress: false
 
 permissions:
@@ -34,9 +34,9 @@ permissions:
 jobs:
   prepare:
     name: Prepare verified component candidate
-    uses: carmanspb/k2-unlocked-package-feed/.github/workflows/prepare-component-candidate.yml@075ce72ccf633a90bb31519e4a5ac5bff239a8d7
+    uses: carmanspb/k2-unlocked-package-feed/.github/workflows/prepare-component-candidate.yml@151a759d84c51aebed6163321d4bc558fa82abc0
     with:
-      channel: ${{ inputs.channel }}
+      channel: ${{ github.ref_name == 'main' && 'stable' || inputs.channel }}
       force-rebuild: ${{ inputs.force-rebuild }}
       initial-version: ${{ inputs.initial-version || vars.K2_INITIAL_VERSION }}
       request_id: ${{ inputs.request_id }}

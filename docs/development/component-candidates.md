@@ -1,13 +1,14 @@
 # Prepare a component candidate
 
-Use **Prepare component candidate** (`prepare-release.yml`) to prepare this
-component for Package Feed without creating a metadata PR, tag, or release.
+Use **01 Prepare release assets** (`prepare-release.yml`) to prepare this
+component for Package Feed without creating a metadata PR or Git tag.
+New versions are saved automatically as draft releases.
 The coordinated release workflow can dispatch the same preparation automatically.
 
 1. Select `develop` for an alpha or beta candidate, or `main` for stable.
-2. Select the release channel. Leave **force-rebuild** disabled to reuse verified
+2. On develop, select alpha or beta. Main always prepares stable. Leave **force-rebuild** disabled to reuse verified
    payloads with matching source, build recipe, architecture, and version.
-3. Run the workflow and confirm that **Prepare component payload** succeeds.
+3. Run the workflow. Confirm the version in the job name and the resulting draft.
 4. Pass its `component-candidate` artifact to the coordinated dependency review
    and APK preparation flow. Review the resolved dependency map before APK builds.
 
@@ -25,7 +26,9 @@ workflow summary and manifest identify whether a new release is required.
 The candidate contains payload archives, `component-manifest.json`, centralized
 `release-metadata.json`, and categorized `release-notes.md`. Checksums and original
 build provenance remain attached to reused bytes. The workflow uploads candidate
-artifacts for 30 days; approved release assets provide durable storage separately.
+artifacts for 30 days and preserves new release assets in a durable draft.
+A rerun with unchanged inputs reuses the verified draft without bumping its version.
+Release notes are categorized by Conventional Commit headers, not labels.
 
 If an unchanged version has no surviving verified payload, preparation fails.
 A forced recovery rebuild must match the previously recorded payload checksum.
@@ -33,7 +36,7 @@ Prepare source or packaging fixes through a feature PR when the bytes differ.
 
 The [coordinated K2 Unlocked release workflow](https://github.com/carmanspb/k2-unlocked/actions/workflows/prepare-selected-release.yml)
 publishes verified artifacts after dependency approval and integration
-validation. To rebuild for troubleshooting, run **Prepare component candidate**
+validation. To rebuild for troubleshooting, run **01 Prepare release assets**
 with **force-rebuild**. GitHub Pages publication remains a separate manual action.
 
 ## K2 and upstream tags

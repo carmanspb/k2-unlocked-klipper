@@ -10,10 +10,17 @@ inputs:
 runs:
   using: composite
   steps:
-  - name: Download pinned ARM musl toolchain
+  - name: Restore pinned ARM musl toolchain archive
+    uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    with:
+      path: toolchain.tar.xz
+      key: klipper-armv7-musl-2024.05-1-5b34157a4c9f53064002f12f57c42836cd551c591a4be6a99b3ee201add506aa
+  - name: Download and verify pinned ARM musl toolchain
     run: |
       toolchain=armv7-eabihf--musl--stable-2024.05-1
-      curl --fail --location --retry 3 "https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/$toolchain.tar.xz" -o toolchain.tar.xz
+      if [ ! -f toolchain.tar.xz ]; then
+        curl --fail --location --retry 3 "https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/$toolchain.tar.xz" -o toolchain.tar.xz
+      fi
       echo '5b34157a4c9f53064002f12f57c42836cd551c591a4be6a99b3ee201add506aa  toolchain.tar.xz' | sha256sum --check
       mkdir -p toolchain
       tar -xf toolchain.tar.xz -C toolchain --strip-components=1
