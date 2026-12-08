@@ -1,26 +1,44 @@
-name: Prepare release metadata
+name: 01 Prepare release assets
+run-name: Prepare Klipper ${{ github.ref_name == 'main' && 'stable' || inputs.channel }} ${{ inputs.request_id }}
 
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: Release tag (vX.Y.Z)
+      channel:
+        description: Alpha or beta on develop; main always prepares stable
+        type: choice
+        options: [alpha, beta, stable]
+        default: alpha
+      force-rebuild:
+        description: Rebuild instead of reusing verified payloads
+        type: boolean
+        default: false
+      initial-version:
+        description: Owner-selected initial version (one-time migration override)
         type: string
-        required: true
-      starting-tag:
-        description: Override previous stable release tag (optional)
+        default: ''
+      request_id:
+        description: Optional orchestration trace identifier
         type: string
         default: ''
 
-permissions: {}
+concurrency:
+  group: component-candidate-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: read
+  actions: read
 
 jobs:
   prepare:
-    permissions:
-      contents: write
-      pull-requests: write
-    uses: carmanspb/k2-unlocked-package-feed/.github/workflows/prepare-component-release.yml@main
+    name: Prepare verified component candidate
+    uses: carmanspb/k2-unlocked-package-feed/.github/workflows/prepare-component-candidate.yml@2da93e4df60cecc0237f8cf1c88c7690953da362
     with:
-      version: ${{ inputs.version }}
-      starting-tag: ${{ inputs.starting-tag }}
-      base-branch: master
+      channel: ${{ github.ref_name == 'main' && 'stable' || inputs.channel }}
+      force-rebuild: ${{ inputs.force-rebuild }}
+      initial-version: ${{ inputs.initial-version || vars.K2_INITIAL_VERSION }}
+      request_id: ${{ inputs.request_id }}
+      package: k2-unlocked-klipper
+      architecture: armv7
