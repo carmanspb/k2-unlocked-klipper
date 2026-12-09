@@ -30,6 +30,7 @@ jobs:
         uses: carmanspb/k2-unlocked-package-feed/.github/actions/build-changes@5c0e696a7b6a7e9cf4770080d47a234e6af5cade
         with:
           ignored-paths: |
+            release-metadata.json
             .github/workflows/*
             .github/rulesets/*
             .github/release.yml
