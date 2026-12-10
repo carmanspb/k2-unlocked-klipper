@@ -342,8 +342,9 @@ class ConfigAutoSave:
                     msg = ("SAVE_CONFIG section '%s' option '%s' conflicts "
                            "with included value" % (section, option))
                     raise self.printer.command_error(msg)
-    cmd_SAVE_CONFIG_help = "Overwrite config file and restart"
+    cmd_SAVE_CONFIG_help = "Overwrite config file (RESTART=0 skips restart)"
     def cmd_SAVE_CONFIG(self, gcmd):
+        restart = gcmd.get_int('RESTART', 1, minval=0, maxval=1)
         if not self.fileconfig.sections():
             return
         # Create string containing autosave data
@@ -398,9 +399,9 @@ class ConfigAutoSave:
             msg = "Unable to write config file during SAVE_CONFIG"
             logging.exception(msg)
             raise gcmd.error(msg)
-        # Request a restart
-        gcode = self.printer.lookup_object('gcode')
-        gcode.request_restart('restart')
+        if restart:
+            gcode = self.printer.lookup_object('gcode')
+            gcode.request_restart('restart')
 
 
 ######################################################################
