@@ -15,29 +15,33 @@ from configfile import ConfigAutoSave
 class SaveConfigRestartTest(unittest.TestCase):
     def test_restart_option(self):
         for restart in (0, 1):
-            with self.subTest(restart=restart), tempfile.TemporaryDirectory() as tmp:
-                config_path = Path(tmp) / 'printer.cfg'
-                config_path.write_text('[box]\ncut_pos_x: -5\n')
-                gcode = mock.Mock()
-                printer = mock.Mock()
-                printer.lookup_object.return_value = gcode
-                printer.get_start_args.return_value = {
-                    'config_file': str(config_path)}
-                autosave = ConfigAutoSave(printer)
-                autosave.fileconfig = configparser.RawConfigParser()
-                autosave.set('box', 'cut_pos_x', '-6.0000')
-                gcmd = mock.Mock()
-                gcmd.get_int.return_value = restart
+            with self.subTest(restart=restart):
+                self.check_save_config(restart)
 
-                autosave.cmd_SAVE_CONFIG(gcmd)
+    def check_save_config(self, restart):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / 'printer.cfg'
+            config_path.write_text('[box]\ncut_pos_x: -5\n')
+            gcode = mock.Mock()
+            printer = mock.Mock()
+            printer.lookup_object.return_value = gcode
+            printer.get_start_args.return_value = {
+                'config_file': str(config_path)}
+            autosave = ConfigAutoSave(printer)
+            autosave.fileconfig = configparser.RawConfigParser()
+            autosave.set('box', 'cut_pos_x', '-6.0000')
+            gcmd = mock.Mock()
+            gcmd.get_int.return_value = restart
 
-                gcmd.get_int.assert_called_once_with(
-                    'RESTART', 1, minval=0, maxval=1)
-                self.assertIn('cut_pos_x = -6.0000', config_path.read_text())
-                if restart:
-                    gcode.request_restart.assert_called_once_with('restart')
-                else:
-                    gcode.request_restart.assert_not_called()
+            autosave.cmd_SAVE_CONFIG(gcmd)
+
+            gcmd.get_int.assert_called_once_with(
+                'RESTART', 1, minval=0, maxval=1)
+            self.assertIn('cut_pos_x = -6.0000', config_path.read_text())
+            if restart:
+                gcode.request_restart.assert_called_once_with('restart')
+            else:
+                gcode.request_restart.assert_not_called()
 
 
 if __name__ == '__main__':
