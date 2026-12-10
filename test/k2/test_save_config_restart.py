@@ -42,6 +42,10 @@ class SaveConfigRestartTest(unittest.TestCase):
                 gcode.request_restart.assert_called_once_with('restart')
             else:
                 gcode.request_restart.assert_not_called()
+                self.assertFalse(autosave.save_config_pending)
+                self.assertEqual({}, autosave.status_save_pending)
+                self.assertTrue(autosave.fileconfig.has_option(
+                    'box', 'cut_pos_x'))
 
 
 if __name__ == '__main__':

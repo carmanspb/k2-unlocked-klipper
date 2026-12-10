@@ -402,6 +402,9 @@ class ConfigAutoSave:
         if restart:
             gcode = self.printer.lookup_object('gcode')
             gcode.request_restart('restart')
+        else:
+            self.status_save_pending = {}
+            self.save_config_pending = False
 
 
 ######################################################################
