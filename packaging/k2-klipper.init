@@ -14,7 +14,7 @@ description="K2 Unlocked Klipper host"
 
 klipper_python="/usr/lib/k2-unlocked/venvs/klipper/bin/python"
 klipper_entry="/usr/lib/k2-unlocked/klipper/klippy/klippy.py"
-: "${klipper_config:=$klipper_data/config/printer/klipper/printer.cfg}"
+: "${klipper_config:=$klipper_data/config/printer.cfg}"
 klipper_state_dir="$klipper_data/state"
 
 command="/usr/bin/taskset"
