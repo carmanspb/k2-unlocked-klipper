@@ -22,7 +22,7 @@ class BeltTensionTest(unittest.TestCase):
         self.bus = mock.Mock()
         printer.load_object = mock.Mock(return_value=self.bus)
         self.driver = belt.load_config(config_for(
-            printer, "k2_belt_tension", {"max_travel_mm": 4.25}))
+            printer, "k2_belt_tension", {"tensioner_max_travel_mm": 4.25}))
         self.command = mock.Mock()
         self.command.get.side_effect = lambda name, default: default
         self.command.error.side_effect = lambda message: RuntimeError(message)
@@ -32,10 +32,17 @@ class BeltTensionTest(unittest.TestCase):
         return bytes((0xf7, address)) + body + bytes((crc8(body),))
 
     def test_enabled_adjustment_requires_configured_travel(self):
-        with self.assertRaisesRegex(configparser.Error, "max_travel_mm"):
+        with self.assertRaisesRegex(
+                configparser.Error, "tensioner_max_travel_mm"):
             belt.load_config(config_for(
                 self.driver.printer, "k2_belt_tension",
                 {"enable_adjustment": True}))
+
+    def test_existing_printer_config_travel_still_loads(self):
+        driver = belt.load_config(config_for(
+            self.driver.printer, "k2_belt_tension",
+            {"enable_adjustment": True, "max_travel_mm": 5}))
+        self.assertEqual(driver.slider_max, 5000)
 
     def test_disabled_adjustment_allows_missing_travel(self):
         driver = belt.load_config(config_for(
@@ -63,6 +70,8 @@ class BeltTensionTest(unittest.TestCase):
         result = self.driver.get_status(0.)["belts"]
         self.assertEqual(result["X"]["tension"], 155.)
         self.assertEqual(result["Y"]["position"], 100)
+        self.assertIn("adc=-75000, calibration_adc=-150000/-50000",
+                      self.command.respond_info.call_args.args[0])
         self.assertEqual(
             {call.args[0][0] for call in
              self.bus.cmd_send_data_with_response.call_args_list},
@@ -83,6 +92,20 @@ class BeltTensionTest(unittest.TestCase):
             self.driver.cmd_status(self.command)
         self.bus.cmd_send_data_with_response.assert_called_once()
         self.assertEqual(self.driver.get_status(0.)["belts"], {})
+
+    def test_adjustment_does_not_require_confirm(self):
+        self.driver.adjustment_enabled = True
+        self.driver.print_stats.get_status.return_value = {"state": "standby"}
+        toolhead = self.driver.printer.objects["toolhead"] = mock.Mock()
+        toolhead.get_status.return_value = {"homed_axes": "xyz"}
+        toolhead.get_position.return_value = [175., 175., 5., 0.]
+        self.command.get_int.return_value = 0
+        self.command.get_float.return_value = 140.
+        self.driver._read = mock.Mock(return_value={"position": 100})
+        self.driver._measure = mock.Mock(return_value=None)
+        with self.assertRaisesRegex(RuntimeError, "calibration is missing"):
+            self.driver.cmd_adjust(self.command)
+        self.command.get_int.assert_not_called()
 
     def test_adjustment_disabled_before_sending_bus_requests(self):
         with self.assertRaisesRegex(RuntimeError, "needs printer"):
@@ -109,7 +132,7 @@ class BeltTensionTest(unittest.TestCase):
                     self.driver._run_adjustment(
                         self.command, toolhead, {"X": info}, target)
                 self.assertIn(
-                    "BELT_TENSION CONFIRM=1 AXES=X TARGET=150.125",
+                    "BELT_TENSION AXES=X TARGET=150.125",
                     str(raised.exception))
                 self.assertEqual(info["position"], endpoint)
                 calls = self.driver._request.call_args_list

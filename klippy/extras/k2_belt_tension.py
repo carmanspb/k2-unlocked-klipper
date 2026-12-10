@@ -50,13 +50,18 @@ class K2BeltTension:
         self.high = config.getfloat("calibration_high_tension", 160.,
                                     above=self.low)
         self.adjustment_enabled = config.getboolean("enable_adjustment", False)
-        travel_mm = config.getfloat(
+        legacy_travel = config.getfloat(
             "max_travel_mm", None, minval=1. / UNITS_PER_MM,
             maxval=(0xffffffff - 1) / UNITS_PER_MM)
+        travel_mm = config.getfloat(
+            "tensioner_max_travel_mm", legacy_travel,
+            minval=1. / UNITS_PER_MM,
+            maxval=(0xffffffff - 1) / UNITS_PER_MM)
         if travel_mm is None and self.adjustment_enabled:
-            raise config.error("Set max_travel_mm to enable belt adjustment")
+            raise config.error(
+                "Set tensioner_max_travel_mm to enable belt adjustment")
         if travel_mm is not None and not math.isfinite(travel_mm):
-            raise config.error("max_travel_mm must be finite")
+            raise config.error("tensioner_max_travel_mm must be finite")
         self.slider_max = (math.floor(travel_mm * UNITS_PER_MM)
                            if travel_mm is not None else None)
         self.print_stats = self.printer.load_object(config, "print_stats")
@@ -66,7 +71,7 @@ class K2BeltTension:
         gcode.register_command("BELT_TENSION_STATUS", self.cmd_status,
                                desc="Read K2 Plus belt tensioners")
         gcode.register_command("BELT_TENSION", self.cmd_adjust,
-                               desc="Adjust K2 Plus belts after confirmation")
+                               desc="Adjust K2 Plus belts")
 
     def get_status(self, eventtime):
         belts = {axis: dict(reading) for axis, reading in self.results.items()}
@@ -144,15 +149,17 @@ class K2BeltTension:
             tension = self._measure(axis, info)
             label = ("%.1f N" % tension if tension is not None
                      else "uncalibrated")
-            gcmd.respond_info("Belt %s: %s, slider=%s, firmware=%s" %
-                              (axis, label, info["position"], info["version"]))
+            low_adc, high_adc = info["calibration"]
+            gcmd.respond_info(
+                "Belt %s: %s, slider=%s, firmware=%s, adc=%s, "
+                "calibration_adc=%s/%s" %
+                (axis, label, info["position"], info["version"],
+                 self.results[axis]["adc"], low_adc, high_adc))
 
     def cmd_adjust(self, gcmd):
         if not self.adjustment_enabled:
             raise gcmd.error(
                 "Automatic belt adjustment needs printer qualification")
-        if gcmd.get_int("CONFIRM", 0) != 1:
-            raise gcmd.error("BELT_TENSION requires CONFIRM=1")
         target = gcmd.get_float("TARGET", self.target, minval=self.low,
                                 maxval=self.high)
         if not math.isfinite(target):
@@ -221,7 +228,7 @@ class K2BeltTension:
                 "Belt %s at the %.3f mm limit: %.1f N, %.1f N %s the "
                 "%.1f N target. Manually %s the %s belt with its rear "
                 "adjustment screw, then rerun:\n"
-                "BELT_TENSION CONFIRM=1 AXES=%s TARGET=%s\n%s"
+                "BELT_TENSION AXES=%s TARGET=%s\n%s"
                 % (axis, info["position"] / UNITS_PER_MM, tension, abs(error),
                    side, target, action, axis, axis, target, MANUAL_GUIDE))
         if errors:
@@ -284,7 +291,7 @@ class K2BeltTension:
                 "Contact Creality support to restore the slider reference "
                 "before retrying." % axis) from exc
         info["position"] += steps if tightening else -steps
-        self.reactor.pause(self.reactor.monotonic() + steps * .007 + .15)
+        self.reactor.pause(self.reactor.monotonic() + steps * .0135 + .15)
 
     def _save_position(self, gcmd, axis, info):
         position = info["position"]
