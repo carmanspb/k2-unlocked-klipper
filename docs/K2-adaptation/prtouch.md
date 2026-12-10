@@ -46,6 +46,9 @@ travel distance; they do not turn arbitrary errors into retries.
 
 `PRTOUCH_HOME` performs bounded multi-sample contact homing in a managed
 homing session, with optional configured thermal-expansion compensation.
+The K2 `G28 Z` sequence uses the probe for a single-contact home; it does not
+run `PRTOUCH_HOME`. Call `PRTOUCH_HOME` explicitly when a precise Z reference
+is needed, after any bed or nozzle preparation that could change that reference.
 Unknown Z requires bottom-switch alignment; it is never seeded from an assumed
 height. X/Y must already be homed. Failure invalidates the homing state and
 runs coordinated cleanup. Nozzle-contact coordinates, travel and temperatures
