@@ -64,7 +64,9 @@ class MotorCutCalibrationHelper:
             raise gcmd.error(f"CALIBRATE_CUT_POS failed: {exc}")
         saved_cut_pos_x = result["saved_cut_pos_x"]
         gcmd.respond_info(
-            "Cut calibration saved cut_pos_x=%.4f" % (saved_cut_pos_x,)
+            "Cut calibration saved cut_pos_x=%.4f with SAVE_CONFIG."
+            " The new position is active without a Klipper restart."
+            % (saved_cut_pos_x,)
         )
         return result
 
