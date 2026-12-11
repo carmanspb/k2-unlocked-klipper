@@ -141,6 +141,22 @@ class FramingTests(unittest.TestCase):
     def setUp(self):
         self.bus = transport.Serial_485_Wrapper(Config(Printer()))
 
+    def test_belt_request_waits_for_bus_silence(self):
+        self.bus._last_bus_activity = 1.
+        with mock.patch.object(transport.time, "monotonic",
+                               side_effect=[1., 1.01]):
+            with mock.patch.object(self.bus._stop_request_worker, "wait") as wait:
+                self.bus._wait_for_bus_idle(0x21)
+        wait.assert_called_once()
+        self.assertAlmostEqual(
+            wait.call_args.args[0], transport.BELT_BUS_IDLE)
+
+    def test_non_belt_request_skips_bus_silence(self):
+        self.bus._last_bus_activity = 1.
+        with mock.patch.object(self.bus._stop_request_worker, "wait") as wait:
+            self.bus._wait_for_bus_idle(0x81)
+        wait.assert_not_called()
+
     def test_captured_motor_frames(self):
         for mode, captured in (
                 (1, "f781040011011d"), (2, "f7810400110214")):

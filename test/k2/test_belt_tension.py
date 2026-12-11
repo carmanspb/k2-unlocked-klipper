@@ -206,3 +206,10 @@ class BeltTensionTest(unittest.TestCase):
         self.assertIn("X", self.driver.uncertain_axes)
         self.driver._request.assert_called_with(
             "X", belt.WRITE_FLASH, b"\x03" + belt.UNSET + b"12345678", 13)
+
+    def test_move_waits_for_controller_step_timer(self):
+        self.driver._request = mock.Mock(return_value=b"\x01" + (10).to_bytes(4, "big"))
+        info = {"position": 0}
+        self.driver._move_slider(self.command, "X", info, True, 10)
+        expected = 10 * belt.MOVE_SECONDS_PER_UNIT + .15
+        self.driver.reactor.pause.assert_called_once_with(expected)

@@ -21,6 +21,8 @@ UNSET = b"\xff" * 4
 UNITS_PER_MM = 1000
 MAX_STEP = 12
 MAX_ADJUSTMENTS = 200
+# The belt MCU's 10 kHz, 16-bit timer needs at least 0.0131072 s per unit.
+MOVE_SECONDS_PER_UNIT = 0.0135
 SETTLE_PASSES = 2
 MANUAL_GUIDE = (
     "Follow Creality's K2 Series Manual Tensioning guide for the K2 Plus, "
@@ -284,7 +286,8 @@ class K2BeltTension:
                 "Contact Creality support to restore the slider reference "
                 "before retrying." % axis) from exc
         info["position"] += steps if tightening else -steps
-        self.reactor.pause(self.reactor.monotonic() + steps * .007 + .15)
+        self.reactor.pause(
+            self.reactor.monotonic() + steps * MOVE_SECONDS_PER_UNIT + .15)
 
     def _save_position(self, gcmd, axis, info):
         position = info["position"]

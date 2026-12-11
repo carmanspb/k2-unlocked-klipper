@@ -20,6 +20,7 @@ import logging
 import math
 import re
 import struct
+import time
 from dataclasses import asdict, dataclass
 from extras import motion_limits, serial_485
 from functools import partial
@@ -275,13 +276,16 @@ FRAME_STATUS_KNOWN = (
 
 
 def decode_protection_payload(payload: bytes, status=0) -> dict:
-    if len(payload) < 8:
+    if len(payload) != 8:
         raise RuntimeError("Protection reply requires both 32-bit masks")
     flags = decode_frame_status(status)
     if flags["unknown"]:
         raise RuntimeError("Unknown motor protection status bits")
     error_code = int.from_bytes(payload[:4], "little")
     warning_code = int.from_bytes(payload[4:8], "little")
+    if (flags["faulted"] != bool(error_code)
+            or flags["warned"] != bool(warning_code)):
+        raise RuntimeError("Motor protection status does not match fault masks")
     has_error = bool(error_code or flags["faulted"])
     return {
         "error_code": error_code,
@@ -1254,13 +1258,15 @@ class MotorFirmwareClient:
         )
 
     def startup_probe_addr(
-        self, addr: int, timeout: float = MOTOR_COMMAND_TIMEOUT
+        self, addr: int, timeout: float = MOTOR_COMMAND_TIMEOUT,
+        attempts: int = DEFAULT_ATTEMPTS
     ) -> dict:
         result, frame = self._acked_command(
             addr,
             FUNC_READ_ADDR,
             b"\x02",
             timeout=timeout,
+            attempts=attempts,
             label="startup_probe",
         )
         frame, public = self._validated_frame_result(
@@ -2567,6 +2573,13 @@ class MotorAxisController:
             )
         return results
 
+    def serial_target_addrs(self):
+        return sorted(target.addr for target in self._serial_targets.values())
+
+    def poll_serial_addr(self, addr, timeout):
+        return self.serial_client.startup_probe_addr(
+            addr, timeout=timeout, attempts=1)
+
     def read_extruder_addr(
         self, timeout: float = MOTOR_COMMAND_TIMEOUT
     ) -> dict:
@@ -3077,6 +3090,8 @@ def _klog(msg, *args, level=logging.info):
 
 DEFAULT_REGISTRY_PATH = Path(__file__).parent / "motor_map.json"
 STARTUP_AUTO_RETRY_DELAY = 2.0
+STARTUP_DISCOVERY_WINDOW = 10.0
+STARTUP_DISCOVERY_PROBE_TIMEOUT = 0.1
 STARTUP_AUTO_RETRY_LIMIT = 3
 PROTECTION_QUERY_DATA = 11
 STALL_EVENT_MIN_INTERVAL = 0.100
@@ -3940,12 +3955,36 @@ class MotorControl(MotorControlDebugSurfaceMixin):
     def _startup_discover_serial_targets(self):
         self._require_service_idle()
         self._invalidate_axes_homing(self.kinematic_axes, strict=True)
+        start = time.monotonic()
+        deadline = start + STARTUP_DISCOVERY_WINDOW
+        result = {}
+        errors = {}
+        passes = 0
         try:
             self.pin_manager.set_motor_pin_dir()
-            prepared = self.axes.prepare_serial_bus()
-            result = self.axes.probe_serial_axes(timeout=MOTOR_COMMAND_TIMEOUT)
+            with self.transport.priority():
+                while True:
+                    passes += 1
+                    prepared = self.axes.prepare_serial_bus()
+                    for addr in self.axes.serial_target_addrs():
+                        key = f"0x{addr:02X}"
+                        if key in result:
+                            continue
+                        try:
+                            result[key] = self.axes.poll_serial_addr(
+                                addr, timeout=STARTUP_DISCOVERY_PROBE_TIMEOUT)
+                            errors.pop(key, None)
+                        except RuntimeError as exc:
+                            errors[key] = exc
+                    if not errors or time.monotonic() >= deadline:
+                        break
         finally:
             self.pin_manager.set_motor_pin_normal()
+        _klog("serial discovery: %d/%d motor(s) in %.2fs, %d pass(es)",
+              len(result), len(result) + len(errors),
+              time.monotonic() - start, passes)
+        if errors:
+            raise errors[min(errors)]
         faulted = sorted(
             addr for addr, detail in result.items() if detail.get("faulted")
         )
@@ -4475,11 +4514,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self, axes=None, data: int = 5, timeout: float = MOTOR_NO_ACK_TIMEOUT
     ):
         axes = self.managed_axes if axes is None else tuple(axes)
-        result = self.axes.clear_fault_latches(
-            axes, data=data, timeout=timeout
-        )
-        self._clear_fault_state(tuple(result.keys()))
-        return result
+        # A clear command has no acknowledgement. Refresh cache on next query.
+        return self.axes.clear_fault_latches(axes, data=data, timeout=timeout)
 
     def recover_faults_for_homing_start(
         self,
@@ -4769,20 +4805,26 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                 axes,
                 level=logging.exception,
             )
+        protection = None
+        recheck_error = None
+        if axes and not clear_failed:
+            try:
+                protection = self.query_protection_status(
+                    axes=axes, data=PROTECTION_QUERY_DATA,
+                    timeout=MOTOR_COMMAND_TIMEOUT)
+            except Exception as exc:
+                recheck_error = exc
+                if not startup_fault:
+                    _klog("fault cleanup recheck failed axes=%s: %r",
+                          axes, exc, level=logging.warning)
         if startup_fault:
             axes_label = self._format_fault_axes(axes)
             if axes and not clear_failed:
-                try:
-                    protection = self.query_protection_status(
-                        axes=axes,
-                        data=PROTECTION_QUERY_DATA,
-                        timeout=MOTOR_COMMAND_TIMEOUT,
-                    )
-                except Exception as exc:
+                if recheck_error is not None:
                     startup_result_ok = False
                     startup_result_msg = (
                         "motor control startup deferred clear could not be"
-                        f" verified axes={axes_label}: {exc!r} | proceeding"
+                        f" verified axes={axes_label}: {recheck_error!r} | proceeding"
                     )
                 else:
                     persistent = {
