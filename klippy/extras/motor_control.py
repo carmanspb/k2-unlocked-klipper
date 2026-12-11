@@ -4824,7 +4824,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                     startup_result_ok = False
                     startup_result_msg = (
                         "motor control startup deferred clear could not be"
-                        f" verified axes={axes_label}: {recheck_error!r} | proceeding"
+                        f" verified axes={axes_label}: {recheck_error!r}"
+                        " | proceeding"
                     )
                 else:
                     persistent = {

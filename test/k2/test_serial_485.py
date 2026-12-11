@@ -145,7 +145,8 @@ class FramingTests(unittest.TestCase):
         self.bus._last_bus_activity = 1.
         with mock.patch.object(transport.time, "monotonic",
                                side_effect=[1., 1.01]):
-            with mock.patch.object(self.bus._stop_request_worker, "wait") as wait:
+            with mock.patch.object(self.bus._stop_request_worker,
+                                   "wait") as wait:
                 self.bus._wait_for_bus_idle(0x21)
         wait.assert_called_once()
         self.assertAlmostEqual(

@@ -845,7 +845,8 @@ class Serial_485_Wrapper:
         if addr not in BELT_ADDRS:
             return
         while not self._stop_request_worker.is_set():
-            remaining = self._last_bus_activity + BELT_BUS_IDLE - time.monotonic()
+            remaining = (self._last_bus_activity + BELT_BUS_IDLE
+                         - time.monotonic())
             if remaining <= 0.0:
                 return
             self._stop_request_worker.wait(remaining)
