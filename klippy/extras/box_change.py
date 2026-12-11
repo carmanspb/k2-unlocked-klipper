@@ -1650,6 +1650,12 @@ class BoxChangeEngine:
             # wait, so the last snap's fan runs straight into a cooldown.
             with ExitStack() as purge_fan:
                 purging = self._will_purge(request, source, target)
+                purge_temperature = None
+                if purging:
+                    purge_temperature = prepared_temperature
+                    if purge_temperature is None:
+                        purge_temperature = self._purge_temperature(
+                            source, target)
                 prepared = False
                 if purging or not request.print_context:
                     prepared = self._prepare_filament(
@@ -1664,15 +1670,12 @@ class BoxChangeEngine:
                 request.flush_done = True
                 if request.print_context:
                     request.final_prime_pending = not purging or (
-                        self._purge_temperature(source, target)
-                        > self._effective_temp(target) + 5.0)
+                        purge_temperature > self._effective_temp(target) + 5.0)
                     request.last_step = "final_temperature"
                     self._wait_for_final_temperature(
                         gcmd, target, fault_generation, request,
                         purge_fan=purge_fan,
-                        purge_temperature=(
-                            self._purge_temperature(source, target)
-                            if purging else None),
+                        purge_temperature=purge_temperature,
                         prime=not purging,
                     )
                     self.prepared_epoch = self._print_epoch()

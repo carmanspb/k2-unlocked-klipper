@@ -81,6 +81,45 @@ class ServiceMotionTests(unittest.TestCase):
         request = SimpleNamespace(chute_flush_volume=0.)
         self.assertEqual(engine._flush_temperature(0, 1, request), 210.)
 
+    def test_purge_temperature_survives_hotend_record_update(self):
+        from extras.box_change import BoxChangeEngine, ChangeRequest
+
+        engine = BoxChangeEngine.__new__(BoxChangeEngine)
+        recorded = {'temperature': 240.}
+        engine.box = mock.Mock()
+        engine.box.is_valid_slot.return_value = True
+        engine.box.is_physical_slot.return_value = True
+        engine.box.hotend_feed_pending.return_value = False
+        engine.box.hotend_filament.side_effect = lambda: recorded
+        engine._effective_temp = lambda slot, source=False: 210.
+        engine._purge_plan = lambda *args: (20., 'change')
+        engine._target_ready = lambda *args: True
+        engine._same_slot_material_changed = lambda *args: True
+        engine._print_needs_prime = lambda: False
+        engine._check_abort = mock.Mock()
+        engine._capture_service_origin = mock.Mock()
+        engine._commit_loaded_slot = mock.Mock()
+        engine._op_step = mock.Mock()
+        engine._info = mock.Mock()
+        engine._slot_label = lambda *args: 'slot'
+        engine._print_epoch = lambda: 1.
+        engine.mapping_filename = None
+        engine.prepared_epoch = None
+
+        def prepare(*args, **kwargs):
+            recorded['temperature'] = 210.
+            return True
+
+        engine._prepare_filament = prepare
+        engine._wait_for_final_temperature = mock.Mock()
+        request = ChangeRequest(0, 0, True, True)
+        live = SimpleNamespace(loaded_slot=0)
+        engine._execute(None, request, live, 0, False)
+        self.assertEqual(
+            engine._wait_for_final_temperature.call_args.kwargs[
+                'purge_temperature'], 240.)
+        self.assertTrue(request.final_prime_pending)
+
     def test_restore_failure_turns_success_into_shutdown_and_error(self):
         with self.assertRaisesRegex(RuntimeError, 'state restore failed'):
             with saved_motion(self.printer, self.printer.gcode, 'test_service'):
