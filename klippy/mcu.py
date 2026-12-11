@@ -833,6 +833,13 @@ class MCUConnectHelper:
             "MCU shutdown", {"reason": msg, "mcu": self._name,
                              "event_type": event_type,
                              "shutdown_clock": shutdown_clock})
+    def _handle_creality_fakeshutdown(self, params):
+        # Stock K2 firmware reports ADC faults without stopping the MCU.
+        if self._is_shutdown:
+            return
+        self._handle_shutdown(dict(params, static_string_id="ADC out of range"))
+        self._reactor.register_async_callback(
+            lambda eventtime: self._shutdown(force=True))
     def _handle_starting(self, params):
         if not self._is_shutdown:
             self._printer.invoke_async_shutdown("MCU '%s' spontaneous restart"
@@ -891,6 +898,8 @@ class MCUConnectHelper:
         self._emergency_stop_cmd = self._mcu.lookup_command("emergency_stop")
         self._serial.register_response(self._handle_shutdown, 'shutdown')
         self._serial.register_response(self._handle_shutdown, 'is_shutdown')
+        self._serial.register_response(self._handle_creality_fakeshutdown,
+                                       'fakeshutdown')
         self._serial.register_response(self._handle_starting, 'starting')
     def _analyze_shutdown(self, msg, details):
         if self._mcu.is_fileoutput():
