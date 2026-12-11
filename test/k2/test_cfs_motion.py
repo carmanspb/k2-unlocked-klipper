@@ -4,6 +4,8 @@
 from pathlib import Path
 import sys
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'klippy'))
 from extras.motion_limits import saved_motion
@@ -22,6 +24,62 @@ class ServiceMotionTests(unittest.TestCase):
                 raise RuntimeError('state restore failed')
 
         self.printer.gcode.run_script_from_command.side_effect = command
+
+    def test_print_prime_follows_final_temperature_wait(self):
+        from extras.box_change import BoxChangeEngine
+
+        engine = BoxChangeEngine.__new__(BoxChangeEngine)
+        events = []
+        engine._effective_temp = lambda slot: 210.
+        engine._op_step = mock.Mock()
+        engine._move_to_wastebin = lambda request: events.append('wastebin')
+        engine._wait_for_temperature_target = (
+            lambda *args, **kwargs: events.append('settle'))
+        engine._prepare_filament = (
+            lambda *args, **kwargs: events.append('prime') or True)
+        engine._check_abort = mock.Mock()
+        request = SimpleNamespace(settled_temperature=None,
+                                  prepared_filament=False)
+        engine._wait_for_final_temperature(None, 0, 0, request, prime=True)
+        self.assertEqual(events, ['wastebin', 'settle', 'prime'])
+        self.assertTrue(request.prepared_filament)
+
+    def test_hot_purge_reprime_follows_cooling(self):
+        from extras.box_change import BoxChangeEngine
+
+        engine = BoxChangeEngine.__new__(BoxChangeEngine)
+        events = []
+        engine._effective_temp = lambda slot: 210.
+        engine._op_step = mock.Mock()
+        engine._move_to_wastebin = mock.Mock()
+        engine._wait_for_temperature_target = (
+            lambda *args, **kwargs: events.append('settle'))
+        engine._prepare_filament = (
+            lambda *args, **kwargs: events.append('prime') or True)
+        engine._check_abort = mock.Mock()
+        request = SimpleNamespace(settled_temperature=None,
+                                  prepared_filament=False)
+        engine._wait_for_final_temperature(
+            None, 0, 0, request, purge_temperature=230.)
+        self.assertEqual(events, ['settle', 'prime'])
+        engine._prepare_filament = mock.Mock()
+        engine._start_heat = mock.Mock()
+        engine._wait_for_temperature = mock.Mock()
+        engine._wait_for_final_temperature(
+            None, 0, 0, request, purge_temperature=213.)
+        engine._prepare_filament.assert_not_called()
+
+    def test_zero_chute_flush_uses_target_temperature(self):
+        from extras.box_change import BoxChangeEngine
+
+        engine = BoxChangeEngine.__new__(BoxChangeEngine)
+        engine._effective_temp = lambda slot: {0: 240., 1: 210.}[slot]
+        engine._purge_plan = lambda *args: (100., 'fallback')
+        engine.box = SimpleNamespace(
+            is_valid_slot=lambda slot: slot in (0, 1),
+            hotend_filament=lambda: None)
+        request = SimpleNamespace(chute_flush_volume=0.)
+        self.assertEqual(engine._flush_temperature(0, 1, request), 210.)
 
     def test_restore_failure_turns_success_into_shutdown_and_error(self):
         with self.assertRaisesRegex(RuntimeError, 'state restore failed'):
