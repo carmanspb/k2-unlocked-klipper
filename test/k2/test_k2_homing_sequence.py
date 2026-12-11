@@ -77,14 +77,15 @@ class K2HomingTest(unittest.TestCase):
         self.home()
         self.assertEqual(self.moves, [
             "Y", (None, 4., None), "X", (340., None, None),
-            (175., 175., None), "Z", (None, None, 5.), (None, None, 5.)])
+            (175., 175., None), "Z", (None, None, 5.)])
+        self.probe.cmd_PRTOUCH_HOME.assert_not_called()
 
     def test_bare_g28_homes_missing_axes_and_uses_nozzle_probe(self):
         self.homed = "xy"
         self.home()
         self.assertEqual(self.moves, [
-            (175., 175., None), "Z", (None, None, 5.), (None, None, 5.)])
-        self.probe.cmd_PRTOUCH_HOME.assert_called_once_with({})
+            (175., 175., None), "Z", (None, None, 5.)])
+        self.probe.cmd_PRTOUCH_HOME.assert_not_called()
         self.moves.clear()
         self.home()
         self.assertEqual(self.moves, [])

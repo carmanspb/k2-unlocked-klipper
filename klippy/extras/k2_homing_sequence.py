@@ -96,11 +96,6 @@ class K2Homing:
             self._home_axis("z")
             self._move(toolhead, zone, [None, None, clearance],
                        self.z_service_speed)
-            if probe.register_as_probe:
-                probe.cmd_PRTOUCH_HOME(self.gcode.create_gcode_command(
-                    "PRTOUCH_HOME", "PRTOUCH_HOME", {}))
-                self._move(toolhead, zone, [None, None, clearance],
-                           self.z_service_speed)
 
     def _home_axis(self, axis):
         self.homing._check_homing_cancelled()
