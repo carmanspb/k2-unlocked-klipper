@@ -1,0 +1,20 @@
+name: PR metadata
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+
+permissions:
+  pull-requests: read
+  statuses: write
+
+concurrency:
+  group: pr-metadata-${{ github.event.number }}
+  cancel-in-progress: true
+
+jobs:
+  metadata:
+    name: Validate PR metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: carmanspb/k2-unlocked-package-feed/.github/actions/pr-metadata@d08e27dea6052a21ac6f451f65624aa745e9ce87
