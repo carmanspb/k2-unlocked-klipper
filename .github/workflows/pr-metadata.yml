@@ -17,4 +17,4 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: carmanspb/k2-unlocked-package-feed/.github/actions/pr-metadata@d08e27dea6052a21ac6f451f65624aa745e9ce87
+      - uses: carmanspb/k2-unlocked-package-feed/.github/actions/pr-metadata@main
