@@ -16,6 +16,9 @@ from contextlib import contextmanager
 PACK_HEAD = 0xF7
 PACK_LEN_MIN = 3          # header/status + func + trailing wire crc
 PACK_LEN_MAX = 255
+BELT_ADDRS = (0x21, 0x22)
+# Belt MCUs delimit frames after 6 ms of bus silence.
+BELT_BUS_IDLE = 0.008
 
 
 def _klog(msg, *args, **kwargs):
@@ -239,6 +242,7 @@ class Serial_485_Wrapper:
         self._rx_cond = threading.Condition()
         self._rx_frames = deque()
         self._rx_buffer = bytearray()
+        self._last_bus_activity = 0.0
         self._rx_partial_since = None
         self._connected = False
         self._accept_requests = False
@@ -356,6 +360,7 @@ class Serial_485_Wrapper:
 
             self._serial = dev
             self._rx_buffer = bytearray()
+            self._last_bus_activity = time.monotonic()
             self._rx_partial_since = None
             with self._rx_cond:
                 self._rx_frames.clear()
@@ -487,6 +492,8 @@ class Serial_485_Wrapper:
                     self._disconnect("reader_error")
                     break
 
+                if data:
+                    self._last_bus_activity = time.monotonic()
                 self._stats["rx_bytes"] += len(data)
                 # Empty reads also advance incomplete-frame expiration.
                 self._feed_rx(data)
@@ -807,6 +814,7 @@ class Serial_485_Wrapper:
         for attempt in range(1, pending.attempts + 1):
             with self._tx_lock:
                 self._ensure_connected()
+                self._wait_for_bus_idle(request["addr"])
                 self._clear_pending_frames()
                 try:
                     self._write_frame(request["wire"])
@@ -833,6 +841,16 @@ class Serial_485_Wrapper:
 
         pending.response = None
 
+    def _wait_for_bus_idle(self, addr):
+        if addr not in BELT_ADDRS:
+            return
+        while not self._stop_request_worker.is_set():
+            remaining = (self._last_bus_activity + BELT_BUS_IDLE
+                         - time.monotonic())
+            if remaining <= 0.0:
+                return
+            self._stop_request_worker.wait(remaining)
+
     def _write_frame(self, wire_frame):
         serial_dev = self._serial
         if serial_dev is None:
@@ -840,6 +858,7 @@ class Serial_485_Wrapper:
         if serial_dev.write(wire_frame) != len(wire_frame):
             raise RuntimeError("serial485 incomplete frame write")
         serial_dev.flush()
+        self._last_bus_activity = time.monotonic()
         self._stats["tx_frames"] += 1
         self._stats["tx_bytes"] += len(wire_frame)
 

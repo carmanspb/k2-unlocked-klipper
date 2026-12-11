@@ -72,6 +72,11 @@ state from every known online controller; absent or wire-error state is
 published as unverified and cannot confirm unload. Extruder retraction, cutting, hotend
 feed, purge and final-temperature handling are coordinated by the change
 executor, with checkpoints retained for retry and paused-print recovery.
+For a print change without a transition purge, the 15 mm prime runs after the
+nozzle reaches the target filament temperature. A hotter transition purge is
+followed by a prime at print temperature after cooling. The final snap retract
+is restored when motion returns to the print; a paused print restores it after
+`RESUME_BASE`.
 
 A likely clog during printing pauses the print and blocks ordinary resume
 until recovery is addressed. Ambiguous simultaneous hub paths publish a
