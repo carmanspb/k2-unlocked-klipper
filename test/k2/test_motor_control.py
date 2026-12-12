@@ -251,11 +251,10 @@ class ProtocolTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "both 32-bit"):
                     motor.decode_protection_payload(b"\x00" * size)
 
-    def test_error_status_is_not_healthy_with_zero_masks(self):
-        detail = motor.decode_protection_payload(
-            b"\x00" * 8, motor.FRAME_STATUS_ERROR)
-        self.assertTrue(detail["has_error"])
-        self.assertTrue(detail["active"])
+    def test_error_status_with_zero_masks_is_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "does not match"):
+            motor.decode_protection_payload(
+                b"\x00" * 8, motor.FRAME_STATUS_ERROR)
 
     def test_unknown_protection_status_is_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "Unknown motor"):
@@ -363,11 +362,28 @@ class HostTests(unittest.TestCase):
                 written = manager.outputs[option].set_digital.call_args.args[1]
                 self.assertEqual(written, level ^ manager._inverted[option])
 
+    def test_discovery_retries_a_late_motor(self):
+        original = self.control.axes.poll_serial_addr
+        attempts = []
+
+        def poll(addr, timeout):
+            attempts.append(addr)
+            if addr == 0x83 and attempts.count(addr) == 1:
+                raise RuntimeError("motor still booting")
+            return original(addr, timeout)
+
+        with mock.patch.object(self.control.axes, "poll_serial_addr",
+                               side_effect=poll):
+            result = self.control._startup_discover_serial_targets()
+        self.assertIn("0x83", result["targets"])
+        self.assertEqual(attempts.count(0x83), 2)
+
     def test_missing_motor_never_reaches_ready(self):
         self.printer.firmware.missing.add(0x83)
         self.control.auto_retry = False
         self.control._handle_serial485_ready()
-        self.control._startup_handler(self.printer.reactor.monotonic())
+        with mock.patch.object(motor, "STARTUP_DISCOVERY_WINDOW", .01):
+            self.control._startup_handler(self.printer.reactor.monotonic())
         self.assertFalse(self.control.is_ready)
         self.assertIn("startup failed", self.control.get_homing_fault_blocker())
 
