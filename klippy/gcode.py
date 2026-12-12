@@ -6,7 +6,7 @@
 import os, re, logging, collections, shlex, operator
 
 # Only plain, uppercase moves take this path; all other syntax uses the
-# general parser. Adapted from Jacob10383/kalico c92284b8001f5cb221135c72f81ecb1ec652668c.
+# general parser. Adapted from Jacob10383/kalico c92284b.
 _FAST_MOVE_MATCH = re.compile(
     r'G[01](?: +[XYZEF][-+0-9.]+)* *', re.ASCII).fullmatch
 

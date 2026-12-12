@@ -20,7 +20,8 @@ class FastMoveParserTest(unittest.TestCase):
         dispatch.respond_raw = mock.Mock()
         dispatch.printer = mock.Mock()
         with mock.patch.object(gcode, '_FAST_MOVE_MATCH',
-                               gcode._FAST_MOVE_MATCH if fast else lambda _: None):
+                               (gcode._FAST_MOVE_MATCH if fast
+                                else lambda _: None)):
             dispatch._process_commands([line], need_ack=False)
         return commands
 
