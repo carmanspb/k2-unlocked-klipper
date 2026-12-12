@@ -311,6 +311,19 @@ class BeltTensionTest(unittest.TestCase):
         self.assertEqual(info["position"], 50)
         self.driver._save_position.assert_called_once()
 
+    def test_final_trim_persists_unknown_position_after_lost_reply(self):
+        info = {"position": 49}
+        self.driver.slider_max = 500
+        def lost_reply(_gcmd, _axis, details, _tightening, _steps):
+            details["position"] = None
+            raise RuntimeError("lost move acknowledgement")
+        self.driver._move_slider = mock.Mock(side_effect=lost_reply)
+        self.driver._save_position = mock.Mock()
+        with self.assertRaisesRegex(RuntimeError, "lost move acknowledgement"):
+            self.driver._final_trim(self.command, "Y", info, 137.8, 140.)
+        self.driver._save_position.assert_called_once_with(
+            self.command, "Y", info)
+
     def test_convergence_failure_is_distinct_from_a_travel_limit(self):
         info = {"position": 100, "flash_calibration": b"12345678"}
         self.driver.slider_max = 10000

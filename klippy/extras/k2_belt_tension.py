@@ -462,8 +462,12 @@ class K2BeltTension:
         tightening = tension < target
         if info["position"] == (self.slider_max if tightening else 0):
             return
-        self._move_slider(gcmd, axis, info, tightening, 1)
-        self._save_position(gcmd, axis, info)
+        start_position = info["position"]
+        try:
+            self._move_slider(gcmd, axis, info, tightening, 1)
+        finally:
+            if info["position"] != start_position:
+                self._save_position(gcmd, axis, info)
         gcmd.respond_info(
             "Belt %s final trim: %s 1 unit; slider=%d (%.2f mm); "
             "settling and measuring again" %
