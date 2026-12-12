@@ -149,6 +149,23 @@ struct pa_window {
 };
 
 static int
+pa_window_reserve(struct pa_window *w, int n)
+{
+    if (n < w->alloc)
+        return 0;
+    int alloc = w->alloc ? w->alloc * 2 : 64;
+    struct pa_win_entry *entries = realloc(
+        w->entries, alloc * sizeof(*entries));
+    if (!entries) {
+        w->key = NULL;
+        return -1;
+    }
+    w->entries = entries;
+    w->alloc = alloc;
+    return 0;
+}
+
+static int
 pa_window_build(struct pa_window *w, struct move *m, double flush_time
                 , struct trapq *tq, struct list_head *pa_list, double hst)
 {
@@ -162,17 +179,8 @@ pa_window_build(struct pa_window *w, struct move *m, double flush_time
     double sum0 = 0., sum1 = 0., origin = 0.;
     int n = 0, past_m = 0;
     for (;;) {
-        if (n >= w->alloc) {
-            int alloc = w->alloc ? w->alloc * 2 : 64;
-            struct pa_win_entry *entries = realloc(
-                w->entries, alloc * sizeof(*entries));
-            if (!entries) {
-                w->key = NULL;
-                return -1;
-            }
-            w->entries = entries;
-            w->alloc = alloc;
-        }
+        if (pa_window_reserve(w, n))
+            return -1;
         if (fm == m) {
             past_m = 1;
             w->key_index = n;
