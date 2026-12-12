@@ -4176,6 +4176,9 @@ class Box:
         get a BoxError; the poll passes strict=False and carries on.
         """
         detected, sensor_error = self.get_filament_sensor_state()
+        if detected is False:
+            # The external spool can be pulled and replaced while idle.
+            self.change_engine.external_confirmed = False
         loaded = -1
         loaded_mask = 0
         replies = {}
