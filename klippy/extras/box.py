@@ -28,6 +28,7 @@ from extras.box_addr import (
     AutoAddressManager,
 )
 from extras.box_change import (
+    FILAMENT_AREA,
     UNLOAD_ESTIMATE_CAP,
     UNLOAD_ESTIMATE_RATE,
     BoxChangeEngine,
@@ -893,6 +894,8 @@ class Box:
                 self.cmd_unload,
                 "Fully unload the active filament",
             ),
+            ("BOX_CONFIRM_EXTERNAL", self.cmd_confirm_external,
+             "Confirm the loaded external filament matches its slot profile"),
             ("BOX_DEBUG", self.cmd_debug, "Show complete box diagnostics"),
             (
                 "BOX_BUFFER_RETRACT",
@@ -2095,10 +2098,14 @@ class Box:
             raise error("[BOX]: Unable to start %s: %s" % (filename, exc))
 
     def cmd_select_slot(self, gcmd):
+        purge = gcmd.get_float("PURGE", None, minval=0.0)
+        if purge is not None and not math.isfinite(purge):
+            raise gcmd.error("Purge length must be finite")
         self.change_engine.select_slot(
             gcmd,
             gcmd.get_int("SLOT", minval=0),
             bool(gcmd.get_int("FLUSH", 1)),
+            None if purge is None else purge * FILAMENT_AREA,
         )
 
     def cmd_load(self, gcmd):
@@ -2130,6 +2137,25 @@ class Box:
         manual = bool(gcmd.get_int("MANUAL", 0, minval=0, maxval=1))
         cfs_only = bool(gcmd.get_int("CFS_ONLY", 0, minval=0, maxval=1))
         self.change_engine.unload(gcmd, manual=manual, cfs_only=cfs_only)
+
+    def cmd_confirm_external(self, gcmd):
+        if self.change_engine._is_print_active():
+            raise gcmd.error("Confirm the external spool while idle")
+        live = self.read_live_state()
+        if (live.loaded_slot != self.external_slot
+                or live.filament_detected is not True):
+            raise gcmd.error("No external filament is loaded at the nozzle")
+        material, color = self.filament_identity(self.external_slot)
+        if not material or not color:
+            raise gcmd.error("Set the external spool material and color first")
+        previous = self.hotend_filament()
+        if (previous is None or previous["slot"] != self.external_slot
+                or previous["material"] != material.upper()
+                or previous["color"] != color.upper()):
+            raise gcmd.error("Saved hotend filament differs; load and purge")
+        self.change_engine.external_confirmed = True
+        self._info(gcmd, "External spool confirmed unchanged: %s %s" % (
+            material, color))
 
     def cmd_buffer_retract(self, gcmd):
         try:
