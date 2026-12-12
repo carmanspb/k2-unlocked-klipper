@@ -1551,6 +1551,8 @@ class BoxChangeEngine:
         )
         needs_preparation = request.flush and (
             (request.runout_recovery and not request.flush_done)
+            or (request.chute_flush_volume is not None
+                and request.chute_flush_volume > 0.0)
             or self.box.hotend_feed_pending(target)
             or self._print_needs_prime()
             or self._same_slot_material_changed(source, target)

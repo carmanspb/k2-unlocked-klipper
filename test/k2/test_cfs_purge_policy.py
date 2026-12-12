@@ -2,9 +2,10 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import test_managed_homing  # Initializes the Klipper test path.
-from extras.box_change import BoxChangeEngine, FILAMENT_AREA
+from extras.box_change import BoxChangeEngine, ChangeRequest, FILAMENT_AREA
 
 
 class PurgePolicyTest(unittest.TestCase):
@@ -61,6 +62,29 @@ class PurgePolicyTest(unittest.TestCase):
         self.assertEqual(self.length(3, 3), 110.)
         self.engine.external_confirmed = True
         self.assertEqual(self.length(3, 3), 20.)
+
+    def test_explicit_manual_purge_prepares_already_loaded_slot(self):
+        engine = self.engine
+        engine._check_abort = mock.Mock()
+        engine._target_ready = lambda *args: True
+        engine._same_slot_material_changed = lambda *args: False
+        engine._print_needs_prime = lambda: False
+        engine._capture_service_origin = mock.Mock()
+        engine._commit_loaded_slot = mock.Mock()
+        engine._op_step = mock.Mock()
+        engine._info = mock.Mock()
+        engine._slot_label = lambda *args: 'slot 0'
+        engine._prepare_filament = mock.Mock(return_value=True)
+        engine._purge_temperature = lambda *args: 210.
+        engine.box.activate_tracking = mock.Mock()
+        engine.box.fault_generation = 0
+        request = ChangeRequest(
+            target=0, source=0, flush=True, print_context=False,
+            chute_flush_volume=100. * FILAMENT_AREA,
+        )
+        live = SimpleNamespace(loaded_slot=0)
+        engine._execute(None, request, live, 0, False)
+        engine._prepare_filament.assert_called_once()
 
 
 if __name__ == '__main__':
