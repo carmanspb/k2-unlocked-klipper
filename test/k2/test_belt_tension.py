@@ -19,6 +19,9 @@ class BeltTensionTest(unittest.TestCase):
         printer.get_reactor = mock.Mock()
         printer.get_reactor.return_value.monotonic.return_value = 0.
         printer.objects["gcode"] = mock.Mock()
+        printer.objects["z_align"] = mock.Mock(zmax=350.)
+        printer.objects["stepper_enable"] = mock.Mock()
+        printer.objects["force_move"] = mock.Mock()
         self.bus = mock.Mock()
         printer.load_object = mock.Mock(return_value=self.bus)
         self.driver = belt.load_config(config_for(
@@ -42,7 +45,18 @@ class BeltTensionTest(unittest.TestCase):
         driver = belt.load_config(config_for(
             self.driver.printer, "k2_belt_tension",
             {"enable_adjustment": True, "max_travel_mm": 5}))
-        self.assertEqual(driver.slider_max, 5000)
+        self.assertEqual(driver.slider_max, 500)
+
+    def test_automatic_adjustment_range_is_110_to_180_n(self):
+        self.assertEqual((self.driver.adjustment_min,
+                          self.driver.adjustment_max), (110., 180.))
+        for tension in (109.9, 180.1):
+            with self.subTest(tension=tension), self.assertRaisesRegex(
+                    RuntimeError, "outside the 110.0-180.0 N"):
+                self.driver._check_tension_range(
+                    self.command, "X", tension)
+        for tension in (110., 140., 180.):
+            self.driver._check_tension_range(self.command, "X", tension)
 
     def test_disabled_adjustment_allows_missing_travel(self):
         driver = belt.load_config(config_for(
@@ -103,9 +117,74 @@ class BeltTensionTest(unittest.TestCase):
         self.command.get_float.return_value = 140.
         self.driver._read = mock.Mock(return_value={"position": 100})
         self.driver._measure = mock.Mock(return_value=None)
+        self.driver._prepare_bed_and_head = mock.Mock()
         with self.assertRaisesRegex(RuntimeError, "calibration is missing"):
             self.driver.cmd_adjust(self.command)
         self.command.get_int.assert_not_called()
+
+    def test_unhomed_z_homes_xy_before_measuring_belts(self):
+        self.driver.adjustment_enabled = True
+        self.driver.print_stats.get_status.return_value = {"state": "standby"}
+        toolhead = self.driver.printer.objects["toolhead"] = mock.Mock()
+        toolhead.get_status.side_effect = [
+            {"homed_axes": ""},
+            {"homed_axes": "xy", "axis_minimum": (0., 0.),
+             "axis_maximum": (350., 350.)}]
+        self.command.get_float.return_value = 140.
+        events = []
+        self.driver.gcode.run_script_from_command.side_effect = (
+            lambda script: events.append(script))
+        self.driver._read = mock.Mock(
+            side_effect=lambda axis: events.append("read " + axis) or
+            {"position": 0})
+        self.driver._validate_readings = mock.Mock()
+        def settle(_head):
+            events.append("settle")
+        self.driver._settle_head_cycle = mock.Mock(side_effect=settle)
+        self.driver._run_adjustment = mock.Mock(
+            side_effect=lambda gcmd, head, readings, target:
+            events.append("adjust " + next(iter(readings))))
+        self.driver.cmd_adjust(self.command)
+        self.assertEqual(events, ["G28 X Y", "read X", "read Y",
+                                  "settle", "adjust X"])
+        toolhead.manual_move.assert_called_once_with([225., 345.], 60.)
+        toolhead.get_position.assert_not_called()
+        self.assertEqual(
+            self.driver.printer.objects[
+                "stepper_enable"].set_motors_enable.call_args_list[0],
+            mock.call(["stepper_x", "stepper_y"], False))
+        toolhead.get_kinematics().clear_homing_state.assert_called_once_with(
+            "xy")
+        self.driver._run_adjustment.assert_called_once()
+
+    def test_known_z_moves_bed_to_middle_without_z_homing(self):
+        toolhead = mock.Mock()
+        toolhead.get_status.side_effect = [
+            {"homed_axes": "z", "axis_minimum": (0., 0., 0.),
+             "axis_maximum": (350., 350., 352.5)},
+            {"homed_axes": "xyz", "axis_minimum": (0., 0., 0.),
+             "axis_maximum": (350., 350., 352.5)}]
+        toolhead.get_position.return_value = [0., 0., 10., 0.]
+        self.driver._prepare_bed_and_head(self.command, toolhead)
+        self.assertEqual(toolhead.manual_move.call_args_list, [
+            mock.call([None, None, 175.], 5.),
+            mock.call([225., 345.], 60.)])
+        self.driver.printer.objects[
+            "z_align"].lower_to_bottom_without_homing.assert_not_called()
+        self.driver.gcode.run_script_from_command.assert_called_once_with(
+            "G28 X Y")
+
+    def test_known_z_lowers_bed_by_100_mm_when_room_remains(self):
+        toolhead = mock.Mock()
+        toolhead.get_status.side_effect = [
+            {"homed_axes": "z", "axis_minimum": (0., 0., 0.),
+             "axis_maximum": (350., 350., 352.5)},
+            {"homed_axes": "xyz", "axis_minimum": (0., 0., 0.),
+             "axis_maximum": (350., 350., 352.5)}]
+        toolhead.get_position.return_value = [0., 0., 200., 0.]
+        self.driver._prepare_bed_and_head(self.command, toolhead)
+        self.assertEqual(toolhead.manual_move.call_args_list[0],
+                         mock.call([None, None, 300.], 5.))
 
     def test_adjustment_disabled_before_sending_bus_requests(self):
         with self.assertRaisesRegex(RuntimeError, "needs printer"):
@@ -115,8 +194,8 @@ class BeltTensionTest(unittest.TestCase):
     def test_range_limit_clips_moves_and_reports_manual_adjustment(self):
         target = 150.125
         for start, measured, endpoint, direction, action in (
-            (4248, 118., 4250, 1, "tighten"),
-            (2, 162., 0, 0, "loosen"),
+            (423, 125., 425, 1, "tighten"),
+            (2, 158., 0, 0, "loosen"),
         ):
             with self.subTest(direction=direction):
                 info = {"position": start, "flash_calibration": b"12345678"}
@@ -125,7 +204,9 @@ class BeltTensionTest(unittest.TestCase):
                     side_effect=lambda axis, fn, data, size: data)
                 toolhead = mock.Mock()
                 toolhead.get_status.return_value = {
-                    "axis_minimum": (0., 0.), "axis_maximum": (350., 350.)}
+                    "axis_minimum": (0., 0., 0.),
+                    "axis_maximum": (350., 350., 352.5)}
+                self.driver.printer.objects["force_move"] = mock.Mock()
                 with self.assertRaisesRegex(
                         RuntimeError,
                         rf"Manually {action} the X belt") as raised:
@@ -140,22 +221,245 @@ class BeltTensionTest(unittest.TestCase):
                                  [belt.MOVE, belt.WRITE_FLASH])
                 self.assertEqual(calls[0].args[2],
                                  bytes((direction, 0, 0, 0, 2)))
-                self.assertEqual(toolhead.manual_move.call_args_list, [
-                    mock.call([175., 330.], 60.),
-                    mock.call([175., 130.], 60.),
-                    mock.call([175., 330.], 60.),
-                    mock.call([175., 130.], 60.),
-                    mock.call([175., 330.], 60.),
-                ])
+
+    def test_stock_settle_returns_to_same_park_position(self):
+        toolhead = mock.Mock()
+        toolhead.get_status.return_value = {
+            "axis_minimum": (0., 0., 0.),
+            "axis_maximum": (350., 350., 352.5)}
+        self.driver._adjust_axis = mock.Mock(return_value=(140., 0))
+        self.driver._measure = mock.Mock(return_value=140.)
+        force_move = self.driver.printer.objects["force_move"] = mock.Mock()
+        force_move.lookup_stepper.side_effect = (
+            lambda name: (mock.sentinel.x_stepper if name == "stepper_x"
+                          else mock.sentinel.y_stepper))
+        self.driver._run_adjustment(
+            self.command, toolhead, {"X": {"position": 25}}, 140.)
+        sweep = [mock.call(mock.sentinel.x_stepper, -200., 60.),
+                 mock.call(mock.sentinel.y_stepper, 200., 60.),
+                 mock.call(mock.sentinel.x_stepper, 200., 60.),
+                 mock.call(mock.sentinel.y_stepper, -200., 60.)]
+        self.assertEqual(force_move.manual_move.call_args_list,
+                         sweep * 3)
+        x, y = 225., 345.
+        visited = set()
+        for call in force_move.manual_move.call_args_list:
+            motor, distance, _ = call.args
+            if motor == mock.sentinel.x_stepper:
+                x += distance / 2.
+                y += distance / 2.
+            else:
+                x += distance / 2.
+                y -= distance / 2.
+            self.assertTrue(0. <= x <= 350. and 0. <= y <= 350.)
+            visited.add((x, y))
+        self.assertEqual(visited, {(125., 245.), (225., 145.),
+                                   (325., 245.), (225., 345.)})
+        self.assertEqual((x, y), (225., 345.))
+        toolhead.manual_move.assert_not_called()
+        self.assertEqual(self.driver._adjust_axis.call_count, 3)
+        self.assertIn("tensioner slider=25 (0.250/4.250 mm)",
+                      self.command.respond_info.call_args.args[0])
+
+    def test_stock_cycle_reads_only_after_returning_to_park(self):
+        toolhead = mock.Mock()
+        self.driver._measure = mock.Mock()
+        force_move = self.driver.printer.objects["force_move"]
+        force_move.lookup_stepper.side_effect = lambda name: name
+        self.driver._settle_head_cycle(toolhead)
+        self.driver._measure.assert_not_called()
+        self.assertEqual([c.args[:2] for c in
+                          force_move.manual_move.call_args_list], [
+            ("stepper_x", -200.), ("stepper_y", 200.),
+            ("stepper_x", 200.), ("stepper_y", -200.)])
+
+    def test_xy_adjustments_share_each_settled_measurement(self):
+        events = []
+        readings = {"X": {"position": 100}, "Y": {"position": 100}}
+        self.driver._measure = mock.Mock(
+            side_effect=lambda axis, info:
+            events.append("read " + axis) or 140.)
+        self.driver._adjust_axis = mock.Mock(
+            side_effect=lambda gcmd, axis, info, target, **kwargs:
+            events.append("adjust " + axis) or (140., 0))
+        self.driver._settle_head_cycle = mock.Mock(
+            side_effect=lambda head: events.append("settle"))
+        self.driver._run_adjustment(
+            self.command, mock.Mock(), readings, 140.)
+        self.assertEqual(events, [
+            "read X", "read Y",
+            "adjust X", "adjust Y", "read X", "read Y", "settle",
+            "read X", "read Y",
+            "adjust X", "adjust Y", "read X", "read Y", "settle",
+            "read X", "read Y",
+            "adjust X", "adjust Y", "read X", "read Y", "settle",
+            "read X", "read Y"])
+
+    def test_final_trim_is_one_unit_only_when_outside_one_percent(self):
+        info = {"position": 49}
+        self.driver.slider_max = 500
+        self.driver._move_slider = mock.Mock(
+            side_effect=lambda gcmd, axis, details, tightening, steps:
+            details.update(position=details["position"] +
+                           (steps if tightening else -steps)))
+        self.driver._save_position = mock.Mock()
+        self.driver._final_trim(self.command, "X", info, 138.6, 140.)
+        self.driver._move_slider.assert_not_called()
+        self.driver._final_trim(self.command, "Y", info, 137.8, 140.)
+        self.driver._move_slider.assert_called_once_with(
+            self.command, "Y", info, True, 1)
+        self.assertEqual(info["position"], 50)
+        self.driver._save_position.assert_called_once()
+
+    def test_final_trim_persists_unknown_position_after_lost_reply(self):
+        info = {"position": 49}
+        self.driver.slider_max = 500
+        def lost_reply(_gcmd, _axis, details, _tightening, _steps):
+            details["position"] = None
+            raise RuntimeError("lost move acknowledgement")
+        self.driver._move_slider = mock.Mock(side_effect=lost_reply)
+        self.driver._save_position = mock.Mock()
+        with self.assertRaisesRegex(RuntimeError, "lost move acknowledgement"):
+            self.driver._final_trim(self.command, "Y", info, 137.8, 140.)
+        self.driver._save_position.assert_called_once_with(
+            self.command, "Y", info)
 
     def test_convergence_failure_is_distinct_from_a_travel_limit(self):
         info = {"position": 100, "flash_calibration": b"12345678"}
-        self.driver._measure = mock.Mock(return_value=118.)
+        self.driver.slider_max = 10000
+        self.driver._measure = mock.Mock(return_value=125.)
         self.driver._request = mock.Mock(
             side_effect=lambda axis, fn, data, size: data)
+        self.driver.printer.objects["force_move"] = mock.Mock()
+        toolhead = mock.Mock()
         with self.assertRaisesRegex(RuntimeError, r"did not converge"):
-            self.driver._adjust_axis(self.command, "X", info, 140.)
+            self.driver._adjust_and_settle(
+                self.command, toolhead, "X", info, 140.)
         self.assertLess(info["position"], self.driver.slider_max)
+
+    def test_settle_batch_limits_moves_and_travel(self):
+        info = {"position": 100, "flash_calibration": b"12345678"}
+        self.driver._measure = mock.Mock(return_value=110.)
+        self.driver._request = mock.Mock(
+            side_effect=lambda axis, fn, data, size: data)
+        tension, moves = self.driver._adjust_axis(
+            self.command, "X", info, 180.)
+        self.assertEqual((tension, moves), (110., 1))
+        self.assertEqual(info["position"], 150)
+        movement = [call.args[2][-1] for call in
+                    self.driver._request.call_args_list
+                    if call.args[1] == belt.MOVE]
+        self.assertEqual(movement, [50])
+
+    def test_large_gap_uses_one_larger_move_before_settling(self):
+        info = {"position": 100, "flash_calibration": b"12345678"}
+        self.driver._measure = mock.Mock(return_value=110.)
+        self.driver._request = mock.Mock(
+            side_effect=lambda axis, fn, data, size: data)
+        tension, moves = self.driver._adjust_axis(
+            self.command, "X", info, 140.)
+        self.assertEqual((tension, moves), (110., 1))
+        self.assertEqual(info["position"], 130)
+        movement = [call.args[2][-1] for call in
+                    self.driver._request.call_args_list
+                    if call.args[1] == belt.MOVE]
+        self.assertEqual(movement, [30])
+
+    def test_large_gap_without_slope_uses_full_budget_after_probe(self):
+        info = {"position": 100, "flash_calibration": b"12345678"}
+        self.driver._measure = mock.Mock(return_value=110.)
+        self.driver._request = mock.Mock(
+            side_effect=lambda axis, fn, data, size: data)
+        self.driver._adjust_axis(
+            self.command, "X", info, 140., start_count=1)
+        movement = [call.args[2][-1] for call in
+                    self.driver._request.call_args_list
+                    if call.args[1] == belt.MOVE]
+        self.assertEqual(movement, [50])
+
+    def test_near_target_move_is_capped_at_five_units(self):
+        info = {"position": 100, "flash_calibration": b"12345678"}
+        self.driver._measure = mock.Mock(return_value=145.)
+        self.driver._request = mock.Mock(
+            side_effect=lambda axis, fn, data, size: data)
+        self.driver._adjust_axis(
+            self.command, "X", info, 140., slope=.1)
+        movement = [call.args[2][-1] for call in
+                    self.driver._request.call_args_list
+                    if call.args[1] == belt.MOVE]
+        self.assertEqual(movement, [5, 5])
+
+    def test_settle_rebound_increases_near_target_correction(self):
+        moves = []
+        for rebound in (0., 2.):
+            info = {"position": 100, "flash_calibration": b"12345678"}
+            self.driver._measure = mock.Mock(return_value=143.2)
+            self.driver._request = mock.Mock(
+                side_effect=lambda axis, fn, data, size: data)
+            self.driver._adjust_axis(
+                self.command, "X", info, 140., max_moves=1,
+                slope=1., settle_rebound=rebound)
+            moves.append(next(call.args[2][-1] for call in
+                              self.driver._request.call_args_list
+                              if call.args[1] == belt.MOVE))
+        self.assertEqual(moves, [2, 4])
+
+    def test_measured_slope_reduces_next_move_near_target(self):
+        info = {"position": 100, "flash_calibration": b"12345678"}
+        self.driver._measure = mock.Mock(return_value=125.)
+        self.driver._request = mock.Mock(
+            side_effect=lambda axis, fn, data, size: data)
+        self.driver._adjust_axis(
+            self.command, "X", info, 140., slope=2.)
+        movement = [call.args[2][-1] for call in
+                    self.driver._request.call_args_list
+                    if call.args[1] == belt.MOVE]
+        self.assertEqual(movement, [6, 6])
+
+    def test_head_settles_between_adjustment_batches(self):
+        events = []
+        info = {"position": 100}
+        toolhead = mock.Mock()
+        outcomes = iter(((130., 2), (140., 1), (140., 0), (140., 0)))
+        self.driver._adjust_axis = mock.Mock(
+            side_effect=lambda *args, **kwargs:
+            events.append("adjust") or next(outcomes))
+        self.driver._settle_head_cycle = mock.Mock(
+            side_effect=lambda head: events.append("settle"))
+        readings = iter((130., 130., 140., 140., 140.))
+        self.driver._measure = mock.Mock(
+            side_effect=lambda axis, reading:
+            events.append("measure") or next(readings))
+        self.driver._run_adjustment(
+            self.command, toolhead, {"X": info}, 140.)
+        self.assertEqual(events, ["measure", "adjust", "settle", "measure",
+                                  "adjust", "settle", "measure",
+                                  "adjust", "settle", "measure",
+                                  "adjust", "settle", "measure"])
+
+    def test_slope_is_learned_from_settled_readings(self):
+        info = {"position": 100}
+        outcomes = iter(((100., 1, 137), (120., 1, 150),
+                         (140., 0, 150), (140., 0, 150)))
+        seen_slopes = []
+        seen_rebounds = []
+
+        def adjust(*args, **kwargs):
+            seen_slopes.append(kwargs["slope"])
+            seen_rebounds.append(kwargs["settle_rebound"])
+            tension, moves, position = next(outcomes)
+            info["position"] = position
+            return tension, moves
+
+        self.driver._adjust_axis = mock.Mock(side_effect=adjust)
+        self.driver._settle_head_cycle = mock.Mock()
+        self.driver._measure = mock.Mock(
+            side_effect=(100., 120., 140., 140., 140.))
+        self.driver._run_adjustment(
+            self.command, mock.Mock(), {"X": info}, 140.)
+        self.assertIsNone(seen_slopes[0])
+        self.assertAlmostEqual(seen_slopes[1], 20. / 37.)
+        self.assertAlmostEqual(seen_rebounds[2], 1.5)
 
     def test_missing_calibration_points_to_creality_firmware(self):
         self.driver.adjustment_enabled = True
@@ -167,6 +471,7 @@ class BeltTensionTest(unittest.TestCase):
         self.command.get_float.return_value = 140.
         self.driver._read = mock.Mock(return_value={"position": 100})
         self.driver._measure = mock.Mock(return_value=None)
+        self.driver._prepare_bed_and_head = mock.Mock()
         with self.assertRaisesRegex(
                 RuntimeError, r"X belt tension module calibration.*"
                 r"Creality firmware.*Module Calibration Process"):
@@ -179,34 +484,48 @@ class BeltTensionTest(unittest.TestCase):
         self.driver._request = mock.Mock(
             side_effect=lambda axis, fn, data, size: data)
         self.driver._adjust_axis(self.command, "X", info, 140.)
-        self.assertEqual(info["position"], 18)
+        self.assertEqual(info["position"], 22)
         calls = self.driver._request.call_args_list
         self.assertEqual([c.args[1] for c in calls],
                          [belt.MOVE, belt.MOVE, belt.WRITE_FLASH])
-        self.assertEqual([c.args[2][-1] for c in calls[:2]], [7, 1])
+        self.assertEqual([c.args[2][-1] for c in calls[:2]], [10, 2])
+        self.assertIn(
+            "Belt X adjustment 1: tighten 10 units; slider 10 -> 20 "
+            "(0.10 -> 0.20 mm of 4.25 mm); tension 130.0 -> 137.0 N",
+            self.command.respond_info.call_args_list[0].args[0])
+        self.assertIn(
+            "Belt X adjustment 2: tighten 2 units; slider 20 -> 22 "
+            "(0.20 -> 0.22 mm of 4.25 mm); tension 137.0 -> 140.0 N",
+            self.command.respond_info.call_args_list[1].args[0])
 
     def test_rejects_invalid_position_on_either_axis_before_moving(self):
         with self.assertRaisesRegex(RuntimeError, r"Belt Y slider"):
             self.driver._measure = mock.Mock(return_value=140.)
             self.driver._validate_readings(
-                self.command, {"X": {"position": 2500},
-                               "Y": {"position": 4251}})
+                self.command, {"X": {"position": 25},
+                               "Y": {"position": 426}})
         self.bus.cmd_send_data_with_response.assert_not_called()
 
-    def test_waits_for_queued_motion_before_reading_clearance(self):
+    def test_failed_xy_homing_still_releases_xy_motors(self):
         self.driver.adjustment_enabled = True
-        self.driver.print_stats = mock.Mock()
         self.driver.print_stats.get_status.return_value = {"state": "standby"}
         toolhead = self.driver.printer.objects["toolhead"] = mock.Mock()
-        toolhead.get_status.return_value = {"homed_axes": "xyz"}
-        toolhead.get_position.return_value = [175., 175., 4., 0.]
-        self.command.get_int.return_value = 1
+        toolhead.get_status.return_value = {"homed_axes": ""}
         self.command.get_float.return_value = 140.
-        with self.assertRaisesRegex(RuntimeError, "Z5"):
+        calls = []
+
+        def run_script(script):
+            calls.append(script)
+            if script == "G28 X Y":
+                raise RuntimeError("X switch failed")
+
+        self.driver.gcode.run_script_from_command.side_effect = run_script
+        with self.assertRaisesRegex(RuntimeError, "X switch failed"):
             self.driver.cmd_adjust(self.command)
-        self.assertLess(
-            toolhead.mock_calls.index(mock.call.wait_moves()),
-            toolhead.mock_calls.index(mock.call.get_position()))
+        self.assertEqual(calls, ["G28 X Y"])
+        self.driver.printer.objects[
+            "stepper_enable"].set_motors_enable.assert_called_once_with(
+                ["stepper_x", "stepper_y"], False)
         self.bus.cmd_send_data_with_response.assert_not_called()
 
     def test_ambiguous_move_invalidates_flash_position(self):
