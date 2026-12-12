@@ -306,6 +306,19 @@ class BoxChangeEngine:
         self.fallback_purge_length = config.getfloat(
             "fallback_purge_length", 100.0, minval=0.0
         )
+        # Older printer profiles still use fallback_purge_length.
+        self.purge_loaded = config.getfloat(
+            "purge_loaded", self.fallback_purge_length, minval=0.0
+        )
+        self.purge_same = config.getfloat(
+            "purge_same", self.fallback_purge_length, minval=0.0
+        )
+        self.purge_color = config.getfloat(
+            "purge_color", self.fallback_purge_length, minval=0.0
+        )
+        self.purge_unknown = config.getfloat(
+            "purge_unknown", self.fallback_purge_length, minval=0.0
+        )
         self.default_temp = config.getint(
             "default_temp", 220, minval=170, maxval=350
         )
@@ -324,6 +337,8 @@ class BoxChangeEngine:
         self.parsed_epoch = None
         self.prepared_epoch = None
         self.last_purge_length = 0.0
+        # External filament can be replaced by hand while Klipper is down.
+        self.external_confirmed = False
         self.purge_retract_pending = False
         self.pause_retract = None
         self.resume_recovery = None
@@ -414,10 +429,11 @@ class BoxChangeEngine:
             chute_flush_volume=chute_flush_volume,
         )
 
-    def select_slot(self, gcmd, slot, flush=True):
+    def select_slot(self, gcmd, slot, flush=True, chute_flush_volume=None):
         """Load a physical slot, whatever the print's map says."""
         return self.change(
-            gcmd, slot, flush, logical_tool=self._slot_tool(slot)
+            gcmd, slot, flush, logical_tool=self._slot_tool(slot),
+            chute_flush_volume=chute_flush_volume,
         )
 
     def _slot_tool(self, slot):
@@ -1535,6 +1551,8 @@ class BoxChangeEngine:
         )
         needs_preparation = request.flush and (
             (request.runout_recovery and not request.flush_done)
+            or (request.chute_flush_volume is not None
+                and request.chute_flush_volume > 0.0)
             or self.box.hotend_feed_pending(target)
             or self._print_needs_prime()
             or self._same_slot_material_changed(source, target)
@@ -1935,6 +1953,7 @@ class BoxChangeEngine:
     def printhead_cleared(self):
         """The printhead sensor went clear: released filament was pulled."""
         self.external_released = False
+        self.external_confirmed = False
 
     def _release_external(self, gcmd, request, fault_generation):
         """Free the External filament for the user to pull out, once."""
@@ -1945,6 +1964,7 @@ class BoxChangeEngine:
         with self.box.printhead_sensor_off(after="restore"):
             self._free_filament(gcmd, request, fault_generation, source)
         self.external_released = True
+        self.external_confirmed = False
         self.box.clear_hotend_feed_pending(source)
         self._clear_active_spool(source)
 
@@ -1979,6 +1999,7 @@ class BoxChangeEngine:
                 self.box.finish_tail(source)
             else:
                 self.external_released = False
+                self.external_confirmed = False
                 self.box.clear_hotend_feed_pending(source)
                 self._clear_active_spool(source)
 
@@ -2233,6 +2254,8 @@ class BoxChangeEngine:
                 )
         self.purge_retract_pending = purge > 0.0 or prime > 0.0
         self.box.set_hotend_filament(target, self._effective_temp(target))
+        if target == self.box.external_slot:
+            self.external_confirmed = True
         return True
 
     def _purge_plan(self, source, target, allow_purge):
@@ -2247,30 +2270,39 @@ class BoxChangeEngine:
                 if volume is not None:
                     return (volume / FILAMENT_AREA,
                             "slicer matrix T%d -> T%d" % (old_tool, new_tool))
-                return self.fallback_purge_length, "external spool color change"
-        if self._same_slot_material_changed(source, target):
-            return self.fallback_purge_length, (
-                "same-slot material change in %s" % self._slot_label(target)
-            )
-        if source == target:
-            return 0.0, None
-        if not self.box.is_valid_slot(source):
-            return self.fallback_purge_length, (
-                "fallback unknown -> %s" % self._slot_label(target)
-            )
-        volume = self._matrix_volume(source, target)
-        if volume is not None:
-            # The matrix is indexed by the file's tools, not physical slots.
-            return max(
-                0.0, volume / FILAMENT_AREA
-            ), "slicer matrix T%d -> T%d" % (
-                self._metadata_tool(source, source=True),
-                self._metadata_tool(target),
-            )
-        return self.fallback_purge_length, "fallback %s -> %s" % (
-            self._slot_label(source),
-            self._slot_label(target),
-        )
+        if source != target and self.box.is_valid_slot(source):
+            volume = self._matrix_volume(source, target)
+            if volume is not None:
+                # The matrix is indexed by the file's tools, not slots.
+                return max(0.0, volume / FILAMENT_AREA), (
+                    "slicer matrix T%d -> T%d" % (
+                        self._metadata_tool(source, source=True),
+                        self._metadata_tool(target),
+                    )
+                )
+        pending = self.box.hotend_feed_pending(target)
+        if source == target and not pending:
+            if not self._print_needs_prime():
+                return 0.0, None
+            if self.box.is_physical_slot(target):
+                return self.purge_loaded, "loaded CFS print start"
+            if self.external_confirmed:
+                return self.purge_loaded, "confirmed external print start"
+            return self.purge_unknown, "unconfirmed external print start"
+        previous = self.box.hotend_filament()
+        material, color = self.box.filament_identity(target)
+        if (previous is not None
+                and previous["slot"] == self.box.external_slot
+                and not self.external_confirmed):
+            return self.purge_unknown, "unconfirmed external hotend filament"
+        if (previous is None or not material or not color
+                or not previous["material"] or not previous["color"]):
+            return self.purge_unknown, "unknown hotend filament"
+        if previous["material"].upper() != material.upper():
+            return self.purge_unknown, "material change"
+        if previous["color"].upper() != color.upper():
+            return self.purge_color, "color change"
+        return self.purge_same, "same filament reload"
 
     def purge_at_wastebin(self, length):
         generation = self.box.fault_generation

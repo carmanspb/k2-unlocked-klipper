@@ -78,6 +78,22 @@ followed by a prime at print temperature after cooling. The final snap retract
 is restored when motion returns to the print; a paused print restores it after
 `RESUME_BASE`.
 
+The `[box]` purge lengths are millimetres of filament sent into the chute,
+separate from `hotend_feed_length`. A continuously loaded CFS slot gets
+`purge_loaded` at the next print start, including after a restart. A newly fed
+path uses `purge_same`, `purge_color`, or `purge_unknown` according to the
+persisted `hotend_filament` identity and the target slot profile. A valid
+slicer flush matrix or explicit `CFS_SELECT_TOOL FLUSH_VOLUME` takes precedence
+for a print transition; both specify volume in mm³. `flush_multiplier` scales
+the selected chute purge. `LOAD_FILAMENT SLOT=... PURGE=<mm>` overrides the
+chute length for a manual load.
+
+An external spool can be changed by hand while Klipper is stopped. After a
+restart its identity is unconfirmed, so its first print uses `purge_unknown`.
+If the same spool stayed loaded and still matches its configured profile,
+`BOX_CONFIRM_EXTERNAL` marks it confirmed for this Klipper session. A completed
+external load and purge also confirms it. Unloading clears that confirmation.
+
 A likely clog during printing pauses the print and blocks ordinary resume
 until recovery is addressed. Ambiguous simultaneous hub paths publish a
 conflict and reject operations. Successful final state is required before
