@@ -1699,13 +1699,16 @@ class BoxChangeEngine:
         prepared_temperature = None
         if live.loaded_slot is None:
             raise RuntimeError("CFS loaded-slot state is unavailable")
+        temperature = self._runout_temperature(request)
+        self._start_heat(temperature)
         if live.loaded_slot != target:
             if self.box.is_physical_slot(live.loaded_slot):
                 request.last_step = "unload"
                 self._op_step("unload")
                 if self.box.tail_loaded(live):
                     self._eject_tail(
-                        gcmd, request, live.loaded_slot, fault_generation
+                        gcmd, request, live.loaded_slot, fault_generation,
+                        temperature=temperature,
                     )
                 else:
                     self.box.physical_unload(
@@ -1727,13 +1730,9 @@ class BoxChangeEngine:
         if not self._target_ready(target, live):
             request.last_step = "load"
             self._op_step("load")
-            prepared_temperature = self._prepare_hotend(
-                source, target, fault_generation, request
-            )
+            self._move_to_wastebin(request)
             self.box.physical_load(target, fault_generation=fault_generation)
-            prepared_temperature = self._reheat_after_load(
-                source, target, prepared_temperature
-            )
+            prepared_temperature = temperature
             live = self.box.read_live_state()
             self._check_abort(fault_generation)
             if not self._target_ready(target, live):
@@ -1762,6 +1761,19 @@ class BoxChangeEngine:
             )
             request.flush_done = True
             self.prepared_epoch = self._print_epoch()
+
+    def _runout_temperature(self, request):
+        """A same-filament replacement can stay at the saved print target."""
+        target = request.pre_box_target
+        if target:
+            rounded = int(round(target))
+            if rounded >= self._min_extrude_temp() + TEMP_TOLERANCE + 1.0:
+                return rounded
+        return self._purge_temperature(request.source, request.target)
+
+    def _min_extrude_temp(self):
+        heater = self.printer.lookup_object("extruder").get_heater()
+        return getattr(heater, "min_extrude_temp", 170.0)
 
     def _finish_runout(self, request):
         self._restore_pre_box_target(request)
@@ -1835,7 +1847,8 @@ class BoxChangeEngine:
             )
             self._clear_active_spool(source)
 
-    def _eject_tail(self, gcmd, request, source, fault_generation):
+    def _eject_tail(self, gcmd, request, source, fault_generation,
+                    temperature=None):
         """Purge a tail out through the nozzle until the sensor clears."""
         self._check_abort(fault_generation)
         self.box.release_tail(source)
@@ -1845,7 +1858,8 @@ class BoxChangeEngine:
                 request.last_step = "unload"
             self._start_heat_home_and_wait(
                 gcmd,
-                self._purge_temperature(source, None),
+                (temperature if temperature is not None else
+                 self._purge_temperature(source, None)),
                 fault_generation,
                 request,
             )
