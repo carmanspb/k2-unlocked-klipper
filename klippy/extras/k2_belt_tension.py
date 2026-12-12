@@ -314,7 +314,8 @@ class K2BeltTension:
             adjustable = [axis for axis in outside
                           if state[axis]["moves"] < MAX_ADJUSTMENTS
                           and ((state[axis]["tension"] < target
-                                and readings[axis]["position"] < self.slider_max)
+                                and readings[axis]["position"]
+                                < self.slider_max)
                                or (state[axis]["tension"] > target
                                    and readings[axis]["position"] > 0))]
             if adjustable:
@@ -349,7 +350,8 @@ class K2BeltTension:
                 item = state[axis]
                 delta_position = readings[axis]["position"] - before_position
                 delta_tension = item["tension"] - before_tension
-                signed_response = delta_tension if delta_position > 0 else -delta_tension
+                signed_response = (delta_tension if delta_position > 0
+                                   else -delta_tension)
                 if signed_response < -MAX_WRONG_WAY_RESPONSE_N:
                     raise gcmd.error(
                         "Belt %s tension moved farther from the target "

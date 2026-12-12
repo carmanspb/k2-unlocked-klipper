@@ -328,7 +328,8 @@ class BeltTensionTest(unittest.TestCase):
             side_effect=lambda axis, fn, data, size: data)
         self.driver.printer.objects["force_move"] = mock.Mock()
         toolhead = mock.Mock()
-        with self.assertRaisesRegex(RuntimeError, r"did not respond consistently"):
+        with self.assertRaisesRegex(
+                RuntimeError, r"did not respond consistently"):
             self.driver._adjust_and_settle(
                 self.command, toolhead, "X", info, 140.)
         self.assertLess(info["position"], self.driver.slider_max)
