@@ -257,7 +257,7 @@ class BeltTensionTest(unittest.TestCase):
                                    (325., 245.), (225., 345.)})
         self.assertEqual((x, y), (225., 345.))
         toolhead.manual_move.assert_not_called()
-        self.assertEqual(self.driver._adjust_axis.call_count, 3)
+        self.assertEqual(self.driver._adjust_axis.call_count, 2)
         self.assertIn("tensioner slider=25 (0.250/4.250 mm)",
                       self.command.respond_info.call_args.args[0])
 
@@ -273,58 +273,54 @@ class BeltTensionTest(unittest.TestCase):
             ("stepper_x", -200.), ("stepper_y", 200.),
             ("stepper_x", 200.), ("stepper_y", -200.)])
 
-    def test_xy_adjustments_share_each_settled_measurement(self):
+    def test_xy_adjusts_one_axis_then_reads_both_after_sweep(self):
         events = []
         readings = {"X": {"position": 100}, "Y": {"position": 100}}
+        pairs = iter(((130., 150.), (135., 145.), (140., 145.),
+                      (140., 140.), (140., 140.), (140., 140.)))
+        values = iter(value for pair in pairs for value in pair)
         self.driver._measure = mock.Mock(
             side_effect=lambda axis, info:
-            events.append("read " + axis) or 140.)
-        self.driver._adjust_axis = mock.Mock(
-            side_effect=lambda gcmd, axis, info, target, **kwargs:
-            events.append("adjust " + axis) or (140., 0))
+            events.append("read " + axis) or next(values))
+        def adjust(_gcmd, axis, info, target, **kwargs):
+            events.append("adjust " + axis)
+            info["position"] += (5 if axis == "X" else -5)
+            return target, 1
+        self.driver._adjust_axis = mock.Mock(side_effect=adjust)
         self.driver._settle_head_cycle = mock.Mock(
             side_effect=lambda head: events.append("settle"))
         self.driver._run_adjustment(
             self.command, mock.Mock(), readings, 140.)
-        self.assertEqual(events, [
-            "read X", "read Y",
-            "adjust X", "adjust Y", "read X", "read Y", "settle",
-            "read X", "read Y",
-            "adjust X", "adjust Y", "read X", "read Y", "settle",
-            "read X", "read Y",
-            "adjust X", "adjust Y", "read X", "read Y", "settle",
-            "read X", "read Y"])
+        self.assertEqual([event for event in events
+                          if event.startswith("adjust ")],
+                         ["adjust X", "adjust Y"])
+        self.assertEqual(events[:5],
+                         ["read X", "read Y", "settle", "read X", "read Y"])
+        self.assertEqual(events[-3:], ["settle", "read X", "read Y"])
+        for index, event in enumerate(events):
+            if event.startswith("adjust "):
+                self.assertEqual(events[index + 1:index + 4],
+                                 ["settle", "read X", "read Y"])
 
-    def test_final_trim_is_one_unit_only_when_outside_one_percent(self):
-        info = {"position": 49}
-        self.driver.slider_max = 500
-        self.driver._move_slider = mock.Mock(
-            side_effect=lambda gcmd, axis, details, tightening, steps:
-            details.update(position=details["position"] +
-                           (steps if tightening else -steps)))
-        self.driver._save_position = mock.Mock()
-        self.driver._final_trim(self.command, "X", info, 138.6, 140.)
-        self.driver._move_slider.assert_not_called()
-        self.driver._final_trim(self.command, "Y", info, 137.8, 140.)
-        self.driver._move_slider.assert_called_once_with(
-            self.command, "Y", info, True, 1)
-        self.assertEqual(info["position"], 50)
-        self.driver._save_position.assert_called_once()
+    def test_xy_stops_after_two_isolated_wrong_way_batches(self):
+        readings = {"X": {"position": 100}, "Y": {"position": 100}}
+        values = iter((130., 140., 130., 140.,
+                       129., 140., 128., 140.))
+        self.driver._measure = mock.Mock(
+            side_effect=lambda axis, info: next(values))
+        def adjust(_gcmd, axis, info, target, **kwargs):
+            self.assertEqual(axis, "X")
+            info["position"] += 3
+            return 130., 1
+        self.driver._adjust_axis = mock.Mock(side_effect=adjust)
+        self.driver._settle_head_cycle = mock.Mock()
+        with self.assertRaisesRegex(
+                RuntimeError, "did not respond consistently"):
+            self.driver._run_adjustment(
+                self.command, mock.Mock(), readings, 140.)
+        self.assertEqual(self.driver._adjust_axis.call_count, 2)
 
-    def test_final_trim_persists_unknown_position_after_lost_reply(self):
-        info = {"position": 49}
-        self.driver.slider_max = 500
-        def lost_reply(_gcmd, _axis, details, _tightening, _steps):
-            details["position"] = None
-            raise RuntimeError("lost move acknowledgement")
-        self.driver._move_slider = mock.Mock(side_effect=lost_reply)
-        self.driver._save_position = mock.Mock()
-        with self.assertRaisesRegex(RuntimeError, "lost move acknowledgement"):
-            self.driver._final_trim(self.command, "Y", info, 137.8, 140.)
-        self.driver._save_position.assert_called_once_with(
-            self.command, "Y", info)
-
-    def test_convergence_failure_is_distinct_from_a_travel_limit(self):
+    def test_nonresponsive_adjustment_stops_before_travel_limit(self):
         info = {"position": 100, "flash_calibration": b"12345678"}
         self.driver.slider_max = 10000
         self.driver._measure = mock.Mock(return_value=125.)
@@ -332,7 +328,7 @@ class BeltTensionTest(unittest.TestCase):
             side_effect=lambda axis, fn, data, size: data)
         self.driver.printer.objects["force_move"] = mock.Mock()
         toolhead = mock.Mock()
-        with self.assertRaisesRegex(RuntimeError, r"did not converge"):
+        with self.assertRaisesRegex(RuntimeError, r"did not respond consistently"):
             self.driver._adjust_and_settle(
                 self.command, toolhead, "X", info, 140.)
         self.assertLess(info["position"], self.driver.slider_max)
@@ -435,7 +431,7 @@ class BeltTensionTest(unittest.TestCase):
         self.assertEqual(events, ["measure", "adjust", "settle", "measure",
                                   "adjust", "settle", "measure",
                                   "adjust", "settle", "measure",
-                                  "adjust", "settle", "measure"])
+                                  "settle", "measure"])
 
     def test_slope_is_learned_from_settled_readings(self):
         info = {"position": 100}
