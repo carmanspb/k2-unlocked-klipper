@@ -1765,8 +1765,10 @@ class BoxChangeEngine:
     def _runout_temperature(self, request):
         """A same-filament replacement can stay at the saved print target."""
         target = request.pre_box_target
-        if target and target >= self._min_extrude_temp():
-            return int(round(target))
+        if target:
+            rounded = int(round(target))
+            if rounded >= self._min_extrude_temp() + TEMP_TOLERANCE + 1.0:
+                return rounded
         return self._purge_temperature(request.source, request.target)
 
     def _min_extrude_temp(self):

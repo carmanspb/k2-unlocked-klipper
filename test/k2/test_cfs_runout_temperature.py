@@ -26,7 +26,7 @@ class RunoutTemperatureTests(unittest.TestCase):
         self.engine._purge_temperature.assert_not_called()
 
     def test_cold_or_missing_print_target_uses_safe_purge_temperature(self):
-        for target in (None, 0, 160):
+        for target in (None, 0, 160, 170, 172):
             self.request.pre_box_target = target
             self.assertEqual(self.engine._runout_temperature(self.request), 240)
 
