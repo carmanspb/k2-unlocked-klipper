@@ -36,7 +36,6 @@ MAX_TRAVEL_BEFORE_SETTLE_MM = .5
 MOVE_SECONDS_PER_UNIT = 0.0135
 MOTOR_RELAX_TIME = .3
 SETTLE_PASSES = 2
-FINAL_TRIM_THRESHOLD = .01
 # Stock K2 Plus F008 parks here before its two-motor belt settling sweep.
 SETTLE_PARK_X = 225.
 SETTLE_PARK_Y = 345.
@@ -293,105 +292,144 @@ class K2BeltTension:
     def _adjust_both(self, gcmd, toolhead, readings, target):
         state = {
             axis: dict(tension=self._measure(axis, info), moves=0,
-                       slope=None, rebound=INITIAL_SETTLE_REBOUND_N)
+                       slope=None, rebound=INITIAL_SETTLE_REBOUND_N,
+                       nonresponse=0, nonresponse_travel=0)
             for axis, info in readings.items()}
+        # Establish a second paired baseline after the same parked sweep used
+        # throughout adjustment. A difference here is informative, not a gate.
+        self._settle_head_cycle(toolhead)
+        for axis, info in readings.items():
+            first = state[axis]["tension"]
+            state[axis]["tension"] = self._measure(axis, info)
+            self._check_tension_range(gcmd, axis, state[axis]["tension"])
+            gcmd.respond_info(
+                "Belt %s parked baseline: %.1f N, then %.1f N" %
+                (axis, first, state[axis]["tension"]))
         settled_in_band = 0
-        final_trim_done = False
         no_progress = 0
         while True:
-            before = {axis: (state[axis]["tension"], info["position"])
-                      for axis, info in readings.items()}
-            moved = {}
-            for axis, info in readings.items():
+            outside = [axis for axis in readings
+                       if abs(target - state[axis]["tension"])
+                       > target * self.tolerance]
+            adjustable = [axis for axis in outside
+                          if state[axis]["moves"] < MAX_ADJUSTMENTS
+                          and ((state[axis]["tension"] < target
+                                and readings[axis]["position"]
+                                < self.slider_max)
+                               or (state[axis]["tension"] > target
+                                   and readings[axis]["position"] > 0))]
+            if adjustable:
+                # Only one tensioner changes before the next paired reading.
+                axis = max(adjustable, key=lambda name:
+                           abs(target - state[name]["tension"]))
+                info = readings[axis]
                 item = state[axis]
-                _, count = self._adjust_axis(
+                before_tension = item["tension"]
+                before_position = info["position"]
+                immediate_tension, moves = self._adjust_axis(
                     gcmd, axis, info, target, start_count=item["moves"],
                     max_moves=min(MAX_MOVES_BEFORE_SETTLE,
                                   MAX_ADJUSTMENTS - item["moves"]),
-                    initial_tension=item["tension"], slope=item["slope"],
+                    initial_tension=before_tension, slope=item["slope"],
                     settle_rebound=item["rebound"])
-                item["moves"] += count
-                moved[axis] = count
-            # Both sensors are read after both tensioners move, so their
-            # immediate readings include any cross-axis effect.
-            immediate = {axis: self._measure(axis, info)
-                         for axis, info in readings.items()}
+                item["moves"] += moves
+            else:
+                axis = None
+                moves = 0
+                immediate_tension = None
             self._settle_head_cycle(toolhead)
-            self.reactor.pause(self.reactor.monotonic() + MOTOR_RELAX_TIME)
-            for axis, info in readings.items():
+            for name, info in readings.items():
+                tension = self._measure(name, info)
+                self._check_tension_range(gcmd, name, tension)
+                state[name]["tension"] = tension
+                gcmd.respond_info("Belt %s after head settle: %.1f N, "
+                                  "slider=%d (%.2f mm)" %
+                                  (name, tension, info["position"],
+                                   info["position"] / UNITS_PER_MM))
+            if axis is not None and moves:
                 item = state[axis]
-                tension = self._measure(axis, info)
-                self._check_tension_range(gcmd, axis, tension)
-                previous_tension, previous_position = before[axis]
-                delta_position = info["position"] - previous_position
-                delta_tension = tension - previous_tension
-                other_moved = any(count for name, count in moved.items()
-                                  if name != axis)
-                if (delta_position * delta_tension < 0. and not other_moved
-                        and abs(delta_tension) > MAX_WRONG_WAY_RESPONSE_N):
+                delta_position = readings[axis]["position"] - before_position
+                delta_tension = item["tension"] - before_tension
+                signed_response = (delta_tension if delta_position > 0
+                                   else -delta_tension)
+                if signed_response < -MAX_WRONG_WAY_RESPONSE_N:
                     raise gcmd.error(
-                        "Belt %s tension moved farther from the target after "
-                        "settling. %s" % (axis, MANUAL_GUIDE))
+                        "Belt %s tension moved farther from the target "
+                        "after settling. %s" % (axis, MANUAL_GUIDE))
                 if (abs(delta_position) >= MIN_SLOPE_TRAVEL_UNITS
-                        and not other_moved
-                        and delta_position * delta_tension > 0.
-                        and abs(delta_tension) >= MIN_SLOPE_CHANGE_N):
-                    measured_slope = delta_tension / delta_position
+                        and signed_response >= MIN_SLOPE_CHANGE_N):
+                    measured_slope = signed_response / abs(delta_position)
                     item["slope"] = (
                         measured_slope if item["slope"] is None else
                         .5 * (item["slope"] + measured_slope))
-                if (any(moved.values())
-                        and abs(target - tension) <= NEAR_TARGET_ERROR_N):
+                if signed_response < MIN_SLOPE_CHANGE_N:
+                    item["nonresponse"] += 1
+                    item["nonresponse_travel"] += abs(delta_position)
+                else:
+                    item["nonresponse"] = 0
+                    item["nonresponse_travel"] = 0
+                if (item["nonresponse"] >= 2
+                        and item["nonresponse_travel"]
+                        >= MIN_SLOPE_TRAVEL_UNITS):
+                    raise gcmd.error(
+                        "Belt %s did not respond consistently to two "
+                        "isolated adjustment batches. %s" %
+                        (axis, MANUAL_GUIDE))
+                if abs(target - item["tension"]) <= NEAR_TARGET_ERROR_N:
                     observed_rebound = max(
                         0., min(MAX_SETTLE_REBOUND_N,
-                                tension - immediate[axis]))
+                                item["tension"] - immediate_tension))
                     item["rebound"] = .5 * (item["rebound"]
                                            + observed_rebound)
-                item["tension"] = tension
-                gcmd.respond_info("Belt %s after head settle: %.1f N, "
-                                  "slider=%d (%.2f mm)" %
-                                  (axis, tension, info["position"],
-                                   info["position"] / UNITS_PER_MM))
-            in_band = all(abs(target - state[axis]["tension"])
-                          <= target * self.tolerance for axis in readings)
+            in_band = all(abs(target - state[name]["tension"])
+                          <= target * self.tolerance for name in readings)
             settled_in_band = settled_in_band + 1 if in_band else 0
             if settled_in_band >= SETTLE_PASSES:
-                if not final_trim_done:
-                    for axis, info in readings.items():
-                        self._final_trim(
-                            gcmd, axis, info, state[axis]["tension"], target)
-                    final_trim_done = True
-                    settled_in_band = SETTLE_PASSES - 1
+                # Confirm once more without moving either tensioner.
+                self._settle_head_cycle(toolhead)
+                gcmd.respond_info("Final belt verification sweep and reading")
+                final_in_band = True
+                for name, info in readings.items():
+                    tension = self._measure(name, info)
+                    self._check_tension_range(gcmd, name, tension)
+                    state[name]["tension"] = tension
+                    final_in_band &= (abs(target - tension)
+                                      <= target * self.tolerance)
                     gcmd.respond_info(
-                        "Final belt confirmation sweep and measurement")
-                    continue
-                for axis, info in readings.items():
-                    gcmd.respond_info(self._format_reading(
-                        axis, info, state[axis]["tension"]))
-                return
-            for axis in readings:
-                if (state[axis]["moves"] >= MAX_ADJUSTMENTS
-                        and abs(target - state[axis]["tension"])
+                        "Belt %s final verification: %.1f N, "
+                        "slider=%d (%.2f mm)" %
+                        (name, tension, info["position"],
+                         info["position"] / UNITS_PER_MM))
+                if final_in_band:
+                    for name, info in readings.items():
+                        gcmd.respond_info(self._format_reading(
+                            name, info, state[name]["tension"]))
+                    return
+                settled_in_band = 0
+            for name in readings:
+                if (state[name]["moves"] >= MAX_ADJUSTMENTS
+                        and abs(target - state[name]["tension"])
                         > target * self.tolerance):
                     raise gcmd.error(
                         "Belt %s did not converge after %d adjustments. %s"
-                        % (axis, MAX_ADJUSTMENTS, MANUAL_GUIDE))
-            if any(moved.values()):
+                        % (name, MAX_ADJUSTMENTS, MANUAL_GUIDE))
+            if moves:
                 no_progress = 0
             elif not in_band:
                 no_progress += 1
                 if no_progress >= SETTLE_PASSES:
                     errors = [self._limit_message(
-                        axis, info, state[axis]["tension"], target)
-                        for axis, info in readings.items()
-                        if abs(target - state[axis]["tension"])
+                        name, info, state[name]["tension"], target)
+                        for name, info in readings.items()
+                        if abs(target - state[name]["tension"])
                         > target * self.tolerance]
                     raise gcmd.error("\n".join(errors))
 
     def _adjust_and_settle(self, gcmd, toolhead, axis, info, target):
         total_moves = 0
         settled_in_band = 0
-        final_trim_done = False
+        nonresponse = 0
+        nonresponse_travel = 0
         slope = None
         settle_rebound = INITIAL_SETTLE_REBOUND_N
         tension = self._measure(axis, info)
@@ -422,6 +460,19 @@ class K2BeltTension:
                 measured_slope = delta_tension / delta_position
                 slope = (measured_slope if slope is None else
                          .5 * (slope + measured_slope))
+            if (moves and delta_position * delta_tension
+                    < abs(delta_position) * MIN_SLOPE_CHANGE_N):
+                nonresponse += 1
+                nonresponse_travel += abs(delta_position)
+            elif moves:
+                nonresponse = 0
+                nonresponse_travel = 0
+            if (nonresponse >= 2
+                    and nonresponse_travel >= MIN_SLOPE_TRAVEL_UNITS):
+                raise gcmd.error(
+                    "Belt %s did not respond consistently to two "
+                    "isolated adjustment batches. %s" %
+                    (axis, MANUAL_GUIDE))
             if moves and abs(target - tension) <= NEAR_TARGET_ERROR_N:
                 observed_rebound = max(
                     0., min(MAX_SETTLE_REBOUND_N,
@@ -434,14 +485,17 @@ class K2BeltTension:
             if abs(target - tension) <= target * self.tolerance:
                 settled_in_band += 1
                 if settled_in_band >= SETTLE_PASSES:
-                    if not final_trim_done:
-                        self._final_trim(gcmd, axis, info, tension, target)
-                        final_trim_done = True
-                        settled_in_band = SETTLE_PASSES - 1
-                        gcmd.respond_info(
-                            "Final belt confirmation sweep and measurement")
-                        continue
-                    return tension
+                    self._settle_head_cycle(toolhead)
+                    tension = self._measure(axis, info)
+                    self._check_tension_range(gcmd, axis, tension)
+                    gcmd.respond_info(
+                        "Belt %s final verification: %.1f N, slider=%d "
+                        "(%.2f mm)" %
+                        (axis, tension, info["position"],
+                         info["position"] / UNITS_PER_MM))
+                    if abs(target - tension) <= target * self.tolerance:
+                        return tension
+                    settled_in_band = 0
             else:
                 settled_in_band = 0
             if total_moves >= MAX_ADJUSTMENTS:
@@ -455,24 +509,6 @@ class K2BeltTension:
                             else info["position"] == 0)
                 if at_limit:
                     return tension
-
-    def _final_trim(self, gcmd, axis, info, tension, target):
-        if abs(target - tension) <= target * FINAL_TRIM_THRESHOLD + 1.e-6:
-            return
-        tightening = tension < target
-        if info["position"] == (self.slider_max if tightening else 0):
-            return
-        start_position = info["position"]
-        try:
-            self._move_slider(gcmd, axis, info, tightening, 1)
-        finally:
-            if info["position"] != start_position:
-                self._save_position(gcmd, axis, info)
-        gcmd.respond_info(
-            "Belt %s final trim: %s 1 unit; slider=%d (%.2f mm); "
-            "settling and measuring again" %
-            (axis, "tighten" if tightening else "loosen",
-             info["position"], info["position"] / UNITS_PER_MM))
 
     def _settle_head_cycle(self, toolhead):
         # Match Creality's out-and-back CoreXY motor sweep. Sensor readings
