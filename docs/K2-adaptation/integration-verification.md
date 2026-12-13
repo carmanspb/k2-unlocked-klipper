@@ -30,6 +30,29 @@ git diff --check
 
 For automated verification and release preparation, follow the [shared K2 Unlocked release pipeline](https://github.com/carmanspb/k2-unlocked/blob/develop/docs/development/package-releases.md).
 
+## Host CPU scheduling
+
+The OpenRC service leaves Klipper unrestricted by default. Its Python reactor,
+native step-generation workers, and communication threads can use the CPUs
+available to the service. The existing nice level remains `-5`; this is a
+scheduler preference, not a real-time guarantee or a reserved CPU.
+
+An optional override in `/etc/conf.d/k2-klipper` retains explicit affinity:
+
+```sh
+klipper_cpu="1"
+```
+
+Set `klipper_cpu=""` or remove the override to restore unrestricted scheduling.
+Explicit affinity requires `taskset` from `util-linux-misc`. A pre-existing
+CPU override continues to take effect after an update. Apply service changes
+only while the printer is idle; restarting Klipper interrupts its connection.
+
+Compare scheduling policies with the same print workload, camera viewers,
+and network traffic. Check Klipper buffer time, scheduling delays, MCU errors,
+retransmissions, and per-thread CPU use. Lower average CPU use alone does not
+prove better timing. Process affinity does not set USB or Wi-Fi IRQ affinity.
+
 ## Companion contracts
 
 [Companion configuration PR #3](https://github.com/carmanspb/k2-unlocked-config/pull/3)
