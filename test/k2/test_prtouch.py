@@ -328,7 +328,7 @@ class PRTouchTests(unittest.TestCase):
         self.printer.objects['fan'] = model
         self.printer.objects['fan_generic auxiliary_fan'] = side
         with self.assertRaisesRegex(RuntimeError, 'probe failed'):
-            with wrapper._blow_during_home(toolhead):
+            with wrapper._contact_fans(toolhead):
                 raise RuntimeError('probe failed')
         self.assertEqual([c.args[0] for c in
                           model.fan.set_speed_from_command.call_args_list],
@@ -341,7 +341,7 @@ class PRTouchTests(unittest.TestCase):
         wrapper = self.wrapper
         model = self.printer.objects['fan'] = mock.Mock()
         side = self.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
-        with wrapper._blow_during_home(self.printer.objects['toolhead']):
+        with wrapper._contact_fans(self.printer.objects['toolhead']):
             model.fan.set_speed_from_command.assert_called_once_with(1.)
             side.fan.set_speed_from_command.assert_called_once_with(1.)
         for fan in (model.fan, side.fan):
@@ -367,9 +367,31 @@ class PRTouchTests(unittest.TestCase):
             lambda speed: events.append(('model', speed)))
         side.fan.set_speed_from_command.side_effect = (
             lambda speed: events.append(('side', speed)))
-        with wrapper._blow_during_home(
-                toolhead, contact_z=0., travel_speed=200.):
+        wrapper.stage_contact_approach(toolhead, 0.)
+        with wrapper._contact_fans(toolhead):
             events.append(('probe', 1.))
         self.assertEqual(events, [
             ('move', 15., 200.), ('model', 1.), ('side', 1.),
             ('probe', 1.), ('model', 0.), ('side', 0.)])
+
+    def test_regular_home_and_tilt_share_contact_fan_owner(self):
+        wrapper = self.wrapper
+        toolhead = self.printer.objects['toolhead']
+        position = [175., 175., 175., 0.]
+        toolhead.get_position.side_effect = lambda: list(position)
+        toolhead.manual_move.side_effect = (
+            lambda target, speed: position.__setitem__(2, target[2]))
+        model = self.printer.objects['fan'] = mock.Mock()
+        side = self.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
+        homing_obj = self.printer.objects['homing'] = mock.Mock()
+        homing_obj.probing_move.return_value = [175., 175., 0.]
+        gcmd = mock.Mock()
+        for command in ('G28', 'Z_TILT_ADJUST'):
+            gcmd.get_command.return_value = command
+            wrapper.probing_move([175., 175., -3.], 1., gcmd)
+        toolhead.manual_move.assert_called_once_with(
+            [None, None, 15.], wrapper.home_travel_speed)
+        for fan in (model.fan, side.fan):
+            self.assertEqual([c.args[0] for c in
+                              fan.set_speed_from_command.call_args_list],
+                             [1., 0., 1., 0.])
