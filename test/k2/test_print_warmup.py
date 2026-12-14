@@ -22,8 +22,8 @@ class WarmupCommandRegistrationTest(unittest.TestCase):
 
         load_config(config_for(printer, "k2_print_warmup"))
 
-        self.assertIn("KTU_PRINT_WARMUP", gcode.ready_gcode_handlers)
-        self.assertIn("KTU_WAIT_FOR_CHAMBER", gcode.ready_gcode_handlers)
+        self.assertIn("PRINT_WARMUP", gcode.ready_gcode_handlers)
+        self.assertIn("WAIT_FOR_CHAMBER", gcode.ready_gcode_handlers)
 
 
 class PrintWarmupTest(unittest.TestCase):
@@ -66,7 +66,7 @@ class PrintWarmupTest(unittest.TestCase):
         command.get_float.side_effect = (
             lambda key, *args, **kwargs: bed if key == "BED_TEMP" else chamber)
         command.error.side_effect = lambda message: RuntimeError(message)
-        self.warmup.cmd_KTU_PRINT_WARMUP(command)
+        self.warmup.cmd_PRINT_WARMUP(command)
 
     def test_soak_starts_when_bed_is_stable(self):
         self.bed.get_temp.side_effect = (
