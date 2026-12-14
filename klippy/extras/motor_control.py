@@ -4987,6 +4987,22 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             )
         return None
 
+    def wait_for_homing_ready(self, timeout=20.0):
+        """Let the asynchronous motor startup finish before a K2 G28."""
+        deadline = self.reactor.monotonic() + timeout
+        while self._startup_started and not self._startup_complete:
+            now = self.reactor.monotonic()
+            if now >= deadline:
+                raise self.printer.command_error(
+                    "Motor control startup timed out before homing")
+            if self.printer.is_shutdown():
+                raise self.printer.command_error(
+                    "Printer shut down while motor control was starting")
+            self.reactor.pause(min(now + 0.05, deadline))
+        blocker = self.get_homing_fault_blocker()
+        if blocker is not None:
+            raise self.printer.command_error(blocker)
+
     def _query_protection_axes(
         self, axes, data: int, timeout: float, source: str
     ) -> dict:
