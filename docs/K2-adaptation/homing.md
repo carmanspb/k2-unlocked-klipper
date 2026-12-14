@@ -35,8 +35,9 @@ temporary position for service travel. On single-Z models without alignment,
 unknown Z first requires a contact home to establish safe travel clearance,
 then wipes and repeats the contact home. When Z is already known, the wipe
 precedes the only contact home. A failed alignment or wipe stops before the
-final contact home. Print startup may perform another clean after heating or
-purging before its final `PRTOUCH_HOME`.
+final contact home. The Config print workflow calls `Z_TILT_ADJUST` on K2 Plus
+so each print performs one nozzle clean before side sampling and final precise
+Z homing.
 
 ## Abort and failure cleanup
 

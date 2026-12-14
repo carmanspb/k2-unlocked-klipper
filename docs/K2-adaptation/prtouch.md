@@ -45,14 +45,20 @@ travel distance; they do not turn arbitrary errors into retries.
 ## Direct operations
 
 `PRTOUCH_HOME` performs bounded multi-sample contact homing in a managed
-homing session, with optional configured thermal-expansion compensation.
-The K2 `G28 Z` sequence uses the probe for a single-contact home; it does not
-run `PRTOUCH_HOME`. Call `PRTOUCH_HOME` explicitly when a precise Z reference
-is needed, after any bed or nozzle preparation that could change that reference.
-Unknown Z requires bottom-switch alignment; it is never seeded from an assumed
-height. X/Y must already be homed. Failure invalidates the homing state and
-runs coordinated cleanup. Nozzle-contact coordinates, travel and temperatures
-must come from the qualified printer profile.
+homing session. By default it travels to configured `home_xy` and uses the
+profile's `z_offset`. `CURRENT_XY=1` instead stays at the current X/Y and sets
+nozzle contact to Z zero; it requires known XYZ. `PRINT_TEMP` optionally applies
+configured thermal-expansion compensation. The K2 `G28 Z` sequence still uses
+the probe for a single-contact home.
+
+The precision mode defaults to three accepted contacts. `SAMPLES=1
+MAX_SAMPLES=1 MAX_NOISY=0` selects a quick, single-contact reference for
+preparation. The K2 Plus `Z_TILT_ADJUST` macro uses that temporary reference
+only when Z is unknown, cleans once, measures both sides, then calls the
+default precision mode for the final Z reference. The driver never assumes
+an unknown Z height: K2 Plus uses monitored Z-alignment preparation. Failure
+invalidates the homing state and runs coordinated cleanup. Callers must home
+X/Y, clear an active mesh, and clean the nozzle before a final precision home.
 
 `PRTOUCH_SCRUB` retains Jacob's contact-based scrub implementation. It requires
 an `[extended_zone_transform]` profile section, loaded during configuration.
@@ -80,12 +86,10 @@ compensation and scrub behavior. Check the exact profile's existing primary
 probe and mixed workflow after enabling the secondary driver.
 No live contact probing, cleaning, deployment or flashing was performed.
 
-## Existing Cartographer command contract
+## Cartographer reference command
 
-`PRTOUCH_HOME_Z` supports the existing `k2-unlocked-cartographer` macro contract:
-it samples nozzle contact at the current X/Y position and sets that contact to
-Z zero. XYZ must already be homed. It uses the same detector, bounded sampling
-and managed homing cancellation as `PRTOUCH_HOME`, without travel to `home_xy`.
-`PRTOUCH_HOME` retains its configured `home_xy` and `z_offset` behavior.
-The existing Cartographer reference-calibration and scan workflow stays in its
-configuration repository; this command does not select or calibrate Cartographer.
+Cartographer commissioning calls `PRTOUCH_HOME CURRENT_XY=1` after
+its own `G28` and move to the reference point. This uses the same bounded
+sampling and managed cancellation as center homing, without travel to `home_xy`.
+`PRTOUCH_HOME_Z` remains an alias for older configurations. Neither command
+selects or calibrates Cartographer; its scan calibration remains a separate step.
