@@ -352,14 +352,26 @@ class HostTests(unittest.TestCase):
     def test_homing_waits_for_asynchronous_startup(self):
         self.control._handle_serial485_ready()
         original_pause = self.printer.reactor.pause
+        running_step = False
 
         def advance(deadline):
+            nonlocal running_step
             original_pause(deadline)
-            self.control._startup_handler(deadline)
+            if not running_step and not self.control._startup_complete:
+                running_step = True
+                try:
+                    self.control._startup_handler(deadline)
+                finally:
+                    running_step = False
 
         self.printer.reactor.pause = advance
         self.control.wait_for_homing_ready()
         self.assertTrue(self.control.is_ready)
+        self.assertEqual(self.control._startup_step_index,
+                         len(self.control._startup_steps()))
+        enable = self.printer.objects['stepper_enable']
+        enable.set_motors_enable.assert_called_with(
+            ['stepper_x', 'stepper_y'], True)
 
     def test_homing_startup_wait_times_out_without_motion(self):
         self.control._handle_serial485_ready()
