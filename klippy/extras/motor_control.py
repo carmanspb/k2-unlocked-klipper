@@ -3955,7 +3955,25 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                     calibration_timeout=MOTOR_COMMAND_TIMEOUT,
                 ),
             ),
+            ("xy_driver_ready", self._startup_prepare_xy_drivers),
         )
+
+    def _startup_prepare_xy_drivers(self):
+        # The first CoreXY step after startup must not race driver enable.
+        toolhead = self.printer.lookup_object("toolhead")
+        stepper_enable = self.printer.lookup_object("stepper_enable")
+        stepper_enable.set_motors_enable(
+            ["stepper_x", "stepper_y"], True)
+        toolhead.dwell(0.250)
+        toolhead.wait_moves()
+        for axis in ("x", "y"):
+            state = self.axes.target(axis).control_query(
+                timeout=MOTOR_COMMAND_TIMEOUT)
+            _klog("startup %s driver state: enable_pin=%s controller=%s "
+                  "driver=%s", axis, state["enable_pin"],
+                  state["controller_enabled"], state["driver_enabled"])
+            if not state["controller_enabled"] or not state["driver_enabled"]:
+                raise RuntimeError("%s driver did not enable at startup" % axis)
 
     def _startup_discover_serial_targets(self):
         self._require_service_idle()

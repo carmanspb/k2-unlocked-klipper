@@ -70,6 +70,7 @@ class Firmware:
             motor.DEFAULT_REGISTRY_PATH)
         self.requests = []
         self.values = {}
+        self.xy_enabled = False
         self.errors = {}
         self.missing = set()
 
@@ -109,7 +110,8 @@ class Firmware:
         elif func == motor.FUNC_GET:
             payload = struct.pack("<f", 45.)
         elif func == motor.FUNC_CONTROL:
-            payload = b"\x01\x00\x00"
+            payload = (b"\x00\x01\x01" if self.xy_enabled
+                       else b"\x01\x00\x00")
         else:
             raise AssertionError("Unexpected motor operation: %r" % func)
         return serial_485.build_485_frame(
@@ -191,6 +193,10 @@ class Printer:
         self.objects["toolhead"].get_kinematics().get_steppers.return_value = (
             list(self.steppers.values()))
         self.objects["stepper_enable"] = mock.Mock()
+        self.objects["stepper_enable"].set_motors_enable.side_effect = (
+            lambda names, enabled: setattr(
+                self.firmware, "xy_enabled", enabled)
+            if "stepper_x" in names or "stepper_y" in names else None)
         self.objects["stepper_enable"].get_status.return_value = {
             "steppers": {"stepper_x": False, "extruder": False}}
         self.objects["pins"] = mock.Mock()
@@ -330,6 +336,39 @@ class HostTests(unittest.TestCase):
         self.assertIsNone(self.printer.nozzle.response)
         self.assertEqual(self.printer.nozzle.config_commands,
                          ["config_transparent oid=7"])
+
+    def test_startup_enables_and_settles_xy_before_reporting_ready(self):
+        self.start()
+        enable = self.printer.objects["stepper_enable"]
+        toolhead = self.printer.objects["toolhead"]
+        enable.set_motors_enable.assert_called_once_with(
+            ["stepper_x", "stepper_y"], True)
+        toolhead.dwell.assert_called_once_with(0.250)
+        toolhead.wait_moves.assert_called_once_with()
+        self.assertTrue(self.control.is_ready)
+        self.assertIn("startup succeeded",
+                      self.printer.gcode.respond_info.call_args.args[0])
+
+    def test_startup_rejects_a_driver_that_did_not_enable(self):
+        self.control.auto_retry = False
+        original = self.printer.firmware.reply
+
+        def driver_off(packet, **kwargs):
+            if bytes(packet)[3] == motor.FUNC_CONTROL:
+                return serial_485.build_485_frame(
+                    bytes(packet)[0], motor.FUNC_CONTROL, b"\x01\x00\x00")
+            return original(packet, **kwargs)
+
+        bus = self.printer.objects["serial_485 serial485"]
+        bus.cmd_send_data_with_response.side_effect = (
+            lambda packet, *args, **kwargs: driver_off(packet))
+        self.control._handle_serial485_ready()
+        for _ in range(20):
+            result = self.control._startup_handler(100.)
+            if result == self.printer.reactor.NEVER:
+                break
+        self.assertFalse(self.control.is_ready)
+        self.assertIn("driver did not enable", self.control._startup_error)
 
     def test_controller_disable_synchronizes_host_and_unhomes(self):
         self.start()
