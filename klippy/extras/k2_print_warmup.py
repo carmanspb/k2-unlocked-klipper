@@ -92,10 +92,11 @@ class PrintWarmup:
         self.cancelled = False
         try:
             self.gcode.run_script_from_command("M141 S%.3f" % chamber_target)
+            chamber_heated = False
             if chamber_assist is not None:
-                self._heat_chamber(gcmd, bed, bed_target, chamber_target,
-                                   chamber_assist)
-            self._settle_bed(gcmd, bed, bed_target, chamber_assist is not None)
+                chamber_heated = self._heat_chamber(
+                    gcmd, bed, bed_target, chamber_target, chamber_assist)
+            self._settle_bed(gcmd, bed, bed_target, chamber_heated)
         except self.printer.command_error:
             heaters.turn_off_all_heaters()
             raise
@@ -104,12 +105,13 @@ class PrintWarmup:
         chamber = self.printer.lookup_object("heaters").lookup_heater(
             "chamber_heater")
         if chamber.get_temp(self.reactor.monotonic())[0] >= chamber_target:
-            return
+            return False
         gcmd.respond_info("Warming chamber with bed assist")
         bed.set_temp(max(bed_target, assist.bed_temp))
         self._wait(gcmd, assist.timeout,
                    lambda now: chamber.get_temp(now)[0] >= chamber_target,
                    "Chamber did not reach its target before warmup timed out")
+        return True
 
     def _settle_bed(self, gcmd, bed, target, chamber_heated):
         bed.set_temp(target)

@@ -85,3 +85,36 @@ class ExtendedZoneTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'movement failed'):
             handler(mock.Mock())
         original.assert_not_called()
+
+    def test_service_move_restores_relative_mode(self):
+        self.toolhead.get_status.return_value = {'homed_axes': 'xyz'}
+        self.transform._active_skew = lambda: None
+        move = self.printer.objects['gcode_move']
+        move.get_status.return_value = {
+            'absolute_coordinates': False,
+            'position': [0., 340., 5., 0.],
+            'gcode_position': [0., 340., 5., 0.],
+        }
+        self.transform.service_move(x=175., y=345., velocity=3000.)
+        self.assertEqual(
+            [call.args[0] for call in
+             self.printer.gcode.run_script_from_command.call_args_list],
+            ['G90', 'G0 X175 Y345 F3000', 'G91'])
+
+    def test_service_move_restores_relative_mode_after_error(self):
+        self.toolhead.get_status.return_value = {'homed_axes': 'xyz'}
+        self.transform._active_skew = lambda: None
+        move = self.printer.objects['gcode_move']
+        move.get_status.return_value = {
+            'absolute_coordinates': False,
+            'position': [0., 340., 5., 0.],
+            'gcode_position': [0., 340., 5., 0.],
+        }
+        self.printer.gcode.run_script_from_command.side_effect = [
+            None, RuntimeError('move failed'), None]
+        with self.assertRaisesRegex(RuntimeError, 'move failed'):
+            self.transform.service_move(x=175., y=345., velocity=3000.)
+        self.assertEqual(
+            [call.args[0] for call in
+             self.printer.gcode.run_script_from_command.call_args_list],
+            ['G90', 'G0 X175 Y345 F3000', 'G91'])

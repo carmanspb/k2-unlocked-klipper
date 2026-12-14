@@ -193,6 +193,7 @@ class ZConfigTests(unittest.TestCase):
             align._handle_connect()
             align._toolhead.get_last_move_time.return_value = 100.25
             enable = printer.objects['stepper_enable']
+            enable.set_motors_enable.side_effect = None
             enable.set_motors_enable.return_value = True
             self.assertEqual(align._enable_z_align_steppers(), 100.25)
             self.assertEqual(enable.set_motors_enable.call_args_list,
