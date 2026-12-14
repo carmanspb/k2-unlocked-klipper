@@ -131,6 +131,8 @@ class ZConfigTests(unittest.TestCase):
         parser.read_dict({
             'z_align': {'endstop_pin_z': 'PA15'} if single_z else {},
             'printer': {'kinematics': 'corexy'},
+            'motor_control': {'motor_axes': 'x, y' if single_z
+                              else 'x, y, z, z1'},
             'stepper_z': {'step_pin': 'PA1', 'dir_pin': '!PA2'},
             'stepper_z1': {'step_pin': 'PA3', 'dir_pin': 'PA4'}})
         config = ConfigWrapper(printer, parser, {}, 'z_align')
@@ -138,6 +140,8 @@ class ZConfigTests(unittest.TestCase):
         printer.objects['pins'] = PrinterPins()
         printer.objects['pins'].register_chip('mcu', mcu)
         mcu.create_oid.return_value = 7
+        mcu.estimated_print_time.side_effect = lambda now: now
+        mcu.setup_pin.side_effect = lambda _kind, _params: mock.Mock()
         axes = ('z',) if single_z else ('z', 'z1')
         steppers = [printer.steppers[axis] for axis in axes]
         for stepper in steppers:
@@ -161,9 +165,14 @@ class ZConfigTests(unittest.TestCase):
             self.assertEqual(len(commands), 2)
             self.assertIn('zes_pin=PA15', commands[1])
             align._handle_connect()
+            printer.steppers['z'].get_last_dir_level.return_value = 1
             align._restore_z_stepper_pins()
             motor = printer.objects['motor_control']
             motor.pin_manager._schedule_sequence.assert_not_called()
+            step_pin, _ = align._unmanaged_z_pins['step']
+            dir_pin, _ = align._unmanaged_z_pins['dir']
+            step_pin.set_digital.assert_called_once_with(100.05, 0)
+            dir_pin.set_digital.assert_called_once_with(100.053, 0)
             self.assertFalse(align._z_protection_active())
             motor.query_kinematic_protection_status.assert_not_called()
 

@@ -138,6 +138,22 @@ class ZAlign:
         self._main_mcu = mcu.get_printer_mcu(self.printer, "mcu")
         self._oidz = self._main_mcu.create_oid()
         self._main_mcu.register_config_callback(self._build_config)
+        self._unmanaged_z_pins = {}
+        managed_axes = {
+            axis.strip() for axis in config.getsection("motor_control")
+            .get("motor_axes").lower().split(",")
+        }
+        if len(self.endstop_pin_z) == 1 and "z" not in managed_axes:
+            pins = self.printer.lookup_object("pins")
+            stepper_z = config.getsection("stepper_z")
+            for kind in ("step", "dir"):
+                desc = stepper_z.get(kind + "_pin")
+                pins.allow_multi_use_pin(desc.lstrip("!^~"))
+                pin = pins.setup_pin("digital_out", desc)
+                invert = pins.parse_pin(desc, can_invert=True)["invert"]
+                pin.setup_max_duration(0.0)
+                pin.setup_start_value(invert, invert)
+                self._unmanaged_z_pins[kind] = (pin, invert)
         self._safety_endstop = None
         safety_pin = config.get("safety_endstop_pin", None)
         if safety_pin is not None:
@@ -725,8 +741,26 @@ class ZAlign:
         for stepper in self._z_steppers():
             axis = stepper.get_name().removeprefix("stepper_")
             if axis not in motor.kinematic_axes:
-                # The K2 Pro's single Z uses a TMC driver, not the motor
-                # controller's shared STEP/DIR address straps.
+                # The MCU has driven these pins directly. Restore both to
+                # Klipper's tracked state before its next step sequence.
+                if axis == "z" and self._unmanaged_z_pins:
+                    start = (self._main_mcu.estimated_print_time(
+                        self.reactor.monotonic()) + 0.05)
+                    deadline = start
+                    for index, (kind, level) in enumerate((
+                        ("step", 0), ("dir", stepper.get_last_dir_level())
+                    )):
+                        pin, invert = self._unmanaged_z_pins[kind]
+                        deadline = start + index * 0.003
+                        pin.set_digital(deadline, level ^ invert)
+                    deadline += 0.010
+                    while True:
+                        now = self.reactor.monotonic()
+                        remaining = (deadline -
+                                     self._main_mcu.estimated_print_time(now))
+                        if remaining <= 0.0:
+                            break
+                        self.reactor.pause(now + remaining)
                 continue
             sequence.extend((
                 ("motor_%s_step" % axis, 0),
