@@ -163,6 +163,7 @@ class PRTouchTests(unittest.TestCase):
         toolhead = self.printer.objects['toolhead']
         toolhead.get_status.return_value = {'homed_axes': 'xyz'}
         gcmd = mock.Mock()
+        gcmd.get_int.side_effect = lambda key, default=0, **kw: default
         gcmd.get_float.side_effect = lambda key, default=None, **kw: default
 
         def sample(command):
@@ -173,6 +174,20 @@ class PRTouchTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'sample stop'):
             wrapper.cmd_PRTOUCH_HOME(gcmd)
         toolhead.set_position.assert_not_called()
+
+    def test_home_selects_center_or_current_xy_with_one_command(self):
+        command = mock.Mock()
+        command.get_int.side_effect = lambda key, default=0, **kw: default
+        self.wrapper._managed_home = mock.Mock()
+        self.wrapper.cmd_PRTOUCH_HOME(command)
+        self.wrapper._managed_home.assert_called_once_with(
+            command, current_xy=False)
+
+        self.wrapper._managed_home.reset_mock()
+        command.get_int.side_effect = lambda key, default=0, **kw: 1
+        self.wrapper.cmd_PRTOUCH_HOME(command)
+        self.wrapper._managed_home.assert_called_once_with(
+            command, current_xy=True)
 
     def test_scrub_requires_configured_service_zone_before_motion(self):
         gcmd = mock.Mock()

@@ -988,6 +988,7 @@ class PRTouchEndstopWrapper:
     cmd_PRTOUCH_HOME_help = (
         "Multi-sample Z home with the nozzle probe "
         "(more accurate than a single G28 Z touch). "
+        "CURRENT_XY=1 sets contact zero at the current X/Y position. "
         "Optional PRINT_TEMP applies thermal_expansion compensation."
     )
 
@@ -1001,7 +1002,8 @@ class PRTouchEndstopWrapper:
         return self._managed_home(gcmd, current_xy=True)
 
     def cmd_PRTOUCH_HOME(self, gcmd):
-        return self._managed_home(gcmd)
+        current_xy = bool(gcmd.get_int("CURRENT_XY", 0, minval=0, maxval=1))
+        return self._managed_home(gcmd, current_xy=current_xy)
 
     def _managed_home(self, gcmd, current_xy=False):
         homing = self.printer.lookup_object("homing")
