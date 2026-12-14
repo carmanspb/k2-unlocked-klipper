@@ -356,7 +356,7 @@ class ExtendedZoneTransform:
     def service_move(self, x=None, y=None, velocity=None):
         """Travel to a machine XY point at a G-code feedrate (mm/min).
 
-        Callers must have G90 active. With Z homed this is a G0, which keeps
+        With Z homed this is a G0, which keeps
         bed mesh compensation so travel holds the hop above the bed and
         print. G-code offsets and skew correction place the print, not the
         frame, so the G0 is aimed where they will land it on the target.
@@ -405,7 +405,15 @@ class ExtendedZoneTransform:
             for name, value, offset in zip("XY", target, offsets)
             if value is not None
         )
-        self.gcode.run_script_from_command("G0%s F%.0f" % (words, velocity))
+        relative = not status.get("absolute_coordinates", True)
+        if relative:
+            self.gcode.run_script_from_command("G90")
+        try:
+            self.gcode.run_script_from_command(
+                "G0%s F%.0f" % (words, velocity))
+        finally:
+            if relative:
+                self.gcode.run_script_from_command("G91")
 
     def _inside_travel(self, axis, value):
         """Step a machine target that sits on a travel limit just inside it.

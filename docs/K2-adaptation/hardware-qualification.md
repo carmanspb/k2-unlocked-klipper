@@ -38,8 +38,8 @@ when Cartographer is the primary probe.
 
 With a clean nozzle and safe temperatures, verify PRTouch arming and repeated
 contact spread. An unarmed detector, malformed acknowledgment or aborted sample
-must prevent a Z frame update. Test `PRTOUCH_HOME` at configured home coordinates
-and `PRTOUCH_HOME_Z` at the existing mesh reference point. Confirm the existing
+must prevent a Z frame update. Test `HOME_Z_PRECISE` at configured home coordinates
+and `HOME_Z_PRECISE CURRENT_XY=1` at the existing mesh reference point. Confirm the existing
 Cartographer macro establishes the scan reference without an unexpected X/Y move.
 Do not accept meshes until the independently measured reference is repeatable.
 

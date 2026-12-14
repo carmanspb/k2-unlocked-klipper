@@ -44,21 +44,22 @@ travel distance; they do not turn arbitrary errors into retries.
 
 ## Direct operations
 
-`PRTOUCH_HOME` performs bounded multi-sample contact homing in a managed
-homing session. By default it travels to configured `home_xy` and uses the
+`HOME_Z_PRECISE` performs bounded multi-sample contact homing in a managed
+homing session. It homes missing axes and cleans once by default. `CLEAN=0`
+lets a caller that already cleaned the nozzle avoid a second wipe. By default
+it travels to configured `home_xy` and uses the
 profile's `z_offset`. `CURRENT_XY=1` instead stays at the current X/Y and sets
 nozzle contact to Z zero; it requires known XYZ. `PRINT_TEMP` optionally applies
 configured thermal-expansion compensation. The K2 `G28 Z` sequence still uses
 the probe for a single-contact home.
 
-The precision mode defaults to three accepted contacts. `SAMPLES=1
-MAX_SAMPLES=1 MAX_NOISY=0` selects a quick, single-contact reference for
-preparation. The K2 Plus `Z_TILT_ADJUST` macro uses that temporary reference
-only when Z is unknown, cleans once, measures both sides, then calls the
-default precision mode for the final Z reference. The driver never assumes
-an unknown Z height: K2 Plus uses monitored Z-alignment preparation. Failure
-invalidates the homing state and runs coordinated cleanup. Callers must home
-X/Y, clear an active mesh, and clean the nozzle before a final precision home.
+The precision mode defaults to three accepted contacts. Shared `PREPARE_Z`
+clears the mesh, homes missing axes, cleans once, aligns the independent Z
+motors when present, and calls `HOME_Z_PRECISE CLEAN=0`. `START_PRINT` and
+the K2 Plus `Z_TILT_ADJUST` use this same path. K2 Plus uses monitored bottom
+alignment before its fast contact home; K2 Pro takes an initial contact to
+establish safe Z travel. Failure invalidates homing state and runs coordinated
+cleanup.
 
 `PRTOUCH_SCRUB` retains Jacob's contact-based scrub implementation. It requires
 an `[extended_zone_transform]` profile section, loaded during configuration.
@@ -88,8 +89,10 @@ No live contact probing, cleaning, deployment or flashing was performed.
 
 ## Cartographer reference command
 
-Cartographer commissioning calls `PRTOUCH_HOME CURRENT_XY=1` after
+Cartographer commissioning calls `HOME_Z_PRECISE CURRENT_XY=1 CLEAN=0` after
 its own `G28` and move to the reference point. This uses the same bounded
 sampling and managed cancellation as center homing, without travel to `home_xy`.
-`PRTOUCH_HOME_Z` remains an alias for older configurations. Neither command
-selects or calibrates Cartographer; its scan calibration remains a separate step.
+`PRTOUCH_HOME` and `PRTOUCH_HOME_Z` were removed; migrate callers to
+`HOME_Z_PRECISE`, using `CURRENT_XY=1` for the former current-position command.
+This command does not select or calibrate Cartographer; its scan calibration
+remains a separate step.

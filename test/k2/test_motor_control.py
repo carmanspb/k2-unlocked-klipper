@@ -349,6 +349,38 @@ class HostTests(unittest.TestCase):
         self.assertIn("startup succeeded",
                       self.printer.gcode.respond_info.call_args.args[0])
 
+    def test_homing_waits_for_asynchronous_startup(self):
+        self.control._handle_serial485_ready()
+        original_pause = self.printer.reactor.pause
+        running_step = False
+
+        def advance(deadline):
+            nonlocal running_step
+            original_pause(deadline)
+            if not running_step and not self.control._startup_complete:
+                running_step = True
+                try:
+                    self.control._startup_handler(deadline)
+                finally:
+                    running_step = False
+
+        self.printer.reactor.pause = advance
+        self.control.wait_for_homing_ready()
+        self.assertTrue(self.control.is_ready)
+        self.assertEqual(self.control._startup_step_index,
+                         len(self.control._startup_steps()))
+        enable = self.printer.objects['stepper_enable']
+        enable.set_motors_enable.assert_called_with(
+            ['stepper_x', 'stepper_y'], True)
+
+    def test_homing_startup_wait_times_out_without_motion(self):
+        self.control._handle_serial485_ready()
+        with self.assertRaisesRegex(RuntimeError, 'timed out'):
+            self.control.wait_for_homing_ready(timeout=.1)
+        self.assertFalse(self.control.is_ready)
+        enable = self.printer.objects['stepper_enable']
+        enable.set_motors_enable.assert_not_called()
+
     def test_startup_rejects_a_driver_that_did_not_enable(self):
         self.control.auto_retry = False
         original = self.printer.firmware.reply
@@ -369,6 +401,32 @@ class HostTests(unittest.TestCase):
                 break
         self.assertFalse(self.control.is_ready)
         self.assertIn("driver did not enable", self.control._startup_error)
+        self.assertFalse(self.printer.firmware.xy_enabled)
+        enable = self.printer.objects["stepper_enable"]
+        enable.set_motors_enable.assert_called_with(
+            ["stepper_x", "stepper_y"], False)
+
+    def test_transient_xy_query_failure_leaves_startup_retryable(self):
+        self.start()
+        enable = self.printer.objects["stepper_enable"]
+        enable.set_motors_enable.reset_mock()
+        ready = {"enable_pin": 0, "controller_enabled": True,
+                 "driver_enabled": True}
+        with mock.patch.object(
+            motor.MotorAxisTarget, "control_query",
+            side_effect=[RuntimeError("query timeout"), ready, ready],
+        ):
+            with self.assertRaisesRegex(RuntimeError, "query timeout"):
+                self.control._startup_prepare_xy_drivers()
+            self.assertFalse(self.printer.firmware.xy_enabled)
+            self.assertTrue(self.control._startup_allow_auto_retry)
+            self.control._startup_prepare_xy_drivers()
+        self.assertTrue(self.printer.firmware.xy_enabled)
+        self.assertEqual(
+            enable.set_motors_enable.call_args_list,
+            [mock.call(["stepper_x", "stepper_y"], True),
+             mock.call(["stepper_x", "stepper_y"], False),
+             mock.call(["stepper_x", "stepper_y"], True)])
 
     def test_controller_disable_synchronizes_host_and_unhomes(self):
         self.start()

@@ -23,7 +23,8 @@ class K2Homing:
         self.z_service_speed = config.getfloat("z_service_speed", 5., above=0.)
         self.xy_backoff_accel = config.getfloat(
             "xy_backoff_accel", 500., above=0.)
-        config.getfloat("probe_max_temperature", 150., above=0.)
+        self.probe_max_temperature = config.getfloat(
+            "probe_max_temperature", 150., above=0.)
         self.reactor = self.printer.get_reactor()
         self.homing = self.printer.load_object(config, "homing")
         self.gcode = self.printer.lookup_object("gcode")
@@ -49,6 +50,8 @@ class K2Homing:
             raise gcmd.error("Home X and Y before Z, or use G28")
 
         managed = self.printer.lookup_object("motor_control", None)
+        if managed is not None:
+            managed.wait_for_homing_ready()
         owned = (managed is not None
                  and not self.homing.has_active_homing_session())
         try:
@@ -113,6 +116,8 @@ class K2Homing:
                     self._move(toolhead, zone, [None, None, clearance],
                                self.z_service_speed)
             self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=1")
+            if "z" in homed:
+                probe.stage_contact_approach(toolhead)
             self._home_axis("z")
             self._move(toolhead, zone, [None, None, clearance],
                        self.z_service_speed)

@@ -91,7 +91,7 @@ class K2HomingTest(unittest.TestCase):
                       "'stepper_y': True}", starts[1])
         gcode = self.printer.objects["gcode"]
         gcode.run_script_from_command.assert_not_called()
-        self.probe.cmd_PRTOUCH_HOME.assert_not_called()
+        self.probe.cmd_HOME_Z_PRECISE.assert_not_called()
 
     def test_bare_g28_homes_y_then_x_then_z(self):
         self.z_align.perform_blocking_rise.side_effect = (
@@ -104,7 +104,8 @@ class K2HomingTest(unittest.TestCase):
         self.z_align.start_prepare.assert_called_once_with()
         self.z_align.wait_prepare_complete.assert_called_once_with()
         self.z_align.perform_blocking_rise.assert_called_once_with()
-        self.probe.cmd_PRTOUCH_HOME.assert_not_called()
+        self.probe.cmd_HOME_Z_PRECISE.assert_not_called()
+        self.probe.stage_contact_approach.assert_not_called()
 
     def test_bare_g28_homes_missing_axes_and_uses_nozzle_probe(self):
         self.homed = "xy"
@@ -112,7 +113,7 @@ class K2HomingTest(unittest.TestCase):
         self.assertEqual(self.moves, [
             (175., 175., None), "NOZZLE_CLEAN RETURN=1",
             "Z", (None, None, 5.)])
-        self.probe.cmd_PRTOUCH_HOME.assert_not_called()
+        self.probe.cmd_HOME_Z_PRECISE.assert_not_called()
         self.moves.clear()
         self.home()
         self.assertEqual(self.moves, [])
@@ -138,6 +139,8 @@ class K2HomingTest(unittest.TestCase):
             (None, None, 5.), (175., 175., None),
             "NOZZLE_CLEAN RETURN=1", "Z", (None, None, 5.)])
         self.z_align.start_prepare.assert_not_called()
+        self.probe.stage_contact_approach.assert_called_once_with(
+            self.toolhead)
 
     def test_without_z_align_rehomes_after_wipe(self):
         self.printer.objects.pop("z_align")
@@ -170,7 +173,7 @@ class K2HomingTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "X endstop failed"):
             self.home("XYZ")
         self.assertEqual(self.moves, ["Y", (None, 4., None)])
-        self.probe.cmd_PRTOUCH_HOME.assert_not_called()
+        self.probe.cmd_HOME_Z_PRECISE.assert_not_called()
         self.toolhead.set_max_velocities.assert_called_with(
             None, 3000., None, None)
 

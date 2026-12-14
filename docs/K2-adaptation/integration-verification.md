@@ -71,7 +71,7 @@ Modern firmware can use the upstream `[lis2dw]` driver.
 For the existing Cartographer workflow, retain PRTouch as the registered probe and
 load the existing scan macros with local scanner hardware/geometry. Use the
 companion scan overlay instead of importing Grant's `[prtouch_mainline]` section
-from the old common include. `PRTOUCH_HOME_Z` establishes contact zero at the
+from the old common include. `HOME_Z_PRECISE CURRENT_XY=1` establishes contact zero at the
 current reference point; it does not replace the scan workflow.
 
 ## Limits of the evidence

@@ -134,6 +134,8 @@ class GCodeMacro:
         self.gcode = printer.lookup_object('gcode')
         self.rename_existing = config.get("rename_existing", None)
         self.cmd_desc = config.get("description", "G-Code macro")
+        self.preserve_gcode_state = config.getboolean(
+            "preserve_gcode_state", False)
         if self.rename_existing is not None:
             if (self.gcode.is_traditional_gcode(self.alias)
                 != self.gcode.is_traditional_gcode(self.rename_existing)):
@@ -194,10 +196,35 @@ class GCodeMacro:
         kwparams['params'] = gcmd.get_command_parameters()
         kwparams['rawparams'] = gcmd.get_raw_command_parameters()
         self.in_script = True
+        saved = False
+        failed = False
         try:
+            if self.preserve_gcode_state:
+                self.gcode.run_script_from_command(
+                    "SAVE_GCODE_STATE NAME=__macro_%s" % self.alias)
+                saved = True
             self.template.run_gcode_from_command(kwparams)
+        except Exception:
+            failed = True
+            raise
         finally:
-            self.in_script = False
+            try:
+                if saved:
+                    try:
+                        self.gcode.run_script_from_command(
+                            "RESTORE_GCODE_STATE NAME=__macro_%s MOVE=0"
+                            % self.alias)
+                    except Exception:
+                        logging.exception(
+                            "Macro %s could not restore G-code state",
+                            self.alias)
+                        self.printer.invoke_shutdown(
+                            "Could not restore G-code state after %s"
+                            % self.alias)
+                        if not failed:
+                            raise
+            finally:
+                self.in_script = False
 
 def load_config_prefix(config):
     return GCodeMacro(config)
