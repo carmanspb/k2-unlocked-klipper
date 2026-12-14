@@ -3962,18 +3962,31 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         # The first CoreXY step after startup must not race driver enable.
         toolhead = self.printer.lookup_object("toolhead")
         stepper_enable = self.printer.lookup_object("stepper_enable")
-        stepper_enable.set_motors_enable(
-            ["stepper_x", "stepper_y"], True)
-        toolhead.dwell(0.250)
-        toolhead.wait_moves()
-        for axis in ("x", "y"):
-            state = self.axes.target(axis).control_query(
-                timeout=MOTOR_COMMAND_TIMEOUT)
-            _klog("startup %s driver state: enable_pin=%s controller=%s "
-                  "driver=%s", axis, state["enable_pin"],
-                  state["controller_enabled"], state["driver_enabled"])
-            if not state["controller_enabled"] or not state["driver_enabled"]:
-                raise RuntimeError("%s driver did not enable at startup" % axis)
+        xy_steppers = ["stepper_x", "stepper_y"]
+        try:
+            stepper_enable.set_motors_enable(xy_steppers, True)
+            toolhead.dwell(0.250)
+            toolhead.wait_moves()
+            for axis in ("x", "y"):
+                state = self.axes.target(axis).control_query(
+                    timeout=MOTOR_COMMAND_TIMEOUT)
+                _klog("startup %s driver state: enable_pin=%s controller=%s "
+                      "driver=%s", axis, state["enable_pin"],
+                      state["controller_enabled"], state["driver_enabled"])
+                if (not state["controller_enabled"]
+                        or not state["driver_enabled"]):
+                    raise RuntimeError(
+                        "%s driver did not enable at startup" % axis)
+        except Exception:
+            # The next attempt begins with serial discovery, which requires
+            # disabled motors. Keep a transient query failure retryable.
+            try:
+                stepper_enable.set_motors_enable(xy_steppers, False)
+            except Exception:
+                self._startup_allow_auto_retry = False
+                _klog("failed disabling XY motors after startup error",
+                      level=logging.exception)
+            raise
 
     def _startup_discover_serial_targets(self):
         self._require_service_idle()
