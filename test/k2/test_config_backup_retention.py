@@ -12,7 +12,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'klippy'))
-from configfile import ConfigAutoSave, ConfigWrapper, prune_printer_config_backups
+from configfile import (ConfigAutoSave, ConfigWrapper,
+                        prune_printer_config_backups)
 from extras import save_config
 
 
@@ -43,11 +44,15 @@ class ConfigBackupRetentionTest(unittest.TestCase):
             link = config.parent / 'printer-20261200_120000.cfg'
             link.symlink_to(config)
 
-            prune_printer_config_backups(str(config), 2)
+            prune_printer_config_backups(str(config), 2,
+                                          str(config.parent / names[3]))
 
-            self.assertEqual(sorted(path.name for path in config.parent.glob('printer-*.cfg')),
-                             ['printer-20261200_120000.cfg', names[2], names[3],
-                              'printer-20261204_bad.cfg', 'printer-overrides.cfg'])
+            remaining = sorted(path.name for path in
+                               config.parent.glob('printer-*.cfg'))
+            self.assertEqual(remaining,
+                             ['printer-20261200_120000.cfg', names[2],
+                              names[3], 'printer-20261204_bad.cfg',
+                              'printer-overrides.cfg'])
             self.assertEqual(config.read_text(), 'current')
             self.assertTrue(link.is_symlink())
 
@@ -56,7 +61,8 @@ class ConfigBackupRetentionTest(unittest.TestCase):
             config = Path(directory) / 'printer.cfg'
             config.write_text('[box]\ncut_pos_x: -5\n')
             for day in range(1, 4):
-                (config.parent / f'printer-2026120{day}_120000.cfg').write_text('old')
+                backup = config.parent / f'printer-2026120{day}_120000.cfg'
+                backup.write_text('old')
             printer = mock.Mock()
             printer.get_start_args.return_value = {'config_file': str(config)}
             autosave = ConfigAutoSave(printer)
@@ -66,19 +72,24 @@ class ConfigBackupRetentionTest(unittest.TestCase):
             gcmd = mock.Mock()
             gcmd.get_int.return_value = 0
 
-            autosave.cmd_SAVE_CONFIG(gcmd)
+            with mock.patch('configfile.time.strftime',
+                            return_value='-20261201_110000'):
+                autosave.cmd_SAVE_CONFIG(gcmd)
 
             backups = sorted(config.parent.glob('printer-*.cfg'))
             self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].name,
+                             'printer-20261201_110000.cfg')
             self.assertIn('cut_pos_x = -6.0000', config.read_text())
-            printer.lookup_object.return_value.request_restart.assert_not_called()
+            request_restart = printer.lookup_object.return_value.request_restart
+            request_restart.assert_not_called()
 
     def test_custom_config_is_not_pruned(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / 'custom.cfg'
             backup = Path(directory) / 'printer-20261201_120000.cfg'
             backup.write_text('keep')
-            prune_printer_config_backups(str(config), 1)
+            prune_printer_config_backups(str(config), 1, str(backup))
             self.assertTrue(backup.exists())
 
 
