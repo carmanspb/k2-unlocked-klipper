@@ -1310,7 +1310,6 @@ class BoxChangeEngine:
         """
         # Whatever the recovery says, nothing feeds while the path is unknown.
         self._refuse_path_conflict(gcmd)
-        prepared_earlier = self.resume_prepared
         self.resume_check(gcmd, retry=True)
         self._refuse_path_conflict(gcmd)
         slot = self.box.last_loaded_slot
@@ -1331,9 +1330,10 @@ class BoxChangeEngine:
             )
         generation = self.box.fault_generation
         temperature = self._resume_temperature(slot)
-        # A load after the prepared change leaves filament short of the nozzle.
+        # A newly fed path still needs its hotend feed and prime. A change
+        # already prepared at the chute only needs its snap retract restored
+        # after RESUME_BASE returns to the print.
         prime = self.box.hotend_feed_pending(slot) or (
-            prepared_earlier or
             (not self.resume_prepared and self.pause_retract is None)
         )
         self._op_start(
