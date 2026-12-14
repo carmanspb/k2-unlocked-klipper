@@ -7,6 +7,26 @@ import sys, os, glob, re, time, logging, configparser, io
 
 error = configparser.Error
 
+def prune_printer_config_backups(cfgname, backup_count, new_backup):
+    # K2 SAVE_CONFIG backups use sortable timestamps. Run on every save,
+    # including RESTART=0, so long-running printers do not accumulate copies.
+    if os.path.basename(cfgname) != 'printer.cfg':
+        return
+    directory = os.path.dirname(cfgname)
+    try:
+        backups = sorted(
+            path for path in glob.glob(os.path.join(directory, 'printer-*.cfg'))
+            if re.fullmatch(r'printer-[0-9]{8}_[0-9]{6}\.cfg',
+                            os.path.basename(path))
+            and os.path.isfile(path) and not os.path.islink(path))
+        if new_backup not in backups:
+            return
+        older = [path for path in backups if path != new_backup]
+        for path in older[:max(0, len(backups) - backup_count)]:
+            os.unlink(path)
+    except OSError:
+        logging.exception('Unable to prune old printer config backups')
+
 
 ######################################################################
 # Config section parsing helper
@@ -239,6 +259,7 @@ AUTOSAVE_HEADER = """
 class ConfigAutoSave:
     def __init__(self, printer):
         self.printer = printer
+        self.backup_count = 2
         self.fileconfig = None
         self.status_save_pending = {}
         self.save_config_pending = False
@@ -399,6 +420,7 @@ class ConfigAutoSave:
             msg = "Unable to write config file during SAVE_CONFIG"
             logging.exception(msg)
             raise gcmd.error(msg)
+        prune_printer_config_backups(cfgname, self.backup_count, backup_name)
         if restart:
             gcode = self.printer.lookup_object('gcode')
             gcode.request_restart('restart')
