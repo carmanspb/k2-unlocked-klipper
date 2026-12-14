@@ -33,6 +33,7 @@ class K2HomingTest(unittest.TestCase):
         self.probe = printer.objects["prtouch"] = mock.Mock()
         self.probe.home_xy = (175., 175.)
         self.probe.register_as_probe = True
+        self.z_align = printer.objects["z_align"] = mock.Mock()
         gcode = printer.objects["gcode"] = mock.Mock()
         gcode.create_gcode_command.side_effect = (
             lambda cmd, line, params: params)
@@ -43,6 +44,8 @@ class K2HomingTest(unittest.TestCase):
         config = config_for(printer, "k2_homing_sequence")
         config.fileconfig.read_dict({"printer": {"kinematics": "corexy"}})
         self.sequence = load_config(config)
+        gcode.run_script_from_command.side_effect = (
+            lambda script: self.moves.append(script))
 
     def native_home(self, params):
         axis = next(iter(params))
@@ -74,17 +77,24 @@ class K2HomingTest(unittest.TestCase):
         self.probe.cmd_PRTOUCH_HOME.assert_not_called()
 
     def test_bare_g28_homes_y_then_x_then_z(self):
+        self.z_align.perform_blocking_rise.side_effect = (
+            lambda: self.moves.append("Z_ALIGN_RISE"))
         self.home()
         self.assertEqual(self.moves, [
             "Y", (None, 4., None), "X", (340., None, None),
-            (175., 175., None), "Z", (None, None, 5.)])
+            (175., 175., None), "Z_ALIGN_RISE", "NOZZLE_CLEAN RETURN=1",
+            "Z", (None, None, 5.)])
+        self.z_align.start_prepare.assert_called_once_with()
+        self.z_align.wait_prepare_complete.assert_called_once_with()
+        self.z_align.perform_blocking_rise.assert_called_once_with()
         self.probe.cmd_PRTOUCH_HOME.assert_not_called()
 
     def test_bare_g28_homes_missing_axes_and_uses_nozzle_probe(self):
         self.homed = "xy"
         self.home()
         self.assertEqual(self.moves, [
-            (175., 175., None), "Z", (None, None, 5.)])
+            (175., 175., None), "NOZZLE_CLEAN RETURN=1",
+            "Z", (None, None, 5.)])
         self.probe.cmd_PRTOUCH_HOME.assert_not_called()
         self.moves.clear()
         self.home()
@@ -94,7 +104,39 @@ class K2HomingTest(unittest.TestCase):
         self.homed = "xyz"
         self.home("X")
         self.assertEqual(
-            self.moves, [(None, None, 5.), "X", (340., None, None)])
+            self.moves, [(None, None, 5.), "Y", (None, 4., None),
+                         "X", (340., None, None), (175., 175., None)])
+
+    def test_explicit_x_homes_y_first_even_when_y_was_homed(self):
+        self.homed = "y"
+        self.home("X")
+        self.assertEqual(self.moves, [
+            "Y", (None, 4., None), "X", (340., None, None),
+            (175., 175., None)])
+
+    def test_wipe_precedes_contact_home_with_known_z(self):
+        self.homed = "xyz"
+        self.home("Z")
+        self.assertEqual(self.moves, [
+            (None, None, 5.), (175., 175., None),
+            "NOZZLE_CLEAN RETURN=1", "Z", (None, None, 5.)])
+        self.z_align.start_prepare.assert_not_called()
+
+    def test_without_z_align_rehomes_after_wipe(self):
+        self.printer.objects.pop("z_align")
+        self.home()
+        self.assertEqual(self.moves, [
+            "Y", (None, 4., None), "X", (340., None, None),
+            (175., 175., None), "Z", (None, None, 5.),
+            "NOZZLE_CLEAN RETURN=1", "Z", (None, None, 5.)])
+
+    def test_failed_wipe_prevents_contact_home(self):
+        self.homed = "xyz"
+        self.printer.objects["gcode"].run_script_from_command.side_effect = (
+            RuntimeError("wiper blocked"))
+        with self.assertRaisesRegex(RuntimeError, "wiper blocked"):
+            self.home("Z")
+        self.assertNotIn("Z", self.moves)
 
     def test_explicit_z_requires_xy_reference(self):
         with self.assertRaisesRegex(RuntimeError, "Home X and Y"):

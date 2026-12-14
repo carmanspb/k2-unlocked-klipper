@@ -37,6 +37,9 @@ class K2Homing:
                 if gcmd.get(axis.upper(), None) is not None]
         if not axes:
             axes = [axis for axis in "yxz" if axis not in homed]
+        # X homing needs a fresh Y reference even for an explicit G28 X.
+        if "x" in axes and "y" not in axes:
+            axes.insert(0, "y")
         if not axes:
             return
         if "z" in axes and any(axis not in homed and axis not in axes
@@ -93,6 +96,21 @@ class K2Homing:
             toolhead.set_max_velocities(None, previous_accel, None, None)
 
         if "z" in axes:
+            # Establish a monitored temporary Z position before service-zone
+            # travel when the nozzle-to-bed reference is still unknown.
+            if "z" not in homed:
+                z_align = self.printer.lookup_object("z_align", None)
+                if z_align is not None:
+                    z_align.start_prepare()
+                    z_align.wait_prepare_complete()
+                    z_align.perform_blocking_rise()
+                else:
+                    # Single-Z models need an initial contact home to obtain
+                    # a safe Z position for travel to the wiper.
+                    self._home_axis("z")
+                    self._move(toolhead, zone, [None, None, clearance],
+                               self.z_service_speed)
+            self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=1")
             self._home_axis("z")
             self._move(toolhead, zone, [None, None, clearance],
                        self.z_service_speed)
