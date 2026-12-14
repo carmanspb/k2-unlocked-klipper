@@ -349,6 +349,26 @@ class HostTests(unittest.TestCase):
         self.assertIn("startup succeeded",
                       self.printer.gcode.respond_info.call_args.args[0])
 
+    def test_homing_waits_for_asynchronous_startup(self):
+        self.control._handle_serial485_ready()
+        original_pause = self.printer.reactor.pause
+
+        def advance(deadline):
+            original_pause(deadline)
+            self.control._startup_handler(deadline)
+
+        self.printer.reactor.pause = advance
+        self.control.wait_for_homing_ready()
+        self.assertTrue(self.control.is_ready)
+
+    def test_homing_startup_wait_times_out_without_motion(self):
+        self.control._handle_serial485_ready()
+        with self.assertRaisesRegex(RuntimeError, 'timed out'):
+            self.control.wait_for_homing_ready(timeout=.1)
+        self.assertFalse(self.control.is_ready)
+        enable = self.printer.objects['stepper_enable']
+        enable.set_motors_enable.assert_not_called()
+
     def test_startup_rejects_a_driver_that_did_not_enable(self):
         self.control.auto_retry = False
         original = self.printer.firmware.reply

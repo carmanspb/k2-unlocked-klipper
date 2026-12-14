@@ -67,13 +67,23 @@ class PrintWarmup:
                 raise gcmd.error("Chamber heater target changed while waiting")
             return temperature >= target
 
-        self._wait(gcmd, assist.timeout, ready,
-                   "Chamber did not reach its target before warmup timed out")
+        auxiliary = self.printer.lookup_object("fan_generic auxiliary_fan",
+                                               None)
+        try:
+            if auxiliary is not None:
+                auxiliary.fan.set_speed_from_command(1.)
+            self._wait(gcmd, assist.timeout, ready,
+                       "Chamber did not reach its target before "
+                       "warmup timed out")
+        finally:
+            if auxiliary is not None:
+                auxiliary.fan.set_speed_from_command(0.)
 
     def cmd_PRINT_WARMUP(self, gcmd):
         bed_target = gcmd.get_float("BED_TEMP", minval=0.)
         chamber_target = gcmd.get_float("CHAMBER_TEMP", 0., minval=0.,
                                         maxval=self.max_chamber_target)
+        park_bed = gcmd.get_int("PARK_BED", 0, minval=0, maxval=1)
         if not math.isfinite(bed_target) or not math.isfinite(chamber_target):
             raise gcmd.error("Print warmup requires finite temperatures")
         heaters = self.printer.lookup_object("heaters")
@@ -89,28 +99,56 @@ class PrintWarmup:
             if chamber_assist.bed_temp > bed.max_temp:
                 raise gcmd.error(
                     "Chamber-assist bed temperature exceeds the heater limit")
+            if park_bed:
+                toolhead = self.printer.lookup_object("toolhead")
+                homed = toolhead.get_status(
+                    self.reactor.monotonic())["homed_axes"]
+                if "z" not in homed:
+                    raise gcmd.error("Home Z before parking the bed for warmup")
         self.cancelled = False
         try:
             self.gcode.run_script_from_command("M141 S%.3f" % chamber_target)
             chamber_heated = False
             if chamber_assist is not None:
                 chamber_heated = self._heat_chamber(
-                    gcmd, bed, bed_target, chamber_target, chamber_assist)
+                    gcmd, bed, bed_target, chamber_target, chamber_assist,
+                    park_bed)
             self._settle_bed(gcmd, bed, bed_target, chamber_heated)
         except self.printer.command_error:
             heaters.turn_off_all_heaters()
             raise
 
-    def _heat_chamber(self, gcmd, bed, bed_target, chamber_target, assist):
+    def _park_bed_for_chamber(self):
+        toolhead = self.printer.lookup_object("toolhead")
+        toolhead.wait_moves()
+        maximum = toolhead.get_kinematics().rails[2].get_range()[1]
+        middle = maximum / 2.
+        if toolhead.get_position()[2] < middle:
+            toolhead.manual_move([None, None, middle], 5.)
+            toolhead.wait_moves()
+
+    def _heat_chamber(self, gcmd, bed, bed_target, chamber_target, assist,
+                      park_bed):
         chamber = self.printer.lookup_object("heaters").lookup_heater(
             "chamber_heater")
         if chamber.get_temp(self.reactor.monotonic())[0] >= chamber_target:
             return False
         gcmd.respond_info("Warming chamber with bed assist")
-        bed.set_temp(max(bed_target, assist.bed_temp))
-        self._wait(gcmd, assist.timeout,
-                   lambda now: chamber.get_temp(now)[0] >= chamber_target,
-                   "Chamber did not reach its target before warmup timed out")
+        auxiliary = self.printer.lookup_object("fan_generic auxiliary_fan",
+                                               None)
+        try:
+            if park_bed:
+                self._park_bed_for_chamber()
+            if auxiliary is not None:
+                auxiliary.fan.set_speed_from_command(1.)
+            bed.set_temp(max(bed_target, assist.bed_temp))
+            self._wait(gcmd, assist.timeout,
+                       lambda now: chamber.get_temp(now)[0] >= chamber_target,
+                       "Chamber did not reach its target before "
+                       "warmup timed out")
+        finally:
+            if auxiliary is not None:
+                auxiliary.fan.set_speed_from_command(0.)
         return True
 
     def _settle_bed(self, gcmd, bed, target, chamber_heated):

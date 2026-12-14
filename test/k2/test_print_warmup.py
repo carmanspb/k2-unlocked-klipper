@@ -53,6 +53,14 @@ class PrintWarmupTest(unittest.TestCase):
         self.heaters = printer.objects["heaters"] = mock.Mock()
         self.heaters.lookup_heater.side_effect = {
             "heater_bed": self.bed, "chamber_heater": self.chamber}.__getitem__
+        self.toolhead = printer.objects["toolhead"] = mock.Mock()
+        self.toolhead.get_status.return_value = {"homed_axes": "xyz"}
+        self.toolhead.get_position.return_value = [175., 175., 5., 0.]
+        rails = [mock.Mock(), mock.Mock(), mock.Mock()]
+        rails[2].get_range.return_value = (0., 350.)
+        self.toolhead.get_kinematics.return_value.rails = rails
+        self.auxiliary = mock.Mock()
+        printer.objects["fan_generic auxiliary_fan"] = self.auxiliary
 
     def advance(self, now):
         self.now = now
@@ -61,10 +69,13 @@ class PrintWarmupTest(unittest.TestCase):
     def set_bed(self, target):
         self.target = target
 
-    def run_warmup(self, bed, chamber=0.):
+    def run_warmup(self, bed, chamber=0., park=0):
         command = mock.Mock()
         command.get_float.side_effect = (
-            lambda key, *args, **kwargs: bed if key == "BED_TEMP" else chamber)
+            lambda key, *args, **kwargs: {"BED_TEMP": bed,
+                                         "CHAMBER_TEMP": chamber,
+                                         "PARK_BED": park}[key])
+        command.get_int.side_effect = lambda key, *args, **kwargs: park
         command.error.side_effect = lambda message: RuntimeError(message)
         self.warmup.cmd_PRINT_WARMUP(command)
 
@@ -98,6 +109,37 @@ class PrintWarmupTest(unittest.TestCase):
         self.assertEqual(self.bed.set_temp.call_args_list,
                          [mock.call(105.), mock.call(90.)])
         self.assertEqual(self.now, 8.)
+        self.assertEqual([
+            call.args[0] for call in
+            self.auxiliary.fan.set_speed_from_command.call_args_list],
+            [1., 0.])
+
+    def test_chamber_assist_parks_homed_bed_at_mid_travel(self):
+        self.run_warmup(90., 50., park=1)
+        self.toolhead.manual_move.assert_called_once_with(
+            [None, None, 175.], 5.)
+
+    def test_chamber_assist_does_not_raise_bed_from_below_midpoint(self):
+        self.toolhead.get_position.return_value = [175., 175., 200., 0.]
+        self.run_warmup(90., 50., park=1)
+        self.toolhead.manual_move.assert_not_called()
+
+    def test_chamber_assist_requires_homed_z_before_motion_or_heat(self):
+        self.toolhead.get_status.return_value = {"homed_axes": "xy"}
+        with self.assertRaisesRegex(RuntimeError, "Home Z"):
+            self.run_warmup(90., 50., park=1)
+        self.heaters.turn_off_all_heaters.assert_not_called()
+        self.printer.gcode.run_script_from_command.assert_not_called()
+
+    def test_standalone_chamber_wait_uses_side_fan_without_motion(self):
+        command = mock.Mock()
+        command.get_float.return_value = 50.
+        self.warmup.cmd_WAIT_FOR_CHAMBER(command)
+        self.toolhead.manual_move.assert_not_called()
+        self.assertEqual([
+            call.args[0] for call in
+            self.auxiliary.fan.set_speed_from_command.call_args_list],
+            [1., 0.])
 
     def test_already_warm_chamber_still_soaks_bed(self):
         self.chamber_ready = 0.
@@ -110,6 +152,7 @@ class PrintWarmupTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Chamber did not reach"):
             self.run_warmup(90., 50.)
         self.heaters.turn_off_all_heaters.assert_called_once()
+        self.auxiliary.fan.set_speed_from_command.assert_any_call(0.)
 
     def test_cancel_interrupts_soak_and_turns_off_heaters(self):
         def cancel(now):

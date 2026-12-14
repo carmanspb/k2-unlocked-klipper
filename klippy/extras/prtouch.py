@@ -198,6 +198,9 @@ class PRTouchEndstopWrapper:
         self.pres_rearm_delay = config.getfloat(
             "pres_rearm_delay", 0.010, minval=0.0
         )
+        self.pres_arm_settle = config.getfloat(
+            "pres_arm_settle", 0.050, minval=0.0
+        )
 
         # HOME_Z_PRECISE: multi-sample Z home (same probe / z_offset as G28 Z)
         self.home_xy = config.getfloatlist("home_xy", (175.0, 175.0), count=2)
@@ -210,6 +213,14 @@ class PRTouchEndstopWrapper:
         self.home_max_noisy = config.getint("home_max_noisy", 3, minval=0)
         self.home_sample_range = config.getfloat(
             "home_sample_range", 0.010, minval=0.0
+        )
+        # A bottom switch or an earlier home supplies only a coarse Z frame.
+        # Reject grossly misplaced contacts; this is not a Z calibration.
+        self.home_contact_max_deviation = config.getfloat(
+            "home_contact_max_deviation", 3.0, above=0.0
+        )
+        self.home_debris_blow_seconds = config.getfloat(
+            "home_debris_blow_seconds", 0.5, minval=0.0
         )
         self.home_travel_speed = config.getfloat(
             "home_travel_speed", 200.0, above=0.0
@@ -652,6 +663,15 @@ class PRTouchEndstopWrapper:
             raise
         self._check_operation()
         self._armed = True
+        # Keep the first probe move clear of cross-MCU arm acknowledgments.
+        try:
+            if self.pres_arm_settle:
+                self.reactor.pause(
+                    self.reactor.monotonic() + self.pres_arm_settle)
+            self._check_operation()
+        except Exception:
+            self._disarm(swallow=True)
+            raise
 
     def home_start(
         self, print_time, sample_time, sample_count, rest_time, triggered=True
@@ -916,7 +936,7 @@ class PRTouchEndstopWrapper:
         )
         return epos[:3]
 
-    def _multi_sample_probe_z(self, gcmd=None):
+    def _multi_sample_probe_z(self, gcmd=None, expected_z=None):
         samples = self.home_samples
         max_samples = max(self.home_max_samples, samples)
         max_noisy = self.home_max_noisy
@@ -951,22 +971,60 @@ class PRTouchEndstopWrapper:
         )
         collected = []
         best = None
+        rejected = []
         for attempt in range(1, max_samples + 1):
             epos = self._probe_one(sample_gcmd)
-            collected.append(epos[2])
-            window = collected[-window_size:]
-            if len(window) >= samples:
-                best = _best_subset(window, samples)
-                if best is not None and _sample_range(best) <= sample_range:
+            if (expected_z is not None and
+                    abs(epos[2] - expected_z) >
+                    self.home_contact_max_deviation):
+                rejected.append(epos[2])
+                if len(rejected) >= 2:
                     break
+            else:
+                collected.append(epos[2])
+                window = collected[-window_size:]
+                if len(window) >= samples:
+                    best = _best_subset(window, samples)
+                    if best is not None and _sample_range(best) <= sample_range:
+                        break
             if attempt < max_samples:
                 self._retract_home_sample(sample_gcmd)
         if best is None or _sample_range(best) > sample_range:
+            if rejected:
+                raise self.printer.command_error(
+                    "prtouch: %d contact(s) outside %.1fmm of expected "
+                    "Z %.3f (last %.3f); clean the nozzle and verify Z "
+                    "reference" % (len(rejected),
+                                   self.home_contact_max_deviation,
+                                   expected_z, rejected[-1]))
             raise self.printer.command_error(
                 "prtouch: unable to find %d samples within %.4fmm "
                 "after %d touches" % (samples, sample_range, max_samples)
             )
         return float(median(best)), collected, best
+
+    def _blow_debris_before_home(self, toolhead):
+        """Clear loose debris, then stop airflow before load-cell sampling."""
+        if not self.home_debris_blow_seconds:
+            return
+        fans = []
+        for name in ("fan", "fan_generic auxiliary_fan"):
+            obj = self.printer.lookup_object(name, None)
+            if obj is not None:
+                fans.append(obj.fan)
+        if not fans:
+            return
+        try:
+            for fan in fans:
+                fan.set_speed_from_command(1.0)
+            toolhead.wait_moves()
+            self.reactor.pause(
+                self.reactor.monotonic() + self.home_debris_blow_seconds)
+        finally:
+            for fan in fans:
+                fan.set_speed_from_command(0.0)
+            toolhead.wait_moves()
+            self.reactor.pause(self.reactor.monotonic() + 0.2)
 
     def _seed_z_homed_if_needed(self, toolhead):
         curtime = self.reactor.monotonic()
@@ -1088,7 +1146,9 @@ class PRTouchEndstopWrapper:
                 )
             toolhead.wait_moves()
 
-            trigger_z, collected, best = self._multi_sample_probe_z(gcmd)
+            self._blow_debris_before_home(toolhead)
+            trigger_z, collected, best = self._multi_sample_probe_z(
+                gcmd, expected_z=contact_z)
             toolhead.get_last_move_time()  # sync print_time before rewriting Z
             pos = toolhead.get_position()
             # Contact becomes z_offset - thermal_comp so hotter print tip
