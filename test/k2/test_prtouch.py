@@ -200,7 +200,23 @@ class PRTouchTests(unittest.TestCase):
         self.wrapper._managed_home.assert_called_once_with(
             command, current_xy=True)
 
-    def test_precise_home_uses_fast_home_clean_only_when_z_is_unknown(self):
+    def test_precise_home_cleans_after_non_k2_initial_home(self):
+        self.printer.objects['toolhead'].get_status.return_value = {
+            'homed_axes': 'xy'}
+        command = mock.Mock()
+        command.get_int.side_effect = lambda key, default=0, **kw: default
+        self.wrapper._managed_home = mock.Mock()
+        self.wrapper.cmd_HOME_Z_PRECISE(command)
+        self.assertEqual(
+            [call.args[0] for call in
+             self.printer.gcode.run_script_from_command.call_args_list],
+            ['G28 Z', 'NOZZLE_CLEAN RETURN=1'])
+
+    def test_precise_home_reuses_k2_initial_home_wipe(self):
+        self.printer.objects['k2_homing_sequence'] = mock.Mock(
+            probe_max_temperature=150.)
+        heaters = self.printer.objects['heaters'] = mock.Mock()
+        heaters.lookup_heater.return_value.get_temp.return_value = (25., 0.)
         self.printer.objects['toolhead'].get_status.return_value = {
             'homed_axes': 'xy'}
         command = mock.Mock()
