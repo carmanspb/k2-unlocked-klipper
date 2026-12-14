@@ -399,6 +399,41 @@ class HostTests(unittest.TestCase):
         self.control._handle_gcode_command_error()
         self.assertFalse(self.control._is_homing_context_active())
 
+    def test_xy_homing_logs_driver_and_direction_state_after_move(self):
+        self.start()
+        hmove = SimpleNamespace(
+            endstops=[(None, "stepper_y")],
+            stepper_positions=[SimpleNamespace(
+                stepper_name="stepper_x", start_pos=0, halt_pos=100,
+                trig_pos=98)],
+            triggered_endstops=("stepper_y",))
+        self.printer.objects["stepper_enable"].get_status.return_value = {
+            "steppers": {"stepper_x": True, "stepper_y": True}}
+        state = {"enable_pin": 1, "controller_enabled": True,
+                 "driver_enabled": True}
+        with mock.patch.object(motor.MotorAxisTarget, "control_query",
+                               return_value=state):
+            with self.assertLogs(level="INFO") as captured:
+                self.control._handle_homing_move_begin(hmove)
+                self.control._handle_homing_move_end(hmove)
+        self.assertEqual(self.control._homing_move_depth, 0)
+        self.assertIn("steps(start,halt,trigger)={'stepper_x': (0, 100, 98)}",
+                      captured.output[-1])
+        self.assertIn("'driver_enabled': True", captured.output[-1])
+
+    def test_xy_homing_driver_query_failure_does_not_change_homing(self):
+        self.start()
+        hmove = SimpleNamespace(
+            endstops=[(None, "stepper_y")], stepper_positions=[],
+            triggered_endstops=())
+        with mock.patch.object(motor.MotorAxisTarget, "control_query",
+                               side_effect=RuntimeError("driver offline")):
+            with self.assertLogs(level="INFO") as captured:
+                self.control._handle_homing_move_begin(hmove)
+                self.control._handle_homing_move_end(hmove)
+        self.assertEqual(self.control._homing_move_depth, 0)
+        self.assertIn("driver offline", captured.output[-1])
+
     def test_unmanaged_homing_fault_stops_instead_of_waiting(self):
         self.start()
         self.assertTrue(self.control._request_homing_fault_abort({"axis": "x"}))

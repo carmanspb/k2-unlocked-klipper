@@ -3047,6 +3047,8 @@ class MotorPinManager:
             if remaining <= 0.0:
                 break
             self.reactor.pause(now + remaining)
+        _klog("motor discovery pin sequence settled start=%.6f "
+              "deadline=%.6f levels=%s", start, deadline, tuple(sequence))
 
     def set_motor_pin_dir(self):
         steppers = {
@@ -4685,13 +4687,58 @@ class MotorControl(MotorControlDebugSurfaceMixin):
     def _set_homing_move_active(self, active: bool):
         self.is_homing = bool(active)
 
+    def _log_xy_homing_move(self, phase, hmove):
+        if hmove is None:
+            return
+        axes = tuple(name for _endstop, name in hmove.endstops
+                     if name in ("stepper_x", "stepper_y"))
+        if not axes:
+            return
+        try:
+            toolhead = self.printer.lookup_object("toolhead")
+            steppers = {s.get_name(): s for s in
+                        toolhead.get_kinematics().get_steppers()
+                        if s.get_name() in ("stepper_x", "stepper_y")}
+            directions = {name: s.get_last_dir_level()
+                          for name, s in steppers.items()}
+            enabled = self.printer.lookup_object("stepper_enable").get_status(
+                self.reactor.monotonic())["steppers"]
+            driver_states = {}
+            if phase == "end":
+                for axis in ("x", "y"):
+                    try:
+                        state = self.axes.target(axis).control_query(
+                            timeout=0.3)
+                        driver_states[axis] = {
+                            key: state[key] for key in
+                            ("enable_pin", "controller_enabled",
+                             "driver_enabled")}
+                    except Exception as exc:
+                        driver_states[axis] = {"query_error": str(exc)}
+            steps = {sp.stepper_name: (sp.start_pos, sp.halt_pos,
+                                      sp.trig_pos)
+                     for sp in hmove.stepper_positions
+                     if sp.stepper_name in steppers}
+            _klog("xy homing move %s endstops=%s enabled=%s "
+                  "cached_dir_levels=%s steps(start,halt,trigger)=%s "
+                  "triggered=%s driver_states=%s",
+                  phase, axes,
+                  {name: enabled.get(name) for name in steppers},
+                  directions, steps,
+                  getattr(hmove, "triggered_endstops", None), driver_states)
+        except Exception:
+            _klog("xy homing move %s diagnostics failed", phase,
+                  level=logging.exception)
+
     def _handle_homing_move_begin(self, _hmove):
         if not self.is_ready or not self.motor_params_init:
             raise self.printer.command_error("Motor control is not ready")
         self._homing_move_depth += 1
         self._set_homing_move_active(True)
+        self._log_xy_homing_move("begin", _hmove)
 
     def _handle_homing_move_end(self, _hmove):
+        self._log_xy_homing_move("end", _hmove)
         if self._homing_move_depth > 0:
             self._homing_move_depth -= 1
         self._set_homing_move_active(self._homing_move_depth > 0)
