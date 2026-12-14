@@ -395,3 +395,18 @@ class PRTouchTests(unittest.TestCase):
             self.assertEqual([c.args[0] for c in
                               fan.set_speed_from_command.call_args_list],
                              [1., 0., 1., 0.])
+
+    def test_probe_failure_turns_off_fans_through_common_move(self):
+        wrapper = self.wrapper
+        model = self.printer.objects['fan'] = mock.Mock()
+        side = self.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
+        homing_obj = self.printer.objects['homing'] = mock.Mock()
+        homing_obj.probing_move.side_effect = RuntimeError('probe stopped')
+        gcmd = mock.Mock()
+        gcmd.get_command.return_value = 'G28'
+        with self.assertRaisesRegex(RuntimeError, 'probe stopped'):
+            wrapper.probing_move([175., 175., -3.], 5., gcmd)
+        for fan in (model.fan, side.fan):
+            self.assertEqual([c.args[0] for c in
+                              fan.set_speed_from_command.call_args_list],
+                             [1., 0.])
