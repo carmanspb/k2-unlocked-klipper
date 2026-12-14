@@ -499,8 +499,6 @@ class PrinterConfig:
             autosave_fileconfig)
         config = ConfigWrapper(self.printer, fileconfig,
                                access_tracking, 'printer')
-        self.autosave.backup_count = config.getint(
-            'config_backup_count', 2, minval=1)
         self._build_status_config(config)
         return config
     def log_config(self, config):

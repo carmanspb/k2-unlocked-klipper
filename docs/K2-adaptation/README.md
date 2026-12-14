@@ -8,8 +8,15 @@ permissions and runtime dependencies belong in the platform package. Interfaces 
 
 ## SAVE_CONFIG backup retention
 
-Set `config_backup_count` in `[printer]` to retain that many timestamped
-`printer-YYYYMMDD_HHMMSS.cfg` backups. The default is `2`; the minimum is `1`.
+Use a separate section to set the number of timestamped
+`printer-YYYYMMDD_HHMMSS.cfg` backups to retain:
+
+```ini
+[save_config]
+backup_count: 2
+```
+
+The default is `2`; the minimum is `1`.
 Klipper prunes older backups after each successful `SAVE_CONFIG`, including
 `SAVE_CONFIG RESTART=0`. It leaves the active `printer.cfg`, unrelated config
 files and symlinks untouched. Existing backups are pruned on the next save;

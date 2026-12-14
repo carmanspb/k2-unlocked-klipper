@@ -12,23 +12,24 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'klippy'))
-from configfile import ConfigAutoSave, PrinterConfig, prune_printer_config_backups
+from configfile import ConfigAutoSave, ConfigWrapper, prune_printer_config_backups
+from extras import save_config
 
 
 class ConfigBackupRetentionTest(unittest.TestCase):
-    def test_printer_setting_controls_retention(self):
-        with tempfile.TemporaryDirectory() as directory:
-            config = Path(directory) / 'printer.cfg'
-            config.write_text('[printer]\nconfig_backup_count: 1\n')
-            printer = mock.Mock()
-            printer.get_start_args.return_value = {'config_file': str(config)}
-            manager = PrinterConfig(printer)
-            manager.read_main_config()
-            self.assertEqual(manager.autosave.backup_count, 1)
+    def test_save_config_section_controls_retention(self):
+        parser = configparser.RawConfigParser()
+        parser.add_section('save_config')
+        parser.set('save_config', 'backup_count', '1')
+        printer = mock.Mock()
+        autosave = printer.lookup_object.return_value.autosave
+        config = ConfigWrapper(printer, parser, {}, 'save_config')
+        self.assertIs(save_config.load_config(config), autosave)
+        self.assertEqual(autosave.backup_count, 1)
 
-            config.write_text('[printer]\nconfig_backup_count: 0\n')
-            with self.assertRaises(configparser.Error):
-                PrinterConfig(printer).read_main_config()
+        parser.set('save_config', 'backup_count', '0')
+        with self.assertRaises(configparser.Error):
+            save_config.load_config(config)
 
     def test_keeps_configured_number_and_unrelated_files(self):
         with tempfile.TemporaryDirectory() as directory:
