@@ -15,7 +15,6 @@ from statistics import median
 from . import probe, manual_probe
 
 _POST_HOME_LIFT = 3.0
-_PRE_TOUCH_CLEARANCE = 5.0
 _PRE_TOUCH_SLOW_START = 15.0
 
 
@@ -1005,9 +1004,10 @@ class PRTouchEndstopWrapper:
             )
         return float(median(best)), collected, best
 
-    def _blow_debris_before_home(self, toolhead, contact_z=None,
-                                 travel_speed=None):
-        """Blow during the near-bed approach, then settle before contact."""
+    @contextmanager
+    def _blow_during_home(self, toolhead, contact_z=None,
+                          travel_speed=None):
+        """Run both fans through the slow contact move and every sample."""
         if contact_z is not None:
             slow_start = contact_z + _PRE_TOUCH_SLOW_START
             if toolhead.get_position()[2] > slow_start:
@@ -1023,21 +1023,15 @@ class PRTouchEndstopWrapper:
             if self.home_debris_blow_seconds:
                 for fan in fans:
                     fan.set_speed_from_command(1.0)
-            if contact_z is not None:
-                clearance = contact_z + _PRE_TOUCH_CLEARANCE
-                if toolhead.get_position()[2] > clearance:
-                    toolhead.manual_move(
-                        [None, None, clearance], self.lift_speed)
             toolhead.wait_moves()
             if fans and self.home_debris_blow_seconds:
                 self.reactor.pause(
                     self.reactor.monotonic() + self.home_debris_blow_seconds)
+            yield
         finally:
             for fan in fans:
                 fan.set_speed_from_command(0.0)
             toolhead.wait_moves()
-            if fans and self.home_debris_blow_seconds:
-                self.reactor.pause(self.reactor.monotonic() + 0.2)
 
     def _seed_z_homed_if_needed(self, toolhead):
         curtime = self.reactor.monotonic()
@@ -1159,11 +1153,12 @@ class PRTouchEndstopWrapper:
                 )
             toolhead.wait_moves()
 
-            self._blow_debris_before_home(
-                toolhead, contact_z=None if z_was_unhomed else contact_z,
-                travel_speed=travel_speed)
-            trigger_z, collected, best = self._multi_sample_probe_z(
-                gcmd, expected_z=contact_z)
+            with self._blow_during_home(
+                    toolhead,
+                    contact_z=None if z_was_unhomed else contact_z,
+                    travel_speed=travel_speed):
+                trigger_z, collected, best = self._multi_sample_probe_z(
+                    gcmd, expected_z=contact_z)
             toolhead.get_last_move_time()  # sync print_time before rewriting Z
             pos = toolhead.get_position()
             # Contact becomes z_offset - thermal_comp so hotter print tip

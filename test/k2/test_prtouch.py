@@ -318,7 +318,7 @@ class PRTouchTests(unittest.TestCase):
             wrapper._multi_sample_probe_z(expected_z=0.)
         self.assertEqual(wrapper._probe_one.call_count, 2)
 
-    def test_debris_burst_turns_off_both_fans_after_failure(self):
+    def test_precise_home_turns_off_both_fans_after_probe_failure(self):
         wrapper = self.wrapper
         toolhead = self.printer.objects['toolhead']
         model = mock.Mock()
@@ -327,9 +327,9 @@ class PRTouchTests(unittest.TestCase):
         side.get_status.return_value = {'speed': .4}
         self.printer.objects['fan'] = model
         self.printer.objects['fan_generic auxiliary_fan'] = side
-        wrapper.reactor.pause = mock.Mock(side_effect=RuntimeError('pause'))
-        with self.assertRaisesRegex(RuntimeError, 'pause'):
-            wrapper._blow_debris_before_home(toolhead)
+        with self.assertRaisesRegex(RuntimeError, 'probe failed'):
+            with wrapper._blow_during_home(toolhead):
+                raise RuntimeError('probe failed')
         self.assertEqual([c.args[0] for c in
                           model.fan.set_speed_from_command.call_args_list],
                          [1., 0.])
@@ -337,11 +337,13 @@ class PRTouchTests(unittest.TestCase):
                           side.fan.set_speed_from_command.call_args_list],
                          [1., 0.])
 
-    def test_debris_burst_turns_off_both_fans_before_sampling(self):
+    def test_precise_home_keeps_fans_on_during_sampling(self):
         wrapper = self.wrapper
         model = self.printer.objects['fan'] = mock.Mock()
         side = self.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
-        wrapper._blow_debris_before_home(self.printer.objects['toolhead'])
+        with wrapper._blow_during_home(self.printer.objects['toolhead']):
+            model.fan.set_speed_from_command.assert_called_once_with(1.)
+            side.fan.set_speed_from_command.assert_called_once_with(1.)
         for fan in (model.fan, side.fan):
             self.assertEqual([c.args[0] for c in
                               fan.set_speed_from_command.call_args_list],
@@ -365,8 +367,9 @@ class PRTouchTests(unittest.TestCase):
             lambda speed: events.append(('model', speed)))
         side.fan.set_speed_from_command.side_effect = (
             lambda speed: events.append(('side', speed)))
-        wrapper._blow_debris_before_home(
-            toolhead, contact_z=0., travel_speed=200.)
+        with wrapper._blow_during_home(
+                toolhead, contact_z=0., travel_speed=200.):
+            events.append(('probe', 1.))
         self.assertEqual(events, [
             ('move', 15., 200.), ('model', 1.), ('side', 1.),
-            ('move', 5., 5.), ('model', 0.), ('side', 0.)])
+            ('probe', 1.), ('model', 0.), ('side', 0.)])
