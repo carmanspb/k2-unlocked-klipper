@@ -4704,7 +4704,15 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             enabled = self.printer.lookup_object("stepper_enable").get_status(
                 self.reactor.monotonic())["steppers"]
             driver_states = {}
+            sent_directions = []
             if phase == "end":
+                try:
+                    serial = self.printer.lookup_object("mcu")._serial
+                    sent_directions = [line for line in
+                                       serial.dump_debug().splitlines()
+                                       if "set_next_step_dir" in line][-16:]
+                except Exception as exc:
+                    sent_directions = ["send history unavailable: %s" % exc]
                 for axis in ("x", "y"):
                     try:
                         state = self.axes.target(axis).control_query(
@@ -4721,11 +4729,12 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                      if sp.stepper_name in steppers}
             _klog("xy homing move %s endstops=%s enabled=%s "
                   "cached_dir_levels=%s steps(start,halt,trigger)=%s "
-                  "triggered=%s driver_states=%s",
+                  "triggered=%s driver_states=%s sent_directions=%s",
                   phase, axes,
                   {name: enabled.get(name) for name in steppers},
                   directions, steps,
-                  getattr(hmove, "triggered_endstops", None), driver_states)
+                  getattr(hmove, "triggered_endstops", None),
+                  driver_states, sent_directions)
         except Exception:
             _klog("xy homing move %s diagnostics failed", phase,
                   level=logging.exception)

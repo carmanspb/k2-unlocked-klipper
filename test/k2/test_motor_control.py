@@ -411,6 +411,9 @@ class HostTests(unittest.TestCase):
             "steppers": {"stepper_x": True, "stepper_y": True}}
         state = {"enable_pin": 1, "controller_enabled": True,
                  "driver_enabled": True}
+        self.printer.objects["mcu"]._serial.dump_debug.return_value = (
+            "Sent 01: set_next_step_dir oid=2 dir=1\n"
+            "Sent 02: queue_step oid=2 count=100")
         with mock.patch.object(motor.MotorAxisTarget, "control_query",
                                return_value=state):
             with self.assertLogs(level="INFO") as captured:
@@ -420,6 +423,9 @@ class HostTests(unittest.TestCase):
         self.assertIn("steps(start,halt,trigger)={'stepper_x': (0, 100, 98)}",
                       captured.output[-1])
         self.assertIn("'driver_enabled': True", captured.output[-1])
+        self.assertIn("set_next_step_dir oid=2 dir=1",
+                      captured.output[-1])
+        self.assertNotIn("queue_step", captured.output[-1])
 
     def test_xy_homing_driver_query_failure_does_not_change_homing(self):
         self.start()
