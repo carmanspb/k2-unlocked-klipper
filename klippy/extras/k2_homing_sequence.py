@@ -3,6 +3,8 @@
 # Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
+import logging
+
 
 class K2Homing:
     def __init__(self, config):
@@ -118,8 +120,52 @@ class K2Homing:
     def _home_axis(self, axis):
         self.homing._check_homing_cancelled()
         axis = axis.upper()
-        self.homing.cmd_G28(self.gcode.create_gcode_command(
-            "G28", "G28 " + axis, {axis: ""}))
+        if axis in ("X", "Y"):
+            toolhead = self.printer.lookup_object("toolhead")
+            try:
+                rail = toolhead.get_kinematics().rails["XY".index(axis)]
+                info = rail.get_homing_info()
+                steppers = {s.get_name(): s for s in
+                            toolhead.get_kinematics().get_steppers()
+                            if s.get_name() in ("stepper_x", "stepper_y")}
+                cached = {name: s.get_last_dir_level()
+                          for name, s in steppers.items()}
+                # CoreXY A = X+Y; B = X-Y. These are requested physical
+                # levels, not readback from the shared GPIO pins.
+                positive = info.positive_dir
+                requested = {
+                    name: (positive if axis == "X" else
+                           (positive if name == "stepper_x" else
+                            not positive)) ^ s.get_dir_inverted()[0]
+                    for name, s in steppers.items()}
+                motor = self.printer.lookup_object("motor_control", None)
+                status = (motor.get_status(self.reactor.monotonic())
+                          if motor is not None else {})
+                logging.info(
+                    "k2_homing_sequence: %s home start position=%s "
+                    "homed_axes=%s endstop=%.3f positive_dir=%s "
+                    "motor_ready=%s motor_homing=%s cached_dir_levels=%s "
+                    "requested_dir_levels=%s",
+                    axis, toolhead.get_position(),
+                    toolhead.get_status(self.reactor.monotonic())["homed_axes"],
+                    info.position_endstop, positive,
+                    status.get("motor_ready"), status.get("is_homing"),
+                    cached, requested)
+            except Exception:
+                logging.exception("k2_homing_sequence: %s diagnostics failed",
+                                  axis)
+        try:
+            self.homing.cmd_G28(self.gcode.create_gcode_command(
+                "G28", "G28 " + axis, {axis: ""}))
+        except Exception:
+            if axis in ("X", "Y"):
+                logging.exception(
+                    "k2_homing_sequence: %s home failed position=%s", axis,
+                    toolhead.get_position())
+            raise
+        if axis in ("X", "Y"):
+            logging.info("k2_homing_sequence: %s home complete position=%s",
+                         axis, toolhead.get_position())
 
     def _move(self, toolhead, zone, target, speed):
         # Route around the rear service zone without applying bed compensation.

@@ -3064,9 +3064,12 @@ class MotorPinManager:
                 level = steppers["stepper_" + axis].get_last_dir_level()
             normal.append((option, level))
         self.normal_sequence = tuple(normal)
+        _klog("motor discovery pin strap start: cached restore levels=%s "
+              "strap levels=%s", self.normal_sequence, self.dir_sequence)
         return self._schedule_sequence(self.dir_sequence)
 
     def set_motor_pin_normal(self):
+        _klog("motor discovery pin restore: levels=%s", self.normal_sequence)
         return self._schedule_sequence(self.normal_sequence)
 
 
@@ -3983,6 +3986,15 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         _klog("serial discovery: %d/%d motor(s) in %.2fs, %d pass(es)",
               len(result), len(result) + len(errors),
               time.monotonic() - start, passes)
+        for axis in ("x", "y"):
+            key = "0x%02X" % self.axes.target(axis).addr
+            detail = result.get(key)
+            _klog("serial discovery axis=%s addr=%s discovered=%s "
+                  "faulted=%s stalled=%s error=%s",
+                  axis, key, detail is not None,
+                  detail.get("faulted") if detail else None,
+                  detail.get("stalled") if detail else None,
+                  str(errors[key]) if key in errors else None)
         if errors:
             raise errors[min(errors)]
         faulted = sorted(
