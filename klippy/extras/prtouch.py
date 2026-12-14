@@ -1016,9 +1016,14 @@ class PRTouchEndstopWrapper:
                     "G28 " + " ".join(axis.upper() for axis in missing))
             # The K2 sequence wipes during G28 Z. Other homing paths, such
             # as the bundled safe_z_home profile, do not.
-            if clean and ("z" in homed or sequence is None):
-                self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=1")
-        elif clean:
+        if clean and (current_xy or "z" in homed or sequence is None):
+            # The wipe travels through the service zone. A prior contact
+            # home may have left the nozzle on the bed.
+            clearance = (sequence.clearance if sequence is not None else 5.0)
+            if toolhead.get_position()[2] < clearance:
+                toolhead.manual_move(
+                    [None, None, clearance], self.lift_speed)
+                toolhead.wait_moves()
             self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=1")
         return self._managed_home(gcmd, current_xy=current_xy)
 
