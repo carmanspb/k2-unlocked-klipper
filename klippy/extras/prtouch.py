@@ -1014,7 +1014,9 @@ class PRTouchEndstopWrapper:
             if missing:
                 self.gcode.run_script_from_command(
                     "G28 " + " ".join(axis.upper() for axis in missing))
-            if clean and "z" in homed:
+            # The K2 sequence wipes during G28 Z. Other homing paths, such
+            # as the bundled safe_z_home profile, do not.
+            if clean and ("z" in homed or sequence is None):
                 self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=1")
         elif clean:
             self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=1")
