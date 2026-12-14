@@ -99,10 +99,10 @@ class PrintWarmupTest(unittest.TestCase):
                          [mock.call(105.), mock.call(90.)])
         self.assertEqual(self.now, 8.)
 
-    def test_already_warm_chamber_skips_boost_and_soak(self):
+    def test_already_warm_chamber_still_soaks_bed(self):
         self.chamber_ready = 0.
         self.run_warmup(90., 50.)
-        self.assertEqual(self.now, 0.)
+        self.assertEqual(self.now, 300.)
         self.bed.set_temp.assert_called_once_with(90.)
 
     def test_chamber_timeout_turns_off_heaters(self):

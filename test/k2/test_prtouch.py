@@ -55,6 +55,13 @@ class PRTouchTests(unittest.TestCase):
         self.assertIn('prtouch', self.printer.objects['pins'].chips)
         self.assertNotIn('probe', self.printer.objects['pins'].chips)
 
+    def test_precise_home_has_one_public_command(self):
+        names = [call.args[0] for call in
+                 self.printer.gcode.register_command.call_args_list]
+        self.assertIn('HOME_Z_PRECISE', names)
+        self.assertNotIn('PRTOUCH_HOME', names)
+        self.assertNotIn('PRTOUCH_HOME_Z', names)
+
     def test_primary_probe_uses_upstream_session_interface(self):
         self.build(primary=True)
         wrapper = self.wrapper
@@ -172,22 +179,122 @@ class PRTouchTests(unittest.TestCase):
 
         wrapper._multi_sample_probe_z = sample
         with self.assertRaisesRegex(RuntimeError, 'sample stop'):
-            wrapper.cmd_PRTOUCH_HOME(gcmd)
+            wrapper.cmd_HOME_Z_PRECISE(gcmd)
         toolhead.set_position.assert_not_called()
 
     def test_home_selects_center_or_current_xy_with_one_command(self):
         command = mock.Mock()
-        command.get_int.side_effect = lambda key, default=0, **kw: default
+        self.printer.objects['toolhead'].get_status.return_value = {
+            'homed_axes': 'xyz'}
+        command.get_int.side_effect = (
+            lambda key, default=0, **kw: 0 if key == 'CLEAN' else default)
         self.wrapper._managed_home = mock.Mock()
-        self.wrapper.cmd_PRTOUCH_HOME(command)
+        self.wrapper.cmd_HOME_Z_PRECISE(command)
         self.wrapper._managed_home.assert_called_once_with(
             command, current_xy=False)
 
         self.wrapper._managed_home.reset_mock()
-        command.get_int.side_effect = lambda key, default=0, **kw: 1
-        self.wrapper.cmd_PRTOUCH_HOME(command)
+        command.get_int.side_effect = (
+            lambda key, default=0, **kw: 0 if key == 'CLEAN' else 1)
+        self.wrapper.cmd_HOME_Z_PRECISE(command)
         self.wrapper._managed_home.assert_called_once_with(
             command, current_xy=True)
+
+    def test_precise_home_cleans_after_non_k2_initial_home(self):
+        self.printer.objects['toolhead'].get_status.return_value = {
+            'homed_axes': 'xy'}
+        self.printer.objects['toolhead'].get_position.return_value = [
+            1., 2., 0., 0.]
+        command = mock.Mock()
+        command.get_int.side_effect = lambda key, default=0, **kw: default
+        self.wrapper._managed_home = mock.Mock()
+        self.wrapper.cmd_HOME_Z_PRECISE(command)
+        self.assertEqual(
+            [call.args[0] for call in
+             self.printer.gcode.run_script_from_command.call_args_list],
+            ['G28 Z', 'NOZZLE_CLEAN RETURN=1'])
+        self.printer.objects['toolhead'].manual_move.assert_called_once_with(
+            [None, None, 5.], self.wrapper.lift_speed)
+
+    def test_precise_home_reuses_k2_initial_home_wipe(self):
+        self.printer.objects['k2_homing_sequence'] = mock.Mock(
+            probe_max_temperature=150., clearance=5.)
+        heaters = self.printer.objects['heaters'] = mock.Mock()
+        heaters.lookup_heater.return_value.get_temp.return_value = (25., 0.)
+        self.printer.objects['toolhead'].get_status.return_value = {
+            'homed_axes': 'xy'}
+        command = mock.Mock()
+        command.get_int.side_effect = lambda key, default=0, **kw: default
+        self.wrapper._managed_home = mock.Mock()
+        self.wrapper.cmd_HOME_Z_PRECISE(command)
+        self.printer.gcode.run_script_from_command.assert_called_once_with(
+            'G28 Z')
+        self.printer.objects['toolhead'].manual_move.assert_not_called()
+
+    def test_precise_home_lifts_before_wiping_known_z(self):
+        toolhead = self.printer.objects['toolhead']
+        toolhead.get_status.return_value = {'homed_axes': 'xyz'}
+        toolhead.get_position.return_value = [14., 25., 0., 0.]
+        command = mock.Mock()
+        command.get_int.side_effect = lambda key, default=0, **kw: default
+        self.wrapper._managed_home = mock.Mock()
+
+        self.wrapper.cmd_HOME_Z_PRECISE(command)
+
+        toolhead.manual_move.assert_called_once_with(
+            [None, None, 5.], self.wrapper.lift_speed)
+        toolhead.wait_moves.assert_called_once_with()
+        self.printer.gcode.run_script_from_command.assert_called_once_with(
+            'NOZZLE_CLEAN RETURN=1')
+
+    def test_current_xy_wipe_lifts_without_changing_xy(self):
+        toolhead = self.printer.objects['toolhead']
+        toolhead.get_status.return_value = {'homed_axes': 'xyz'}
+        toolhead.get_position.return_value = [14., 25., 0., 0.]
+        command = mock.Mock()
+        command.get_int.side_effect = (
+            lambda key, default=0, **kw: 1 if key == 'CURRENT_XY'
+            else default)
+        self.wrapper._managed_home = mock.Mock()
+
+        self.wrapper.cmd_HOME_Z_PRECISE(command)
+
+        toolhead.manual_move.assert_called_once_with(
+            [None, None, 5.], self.wrapper.lift_speed)
+        self.wrapper._managed_home.assert_called_once_with(
+            command, current_xy=True)
+
+    def test_precise_home_cleans_when_z_is_already_known(self):
+        self.printer.objects['toolhead'].get_status.return_value = {
+            'homed_axes': 'xyz'}
+        command = mock.Mock()
+        command.get_int.side_effect = lambda key, default=0, **kw: default
+        self.wrapper._managed_home = mock.Mock()
+        self.wrapper.cmd_HOME_Z_PRECISE(command)
+        self.printer.gcode.run_script_from_command.assert_called_once_with(
+            'NOZZLE_CLEAN RETURN=1')
+
+    def test_current_xy_requires_known_xyz_before_cleaning(self):
+        self.printer.objects['toolhead'].get_status.return_value = {
+            'homed_axes': 'xy'}
+        command = mock.Mock(error=RuntimeError)
+        command.get_int.side_effect = (
+            lambda key, default=0, **kw: 1 if key == 'CURRENT_XY'
+            else default)
+        with self.assertRaisesRegex(RuntimeError, 'Home XYZ'):
+            self.wrapper.cmd_HOME_Z_PRECISE(command)
+        self.printer.gcode.run_script_from_command.assert_not_called()
+
+    def test_precise_home_rejects_hot_nozzle_before_motion(self):
+        self.printer.objects['k2_homing_sequence'] = mock.Mock(
+            probe_max_temperature=150.)
+        heaters = self.printer.objects['heaters'] = mock.Mock()
+        heaters.lookup_heater.return_value.get_temp.return_value = (160., 0.)
+        command = mock.Mock(error=RuntimeError)
+        command.get_int.side_effect = lambda key, default=0, **kw: default
+        with self.assertRaisesRegex(RuntimeError, 'Cool the nozzle'):
+            self.wrapper.cmd_HOME_Z_PRECISE(command)
+        self.printer.gcode.run_script_from_command.assert_not_called()
 
     def test_scrub_requires_configured_service_zone_before_motion(self):
         gcmd = mock.Mock()
@@ -202,7 +309,7 @@ class PRTouchTests(unittest.TestCase):
         toolhead.get_status.return_value = {'homed_axes': 'xy'}
         command = mock.Mock(error=RuntimeError)
         with self.assertRaisesRegex(RuntimeError, 'must home XYZ'):
-            self.wrapper._cmd_PRTOUCH_HOME(command, current_xy=True)
+            self.wrapper._cmd_HOME_Z_PRECISE(command, current_xy=True)
         toolhead.manual_move.assert_not_called()
         toolhead.set_position.assert_not_called()
 
@@ -217,7 +324,7 @@ class PRTouchTests(unittest.TestCase):
         toolhead.get_position.side_effect = lambda: [120., 130., 5., 0.]
         command = mock.Mock(error=RuntimeError)
         command.get_float.side_effect = lambda key, default=None, **kw: default
-        wrapper._cmd_PRTOUCH_HOME(command, current_xy=True)
+        wrapper._cmd_HOME_Z_PRECISE(command, current_xy=True)
         rewritten = toolhead.set_position.call_args.args[0]
         self.assertAlmostEqual(rewritten[2], 4.7)
         for call in toolhead.manual_move.call_args_list:

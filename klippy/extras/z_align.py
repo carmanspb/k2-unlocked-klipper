@@ -184,7 +184,7 @@ class ZAlign:
         self.printer.register_event_handler(
             "gcode:request_restart", self._handle_request_restart
         )
-        # Homing (G28, PRTOUCH_HOME) resets the Z limit to the rail range.
+        # Homing (G28, HOME_Z_PRECISE) resets the Z limit to the rail range.
         self.printer.register_event_handler(
             "toolhead:set_position", self.apply_measured_z_limit
         )
