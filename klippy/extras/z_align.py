@@ -104,8 +104,8 @@ class ZAlign:
             )
         )
         self.endstop_pin_z = config.getlist("endstop_pin_z", ("PA15", "PA8"))
-        if len(self.endstop_pin_z) != 2:
-            raise config.error("K2 Plus z_align requires two bottom switches")
+        if len(self.endstop_pin_z) not in (1, 2):
+            raise config.error("z_align requires one or two bottom switches")
         if config.getsection("printer").get("kinematics") != "corexy":
             raise config.error("K2 z_align requires corexy kinematics")
         self.zd_up = config.getint("zd_up", 0, minval=0, maxval=1)
@@ -277,15 +277,18 @@ class ZAlign:
             )
         self._step_distance = stepper_z.get_step_dist()
         z_steppers = self._z_steppers()
-        if len(z_steppers) != 2 or any(
+        if len(z_steppers) != len(self.endstop_pin_z) or any(
             abs(stepper.get_step_dist() - self._step_distance) > 1.0e-12
             for stepper in z_steppers
         ):
             raise self.printer.config_error(
-                "z_align requires two Z motors with equal step distance"
+                "z_align requires one Z motor per bottom switch, with equal"
+                " step distance"
             )
         motor = self.printer.lookup_object("motor_control")
-        if not {"z", "z1"}.issubset(motor.kinematic_axes):
+        if len(z_steppers) == 2 and not {"z", "z1"}.issubset(
+            motor.kinematic_axes
+        ):
             raise self.printer.config_error(
                 "z_align requires motor_control to manage Z and Z1")
         self._reset_runtime()
@@ -518,6 +521,9 @@ class ZAlign:
 
     def _z_protection_active(self):
         motor_control = self.printer.lookup_object("motor_control")
+        managed_z = set(motor_control.kinematic_axes).intersection(("z", "z1"))
+        if not managed_z:
+            return False
         try:
             result = motor_control.query_kinematic_protection_status(
                 data=11, timeout=MOTOR_COMMAND_TIMEOUT
@@ -533,9 +539,8 @@ class ZAlign:
         if self._homing_session_aborted():
             raise self.printer.command_error(
                 self._get_homing_abort_reason() or "Z alignment cancelled")
-        return any(
-            bool(result.get(axis, {}).get("has_error")) for axis in ("z", "z1")
-        )
+        return any(bool(result.get(axis, {}).get("has_error"))
+                   for axis in managed_z)
 
     def _calc_speed_ticks(self, speed):
         # Ticks between step-pin toggles.
@@ -714,15 +719,21 @@ class ZAlign:
         return self.reactor.NOW
 
     def _restore_z_stepper_pins(self):
-        manager = self.printer.lookup_object("motor_control").pin_manager
+        motor = self.printer.lookup_object("motor_control")
+        manager = motor.pin_manager
         sequence = []
         for stepper in self._z_steppers():
             axis = stepper.get_name().removeprefix("stepper_")
+            if axis not in motor.kinematic_axes:
+                # The K2 Pro's single Z uses a TMC driver, not the motor
+                # controller's shared STEP/DIR address straps.
+                continue
             sequence.extend((
                 ("motor_%s_step" % axis, 0),
                 ("motor_%s_dir" % axis, stepper.get_last_dir_level()),
             ))
-        manager._schedule_sequence(sequence)
+        if sequence:
+            manager._schedule_sequence(sequence)
 
     def _get_z_home_endstops(self, cleanup):
         if getattr(self, "_safety_endstop", None) is not None:
