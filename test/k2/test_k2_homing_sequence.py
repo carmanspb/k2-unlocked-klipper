@@ -25,8 +25,16 @@ class K2HomingTest(unittest.TestCase):
         rails = [mock.Mock(), mock.Mock()]
         for rail, positive in zip(rails, [True, False]):
             rail.get_homing_info.return_value = SimpleNamespace(
-                positive_dir=positive)
+                positive_dir=positive, position_endstop=-6.2)
         self.toolhead.get_kinematics.return_value.rails = rails
+        steppers = [mock.Mock(), mock.Mock()]
+        for stepper, name in zip(steppers, ("stepper_x", "stepper_y")):
+            stepper.get_name.return_value = name
+            stepper.get_last_dir_level.return_value = 0
+            inverted = name == "stepper_x"
+            stepper.get_dir_inverted.return_value = (inverted, inverted)
+        self.toolhead.get_kinematics.return_value.get_steppers.return_value = (
+            steppers)
         self.zone = printer.objects["extended_zone_transform"] = mock.Mock()
         self.zone.manual_move.side_effect = (
             lambda target, speed: self.moves.append(tuple(target)))
@@ -68,10 +76,19 @@ class K2HomingTest(unittest.TestCase):
                 load_config(cfg)
 
     def test_xy_moves_preserve_unhomed_z_and_use_machine_space(self):
-        self.home("XY")
+        with self.assertLogs(level="INFO") as captured:
+            self.home("XY")
         self.assertEqual(self.moves, [
             "Y", (None, 4., None), "X", (340., None, None),
             (175., 175., None)])
+        starts = [line for line in captured.output if "home start" in line]
+        self.assertEqual(len(starts), 2)
+        self.assertIn("Y home start", starts[0])
+        self.assertIn("X home start", starts[1])
+        self.assertIn("requested_dir_levels={'stepper_x': True, "
+                      "'stepper_y': True}", starts[0])
+        self.assertIn("requested_dir_levels={'stepper_x': False, "
+                      "'stepper_y': True}", starts[1])
         gcode = self.printer.objects["gcode"]
         gcode.run_script_from_command.assert_not_called()
         self.probe.cmd_PRTOUCH_HOME.assert_not_called()
