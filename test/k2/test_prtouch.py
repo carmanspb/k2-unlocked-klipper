@@ -346,3 +346,27 @@ class PRTouchTests(unittest.TestCase):
             self.assertEqual([c.args[0] for c in
                               fan.set_speed_from_command.call_args_list],
                              [1., 0.])
+
+    def test_precise_home_approaches_from_mid_travel_before_touch(self):
+        wrapper = self.wrapper
+        toolhead = self.printer.objects['toolhead']
+        position = [175., 175., 175., 0.]
+        toolhead.get_position.side_effect = lambda: list(position)
+        events = []
+
+        def move(target, speed):
+            position[2] = target[2]
+            events.append(('move', target[2], speed))
+
+        toolhead.manual_move.side_effect = move
+        model = self.printer.objects['fan'] = mock.Mock()
+        side = self.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
+        model.fan.set_speed_from_command.side_effect = (
+            lambda speed: events.append(('model', speed)))
+        side.fan.set_speed_from_command.side_effect = (
+            lambda speed: events.append(('side', speed)))
+        wrapper._blow_debris_before_home(
+            toolhead, contact_z=0., travel_speed=200.)
+        self.assertEqual(events, [
+            ('move', 15., 200.), ('model', 1.), ('side', 1.),
+            ('move', 5., 5.), ('model', 0.), ('side', 0.)])
