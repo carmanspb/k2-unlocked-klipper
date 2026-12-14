@@ -15,6 +15,7 @@ from statistics import median
 from . import probe, manual_probe
 
 _POST_HOME_LIFT = 3.0
+_PRE_TOUCH_SLOW_START = 15.0
 
 
 def _sample_range(values):
@@ -198,6 +199,9 @@ class PRTouchEndstopWrapper:
         self.pres_rearm_delay = config.getfloat(
             "pres_rearm_delay", 0.010, minval=0.0
         )
+        self.pres_arm_settle = config.getfloat(
+            "pres_arm_settle", 0.050, minval=0.0
+        )
 
         # HOME_Z_PRECISE: multi-sample Z home (same probe / z_offset as G28 Z)
         self.home_xy = config.getfloatlist("home_xy", (175.0, 175.0), count=2)
@@ -210,6 +214,14 @@ class PRTouchEndstopWrapper:
         self.home_max_noisy = config.getint("home_max_noisy", 3, minval=0)
         self.home_sample_range = config.getfloat(
             "home_sample_range", 0.010, minval=0.0
+        )
+        # A bottom switch or an earlier home supplies only a coarse Z frame.
+        # Reject grossly misplaced contacts; this is not a Z calibration.
+        self.home_contact_max_deviation = config.getfloat(
+            "home_contact_max_deviation", 3.0, above=0.0
+        )
+        self.home_debris_blow_seconds = config.getfloat(
+            "home_debris_blow_seconds", 0.5, minval=0.0
         )
         self.home_travel_speed = config.getfloat(
             "home_travel_speed", 200.0, above=0.0
@@ -652,6 +664,15 @@ class PRTouchEndstopWrapper:
             raise
         self._check_operation()
         self._armed = True
+        # Keep the first probe move clear of cross-MCU arm acknowledgments.
+        try:
+            if self.pres_arm_settle:
+                self.reactor.pause(
+                    self.reactor.monotonic() + self.pres_arm_settle)
+            self._check_operation()
+        except Exception:
+            self._disarm(swallow=True)
+            raise
 
     def home_start(
         self, print_time, sample_time, sample_count, rest_time, triggered=True
@@ -854,44 +875,56 @@ class PRTouchEndstopWrapper:
             logging.exception("prtouch: multi_probe_end after command error")
 
     def probing_move(self, pos, speed, gcmd):
-        homing = self.printer.lookup_object("homing")
         toolhead = self.printer.lookup_object("toolhead")
+        command = gcmd.get_command()
+        # G28 uses a provisional Z frame. The scrub probes a rear tab, not
+        # the bed. Neither has a reliable bed-contact height to stage from.
+        if command not in ("G28", "PRTOUCH_SCRUB_PROBE"):
+            contact_z = (gcmd.get_float("CONTACT_Z", self.position_endstop)
+                         if command == "PRTOUCH_SAMPLE"
+                         else self.position_endstop)
+            self.stage_contact_approach(toolhead, contact_z)
         start_z = toolhead.get_position()[2]
         probe_distance = abs(start_z - pos[2])
         self._probing_move_active = True
         try:
-            for retry in range(self.no_trigger_retries + 1):
-                self._last_probe_no_trigger = False
-                self._last_probe_cleanup_ok = False
-                try:
-                    return homing.probing_move(self, pos, speed)
-                except self.printer.command_error as error:
-                    if (
-                        str(error) != "No trigger on probe after full movement"
-                        or self.printer.is_shutdown()
-                        or not self._last_probe_no_trigger
-                        or not self._last_probe_cleanup_ok
-                        or probe_distance > self.no_trigger_retry_max_distance
-                        or retry >= self.no_trigger_retries
-                    ):
-                        raise
-                    homed = toolhead.get_status(self.reactor.monotonic())[
-                        "homed_axes"
-                    ]
-                    if "z" not in homed:
-                        raise
-                    self.gcode.respond_info(
-                        "prtouch: no trigger; restoring Z=%.3f and retrying "
-                        "(%d/%d)"
-                        % (start_z, retry + 1, self.no_trigger_retries)
-                    )
-                    self._check_operation()
-                    toolhead.manual_move(
-                        [None, None, start_z], self.lift_speed
-                    )
-                    toolhead.wait_moves()
+            with self._contact_fans(toolhead):
+                return self._probe_with_retry(
+                    toolhead, pos, speed, start_z, probe_distance)
         finally:
             self._probing_move_active = False
+
+    def _probe_with_retry(self, toolhead, pos, speed, start_z, distance):
+        homing = self.printer.lookup_object("homing")
+        for retry in range(self.no_trigger_retries + 1):
+            self._last_probe_no_trigger = False
+            self._last_probe_cleanup_ok = False
+            try:
+                return homing.probing_move(self, pos, speed)
+            except self.printer.command_error as error:
+                if (
+                    str(error) != "No trigger on probe after full movement"
+                    or self.printer.is_shutdown()
+                    or not self._last_probe_no_trigger
+                    or not self._last_probe_cleanup_ok
+                    or distance > self.no_trigger_retry_max_distance
+                    or retry >= self.no_trigger_retries
+                ):
+                    raise
+                homed = toolhead.get_status(self.reactor.monotonic())[
+                    "homed_axes"
+                ]
+                if "z" not in homed:
+                    raise
+                self.gcode.respond_info(
+                    "prtouch: no trigger; restoring Z=%.3f and "
+                    "retrying (%d/%d)"
+                    % (start_z, retry + 1, self.no_trigger_retries)
+                )
+                self._check_operation()
+                toolhead.manual_move(
+                    [None, None, start_z], self.lift_speed)
+                toolhead.wait_moves()
 
     def _probe_one(self, gcmd):
         """Single touch sample."""
@@ -916,7 +949,7 @@ class PRTouchEndstopWrapper:
         )
         return epos[:3]
 
-    def _multi_sample_probe_z(self, gcmd=None):
+    def _multi_sample_probe_z(self, gcmd=None, expected_z=None):
         samples = self.home_samples
         max_samples = max(self.home_max_samples, samples)
         max_noisy = self.home_max_noisy
@@ -927,6 +960,8 @@ class PRTouchEndstopWrapper:
             "SAMPLES_TOLERANCE": "999",
             "SAMPLES_TOLERANCE_RETRIES": "0",
         }
+        if expected_z is not None:
+            sample_params["CONTACT_Z"] = str(expected_z)
         if gcmd is not None:
             samples = gcmd.get_int("SAMPLES", samples, minval=1, maxval=50)
             max_samples = gcmd.get_int(
@@ -951,22 +986,68 @@ class PRTouchEndstopWrapper:
         )
         collected = []
         best = None
+        rejected = []
         for attempt in range(1, max_samples + 1):
             epos = self._probe_one(sample_gcmd)
-            collected.append(epos[2])
-            window = collected[-window_size:]
-            if len(window) >= samples:
-                best = _best_subset(window, samples)
-                if best is not None and _sample_range(best) <= sample_range:
+            if (expected_z is not None and
+                    abs(epos[2] - expected_z) >
+                    self.home_contact_max_deviation):
+                rejected.append(epos[2])
+                if len(rejected) >= 2:
                     break
+            else:
+                collected.append(epos[2])
+                window = collected[-window_size:]
+                if len(window) >= samples:
+                    best = _best_subset(window, samples)
+                    if best is not None and _sample_range(best) <= sample_range:
+                        break
             if attempt < max_samples:
                 self._retract_home_sample(sample_gcmd)
         if best is None or _sample_range(best) > sample_range:
+            if rejected:
+                raise self.printer.command_error(
+                    "prtouch: %d contact(s) outside %.1fmm of expected "
+                    "Z %.3f (last %.3f); clean the nozzle and verify Z "
+                    "reference" % (len(rejected),
+                                   self.home_contact_max_deviation,
+                                   expected_z, rejected[-1]))
             raise self.printer.command_error(
                 "prtouch: unable to find %d samples within %.4fmm "
                 "after %d touches" % (samples, sample_range, max_samples)
             )
         return float(median(best)), collected, best
+
+    def stage_contact_approach(self, toolhead, contact_z=None):
+        if contact_z is None:
+            contact_z = self.position_endstop
+        slow_start = contact_z + _PRE_TOUCH_SLOW_START
+        if toolhead.get_position()[2] > slow_start:
+            toolhead.manual_move(
+                [None, None, slow_start], self.home_travel_speed)
+            toolhead.wait_moves()
+
+    @contextmanager
+    def _contact_fans(self, toolhead):
+        """Run model and side airflow for one PRTouch contact move."""
+        fans = []
+        for name in ("fan", "fan_generic auxiliary_fan"):
+            obj = self.printer.lookup_object(name, None)
+            if obj is not None:
+                fans.append(obj.fan)
+        try:
+            if self.home_debris_blow_seconds:
+                for fan in fans:
+                    fan.set_speed_from_command(1.0)
+            toolhead.wait_moves()
+            if fans and self.home_debris_blow_seconds:
+                self.reactor.pause(
+                    self.reactor.monotonic() + self.home_debris_blow_seconds)
+            yield
+        finally:
+            for fan in fans:
+                fan.set_speed_from_command(0.0)
+            toolhead.wait_moves()
 
     def _seed_z_homed_if_needed(self, toolhead):
         curtime = self.reactor.monotonic()
@@ -1088,7 +1169,8 @@ class PRTouchEndstopWrapper:
                 )
             toolhead.wait_moves()
 
-            trigger_z, collected, best = self._multi_sample_probe_z(gcmd)
+            trigger_z, collected, best = self._multi_sample_probe_z(
+                gcmd, expected_z=contact_z)
             toolhead.get_last_move_time()  # sync print_time before rewriting Z
             pos = toolhead.get_position()
             # Contact becomes z_offset - thermal_comp so hotter print tip

@@ -114,6 +114,8 @@ class K2Homing:
                     self._move(toolhead, zone, [None, None, clearance],
                                self.z_service_speed)
             self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=1")
+            if "z" in homed:
+                probe.stage_contact_approach(toolhead)
             self._home_axis("z")
             self._move(toolhead, zone, [None, None, clearance],
                        self.z_service_speed)

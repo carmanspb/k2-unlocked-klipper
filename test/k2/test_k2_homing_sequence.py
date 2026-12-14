@@ -105,6 +105,7 @@ class K2HomingTest(unittest.TestCase):
         self.z_align.wait_prepare_complete.assert_called_once_with()
         self.z_align.perform_blocking_rise.assert_called_once_with()
         self.probe.cmd_HOME_Z_PRECISE.assert_not_called()
+        self.probe.stage_contact_approach.assert_not_called()
 
     def test_bare_g28_homes_missing_axes_and_uses_nozzle_probe(self):
         self.homed = "xy"
@@ -138,6 +139,8 @@ class K2HomingTest(unittest.TestCase):
             (None, None, 5.), (175., 175., None),
             "NOZZLE_CLEAN RETURN=1", "Z", (None, None, 5.)])
         self.z_align.start_prepare.assert_not_called()
+        self.probe.stage_contact_approach.assert_called_once_with(
+            self.toolhead)
 
     def test_without_z_align_rehomes_after_wipe(self):
         self.printer.objects.pop("z_align")
