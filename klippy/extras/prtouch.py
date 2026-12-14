@@ -142,7 +142,7 @@ class PRTouchEndstopWrapper:
             config.fileconfig.set(config.get_name(), "z_offset", "0")
         self.position_endstop = config.getfloat("z_offset")
         # When true: claim Klipper probe object + probe:z_virtual_endstop.
-        # When false: PRTOUCH_HOME still works; endstop chip is prtouch:.
+        # When false: HOME_Z_PRECISE still works; endstop chip is prtouch:.
         self.register_as_probe = config.getboolean("register_as_probe", True)
         self.speed = config.getfloat("speed", 5.0, above=0.0)
         self.lift_speed = config.getfloat("lift_speed", self.speed, above=0.0)
@@ -199,7 +199,7 @@ class PRTouchEndstopWrapper:
             "pres_rearm_delay", 0.010, minval=0.0
         )
 
-        # PRTOUCH_HOME: multi-sample Z home (same probe / z_offset as G28 Z)
+        # HOME_Z_PRECISE: multi-sample Z home (same probe / z_offset as G28 Z)
         self.home_xy = config.getfloatlist("home_xy", (175.0, 175.0), count=2)
         self.home_samples = config.getint("home_samples", 3, minval=1)
         self.home_max_samples = config.getint(
@@ -215,7 +215,7 @@ class PRTouchEndstopWrapper:
             "home_travel_speed", 200.0, above=0.0
         )
         self.home_z_hop = config.getfloat("home_z_hop", 2.0, above=0.0)
-        # Nozzle/stack growth (mm/°C). Used only when PRTOUCH_HOME PRINT_TEMP=
+        # Nozzle/stack growth (mm/°C). Used only when HOME_Z_PRECISE PRINT_TEMP=
         # is set.
         self.thermal_expansion = config.getfloat(
             "thermal_expansion", 0.0, minval=0.0
@@ -344,12 +344,9 @@ class PRTouchEndstopWrapper:
         )
 
         self.gcode.register_command(
-            "PRTOUCH_HOME_Z", self.cmd_PRTOUCH_HOME_Z,
-            desc="Set nozzle contact Z zero at the current X/Y position")
-        self.gcode.register_command(
-            "PRTOUCH_HOME",
-            self.cmd_PRTOUCH_HOME,
-            desc=self.cmd_PRTOUCH_HOME_help,
+            "HOME_Z_PRECISE",
+            self.cmd_HOME_Z_PRECISE,
+            desc=self.cmd_HOME_Z_PRECISE_help,
         )
         self.gcode.register_command(
             "PRTOUCH_SCRUB",
@@ -978,16 +975,16 @@ class PRTouchEndstopWrapper:
         z_align = self.printer.lookup_object("z_align", None)
         if z_align is None:
             raise self.printer.command_error(
-                "PRTOUCH_HOME requires known Z or configured Z alignment"
+                "HOME_Z_PRECISE requires known Z or configured Z alignment"
             )
         z_align.start_prepare()
         z_align.wait_prepare_complete()
         z_align.perform_blocking_rise()
         return True
 
-    cmd_PRTOUCH_HOME_help = (
-        "Multi-sample Z home with the nozzle probe "
-        "(more accurate than a single G28 Z touch). "
+    cmd_HOME_Z_PRECISE_help = (
+        "Home missing axes, clean once, and set multi-sample nozzle Z. "
+        "CLEAN=0 skips the wipe when the caller already cleaned. "
         "CURRENT_XY=1 sets contact zero at the current X/Y position. "
         "Optional PRINT_TEMP applies thermal_expansion compensation."
     )
@@ -998,11 +995,29 @@ class PRTouchEndstopWrapper:
         temp, _target = heater.get_temp(self.reactor.monotonic())
         return float(temp)
 
-    def cmd_PRTOUCH_HOME_Z(self, gcmd):
-        return self._managed_home(gcmd, current_xy=True)
-
-    def cmd_PRTOUCH_HOME(self, gcmd):
+    def cmd_HOME_Z_PRECISE(self, gcmd):
         current_xy = bool(gcmd.get_int("CURRENT_XY", 0, minval=0, maxval=1))
+        clean = bool(gcmd.get_int("CLEAN", 1, minval=0, maxval=1))
+        sequence = self.printer.lookup_object("k2_homing_sequence", None)
+        if sequence is not None:
+            heater = self.printer.lookup_object("heaters").lookup_heater(
+                "extruder")
+            temperature, target = heater.get_temp(self.reactor.monotonic())
+            if max(temperature, target) > sequence.probe_max_temperature:
+                raise gcmd.error("Cool the nozzle before precise Z homing")
+        toolhead = self.printer.lookup_object("toolhead")
+        homed = toolhead.get_status(self.reactor.monotonic())["homed_axes"]
+        if current_xy and any(axis not in homed for axis in "xyz"):
+            raise gcmd.error("Home XYZ before CURRENT_XY=1")
+        if not current_xy:
+            missing = [axis for axis in "yxz" if axis not in homed]
+            if missing:
+                self.gcode.run_script_from_command(
+                    "G28 " + " ".join(axis.upper() for axis in missing))
+            if clean and "z" in homed:
+                self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=1")
+        elif clean:
+            self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=1")
         return self._managed_home(gcmd, current_xy=current_xy)
 
     def _managed_home(self, gcmd, current_xy=False):
@@ -1012,7 +1027,7 @@ class PRTouchEndstopWrapper:
             if owned:
                 homing._start_managed_homing_session("Z")
             homing._check_homing_cancelled()
-            result = self._cmd_PRTOUCH_HOME(gcmd, current_xy=current_xy)
+            result = self._cmd_HOME_Z_PRECISE(gcmd, current_xy=current_xy)
             homing._check_homing_cancelled()
             if owned:
                 homing._finish_managed_homing_session()
@@ -1029,15 +1044,15 @@ class PRTouchEndstopWrapper:
                     if not homing.is_homing_abort_in_progress():
                         homing.end_homing_session()
 
-    def _cmd_PRTOUCH_HOME(self, gcmd, current_xy=False):
+    def _cmd_HOME_Z_PRECISE(self, gcmd, current_xy=False):
         toolhead = self.printer.lookup_object("toolhead")
         curtime = self.reactor.monotonic()
         homed = toolhead.get_status(curtime)["homed_axes"]
         if "x" not in homed or "y" not in homed:
-            raise gcmd.error("prtouch: must home X/Y before PRTOUCH_HOME")
+            raise gcmd.error("prtouch: must home X/Y before HOME_Z_PRECISE")
 
         if current_xy and "z" not in homed:
-            raise gcmd.error("prtouch: must home XYZ before PRTOUCH_HOME_Z")
+            raise gcmd.error("prtouch: must home XYZ for CURRENT_XY=1")
         contact_z = 0.0 if current_xy else self.position_endstop
         travel_speed = gcmd.get_float(
             "TRAVEL_SPEED", self.home_travel_speed, above=0.0

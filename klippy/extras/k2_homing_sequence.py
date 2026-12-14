@@ -23,7 +23,8 @@ class K2Homing:
         self.z_service_speed = config.getfloat("z_service_speed", 5., above=0.)
         self.xy_backoff_accel = config.getfloat(
             "xy_backoff_accel", 500., above=0.)
-        config.getfloat("probe_max_temperature", 150., above=0.)
+        self.probe_max_temperature = config.getfloat(
+            "probe_max_temperature", 150., above=0.)
         self.reactor = self.printer.get_reactor()
         self.homing = self.printer.load_object(config, "homing")
         self.gcode = self.printer.lookup_object("gcode")
