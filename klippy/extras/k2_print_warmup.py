@@ -35,11 +35,6 @@ class PrintWarmup:
         self.gcode.register_command(
             "WAIT_FOR_CHAMBER", self.cmd_WAIT_FOR_CHAMBER,
             desc="Wait for the active chamber target with the model timeout")
-        # Keep existing config profiles usable until they call the plain names.
-        self.gcode.register_command(
-            "KTU_PRINT_WARMUP", self.cmd_PRINT_WARMUP)
-        self.gcode.register_command(
-            "KTU_WAIT_FOR_CHAMBER", self.cmd_WAIT_FOR_CHAMBER)
         self.printer.register_event_handler(
             "pause_resume:cancel_requested", self._cancel)
 

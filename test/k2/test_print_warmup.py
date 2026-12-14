@@ -24,8 +24,6 @@ class WarmupCommandRegistrationTest(unittest.TestCase):
 
         self.assertIn("PRINT_WARMUP", gcode.ready_gcode_handlers)
         self.assertIn("WAIT_FOR_CHAMBER", gcode.ready_gcode_handlers)
-        self.assertIn("KTU_PRINT_WARMUP", gcode.ready_gcode_handlers)
-        self.assertIn("KTU_WAIT_FOR_CHAMBER", gcode.ready_gcode_handlers)
 
 
 class PrintWarmupTest(unittest.TestCase):
