@@ -122,6 +122,14 @@ class K2HomingTest(unittest.TestCase):
             "NOZZLE_CLEAN RETURN=1", "Z", (None, None, 5.)])
         self.z_align.start_prepare.assert_not_called()
 
+    def test_without_z_align_rehomes_after_wipe(self):
+        self.printer.objects.pop("z_align")
+        self.home()
+        self.assertEqual(self.moves, [
+            "Y", (None, 4., None), "X", (340., None, None),
+            (175., 175., None), "Z", (None, None, 5.),
+            "NOZZLE_CLEAN RETURN=1", "Z", (None, None, 5.)])
+
     def test_failed_wipe_prevents_contact_home(self):
         self.homed = "xyz"
         self.printer.objects["gcode"].run_script_from_command.side_effect = (
