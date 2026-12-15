@@ -31,6 +31,7 @@ class ManagedHomingMixin:
         self._abort_cleanup_pending = False
         self._abort_had_active_hmove = False
         self._abort_z_align_aborted = False
+        self._abort_keep_z_enabled = False
         self._session_stall_mode_active = False
         self._reset_startup_motion_primes()
         self.printer.register_event_handler(
@@ -209,6 +210,7 @@ class ManagedHomingMixin:
         self._abort_cleanup_pending = False
         self._abort_had_active_hmove = False
         self._abort_z_align_aborted = False
+        self._abort_keep_z_enabled = False
         self._session_stall_mode_active = False
         self.motor_fault_abort_reason = None
         return True
@@ -224,6 +226,7 @@ class ManagedHomingMixin:
         self._abort_cleanup_pending = False
         self._abort_had_active_hmove = False
         self._abort_z_align_aborted = False
+        self._abort_keep_z_enabled = False
         self._session_stall_mode_active = False
         self.motor_fault_abort_reason = None
 
@@ -283,7 +286,12 @@ class ManagedHomingMixin:
             self._invalidate_kinematic_homing_state()
             self._mark_motor_control_not_homing()
         finally:
-            self.printer.lookup_object("stepper_enable").motor_off()
+            steppers = self.printer.lookup_object("stepper_enable")
+            if self._abort_keep_z_enabled:
+                steppers.set_motors_enable(
+                    ["stepper_x", "stepper_y"], False)
+            else:
+                steppers.motor_off()
         protection_after_clear = {}
         persistent_faults = {}
         try:
@@ -313,7 +321,8 @@ class ManagedHomingMixin:
         self._abort_cleanup_pending = False
         return result
 
-    def request_homing_abort(self, reason, detail=None, abort_z_align=True):
+    def request_homing_abort(self, reason, detail=None, abort_z_align=True,
+                             keep_z_enabled=False):
         if self._session_abort_result is not None:
             return dict(self._session_abort_result)
         if self._abort_in_progress:
@@ -328,6 +337,7 @@ class ManagedHomingMixin:
             return self._build_homing_abort_result()
         self._abort_in_progress = True
         self._session_aborted = True
+        self._abort_keep_z_enabled = bool(keep_z_enabled)
         self.motor_fault_abort_reason = reason
         z_align = self.printer.lookup_object("z_align", None)
         try:

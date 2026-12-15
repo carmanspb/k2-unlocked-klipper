@@ -99,7 +99,8 @@ class K2HomingTest(unittest.TestCase):
         self.home()
         self.assertEqual(self.moves, [
             "Y", (None, 4., None), "X", (340., None, None),
-            (175., 175., None), "Z_ALIGN_RISE", "NOZZLE_CLEAN RETURN=1",
+            "NOZZLE_CLEAN RETURN=0", "Z_ALIGN_RISE",
+            (175., 175., None),
             "Z", (None, None, 5.)])
         self.z_align.start_prepare.assert_called_once_with()
         self.z_align.wait_prepare_complete.assert_called_once_with()
@@ -107,11 +108,47 @@ class K2HomingTest(unittest.TestCase):
         self.probe.cmd_HOME_Z_PRECISE.assert_not_called()
         self.probe.stage_contact_approach.assert_not_called()
 
+    def test_bottom_reference_starts_before_xy_and_scan_brackets_rise(self):
+        inspection = self.printer.objects["bed_inspection"] = mock.Mock()
+        inspection.start_bed_rise.return_value = True
+        self.z_align.start_prepare.side_effect = (
+            lambda: self.moves.append("BOTTOM_PREPARE"))
+        self.z_align.wait_prepare_complete.side_effect = (
+            lambda: self.moves.append("BOTTOM_READY"))
+        inspection.start_bed_rise.side_effect = (
+            lambda: self.moves.append("WATCH_START") or True)
+        inspection.begin_monitored_rise.side_effect = (
+            lambda active: self.moves.append("WATCH_READY"))
+        self.z_align.perform_blocking_rise.side_effect = (
+            lambda: self.moves.append("Z_ALIGN_RISE"))
+        inspection.finish_monitored_rise.side_effect = (
+            lambda active: self.moves.append("WATCH_FINISH"))
+        inspection.end_bed_rise.side_effect = (
+            lambda active: self.moves.append("WATCH_END"))
+        self.home()
+        self.assertEqual(self.moves, [
+            "BOTTOM_PREPARE", "Y", (None, 4., None), "X",
+            (340., None, None), "BOTTOM_READY", "WATCH_START",
+            "NOZZLE_CLEAN RETURN=0", "WATCH_READY", "Z_ALIGN_RISE",
+            "WATCH_FINISH", "WATCH_END", (175., 175., None),
+            "Z", (None, None, 5.)])
+
+    def test_inspection_failure_prevents_rise_and_contact(self):
+        inspection = self.printer.objects["bed_inspection"] = mock.Mock()
+        inspection.start_bed_rise.return_value = True
+        inspection.begin_monitored_rise.side_effect = RuntimeError(
+            "Bed inspection service did not become ready")
+        with self.assertRaisesRegex(RuntimeError, "did not become ready"):
+            self.home()
+        inspection.end_bed_rise.assert_called_once_with(True)
+        self.z_align.perform_blocking_rise.assert_not_called()
+        self.assertNotIn("Z", self.moves)
+
     def test_bare_g28_homes_missing_axes_and_uses_nozzle_probe(self):
         self.homed = "xy"
         self.home()
         self.assertEqual(self.moves, [
-            (175., 175., None), "NOZZLE_CLEAN RETURN=1",
+            "NOZZLE_CLEAN RETURN=0", (175., 175., None),
             "Z", (None, None, 5.)])
         self.probe.cmd_HOME_Z_PRECISE.assert_not_called()
         self.moves.clear()
@@ -193,7 +230,7 @@ class K2HomingTest(unittest.TestCase):
         start_session.assert_called_once_with("yx")
         self.assertEqual(self.moves, ["Y", (None, 4., None)])
         self.native.request_homing_abort.assert_called_once_with(
-            "Homing cancelled")
+            "Homing cancelled", keep_z_enabled=False)
         self.native.end_homing_session.assert_called_once()
 
     def test_restores_acceleration_if_backoff_fails(self):
