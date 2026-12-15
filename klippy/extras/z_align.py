@@ -104,8 +104,8 @@ class ZAlign:
             )
         )
         self.endstop_pin_z = config.getlist("endstop_pin_z", ("PA15", "PA8"))
-        if len(self.endstop_pin_z) != 2:
-            raise config.error("K2 Plus z_align requires two bottom switches")
+        if len(self.endstop_pin_z) not in (1, 2):
+            raise config.error("z_align requires one or two bottom switches")
         if config.getsection("printer").get("kinematics") != "corexy":
             raise config.error("K2 z_align requires corexy kinematics")
         self.zd_up = config.getint("zd_up", 0, minval=0, maxval=1)
@@ -138,6 +138,22 @@ class ZAlign:
         self._main_mcu = mcu.get_printer_mcu(self.printer, "mcu")
         self._oidz = self._main_mcu.create_oid()
         self._main_mcu.register_config_callback(self._build_config)
+        self._unmanaged_z_pins = {}
+        managed_axes = {
+            axis.strip() for axis in config.getsection("motor_control")
+            .get("motor_axes").lower().split(",")
+        }
+        if len(self.endstop_pin_z) == 1 and "z" not in managed_axes:
+            pins = self.printer.lookup_object("pins")
+            stepper_z = config.getsection("stepper_z")
+            for kind in ("step", "dir"):
+                desc = stepper_z.get(kind + "_pin")
+                pins.allow_multi_use_pin(desc.lstrip("!^~"))
+                pin = pins.setup_pin("digital_out", desc)
+                invert = pins.parse_pin(desc, can_invert=True)["invert"]
+                pin.setup_max_duration(0.0)
+                pin.setup_start_value(invert, invert)
+                self._unmanaged_z_pins[kind] = (pin, invert)
         self._safety_endstop = None
         safety_pin = config.get("safety_endstop_pin", None)
         if safety_pin is not None:
@@ -277,15 +293,18 @@ class ZAlign:
             )
         self._step_distance = stepper_z.get_step_dist()
         z_steppers = self._z_steppers()
-        if len(z_steppers) != 2 or any(
+        if len(z_steppers) != len(self.endstop_pin_z) or any(
             abs(stepper.get_step_dist() - self._step_distance) > 1.0e-12
             for stepper in z_steppers
         ):
             raise self.printer.config_error(
-                "z_align requires two Z motors with equal step distance"
+                "z_align requires one Z motor per bottom switch, with equal"
+                " step distance"
             )
         motor = self.printer.lookup_object("motor_control")
-        if not {"z", "z1"}.issubset(motor.kinematic_axes):
+        if len(z_steppers) == 2 and not {"z", "z1"}.issubset(
+            motor.kinematic_axes
+        ):
             raise self.printer.config_error(
                 "z_align requires motor_control to manage Z and Z1")
         self._reset_runtime()
@@ -518,6 +537,9 @@ class ZAlign:
 
     def _z_protection_active(self):
         motor_control = self.printer.lookup_object("motor_control")
+        managed_z = set(motor_control.kinematic_axes).intersection(("z", "z1"))
+        if not managed_z:
+            return False
         try:
             result = motor_control.query_kinematic_protection_status(
                 data=11, timeout=MOTOR_COMMAND_TIMEOUT
@@ -533,9 +555,8 @@ class ZAlign:
         if self._homing_session_aborted():
             raise self.printer.command_error(
                 self._get_homing_abort_reason() or "Z alignment cancelled")
-        return any(
-            bool(result.get(axis, {}).get("has_error")) for axis in ("z", "z1")
-        )
+        return any(bool(result.get(axis, {}).get("has_error"))
+                   for axis in managed_z)
 
     def _calc_speed_ticks(self, speed):
         # Ticks between step-pin toggles.
@@ -714,15 +735,39 @@ class ZAlign:
         return self.reactor.NOW
 
     def _restore_z_stepper_pins(self):
-        manager = self.printer.lookup_object("motor_control").pin_manager
+        motor = self.printer.lookup_object("motor_control")
+        manager = motor.pin_manager
         sequence = []
         for stepper in self._z_steppers():
             axis = stepper.get_name().removeprefix("stepper_")
+            if axis not in motor.kinematic_axes:
+                # The MCU has driven these pins directly. Restore both to
+                # Klipper's tracked state before its next step sequence.
+                if axis == "z" and self._unmanaged_z_pins:
+                    start = (self._main_mcu.estimated_print_time(
+                        self.reactor.monotonic()) + 0.05)
+                    deadline = start
+                    for index, (kind, level) in enumerate((
+                        ("step", 0), ("dir", stepper.get_last_dir_level())
+                    )):
+                        pin, invert = self._unmanaged_z_pins[kind]
+                        deadline = start + index * 0.003
+                        pin.set_digital(deadline, level ^ invert)
+                    deadline += 0.010
+                    while True:
+                        now = self.reactor.monotonic()
+                        remaining = (deadline -
+                                     self._main_mcu.estimated_print_time(now))
+                        if remaining <= 0.0:
+                            break
+                        self.reactor.pause(now + remaining)
+                continue
             sequence.extend((
                 ("motor_%s_step" % axis, 0),
                 ("motor_%s_dir" % axis, stepper.get_last_dir_level()),
             ))
-        manager._schedule_sequence(sequence)
+        if sequence:
+            manager._schedule_sequence(sequence)
 
     def _get_z_home_endstops(self, cleanup):
         if getattr(self, "_safety_endstop", None) is not None:

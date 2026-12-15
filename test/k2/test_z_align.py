@@ -40,7 +40,8 @@ class ZAlignTests(unittest.TestCase):
         align._request_homing_abort = mock.Mock()
         align._z_steppers = lambda: [align.printer.steppers[axis]
                                     for axis in ('z', 'z1')]
-        align.printer.objects['motor_control'] = mock.Mock()
+        align.printer.objects['motor_control'] = mock.Mock(
+            kinematic_axes=('x', 'y', 'z', 'z1'))
 
     def test_success_applies_only_prepared_reference(self):
         align = self.align
@@ -121,14 +122,17 @@ class ZHomingIntegrationTests(unittest.TestCase):
 
 
 class ZConfigTests(unittest.TestCase):
-    def build(self, directory):
+    def build(self, directory, single_z=False):
         printer = Printer()
         printer.config_error = RuntimeError
         printer.get_start_args = lambda: {
             'config_file': str(Path(directory) / 'printer.cfg')}
         parser = configparser.RawConfigParser()
         parser.read_dict({
-            'z_align': {}, 'printer': {'kinematics': 'corexy'},
+            'z_align': {'endstop_pin_z': 'PA15'} if single_z else {},
+            'printer': {'kinematics': 'corexy'},
+            'motor_control': {'motor_axes': 'x, y' if single_z
+                              else 'x, y, z, z1'},
             'stepper_z': {'step_pin': 'PA1', 'dir_pin': '!PA2'},
             'stepper_z1': {'step_pin': 'PA3', 'dir_pin': 'PA4'}})
         config = ConfigWrapper(printer, parser, {}, 'z_align')
@@ -136,7 +140,10 @@ class ZConfigTests(unittest.TestCase):
         printer.objects['pins'] = PrinterPins()
         printer.objects['pins'].register_chip('mcu', mcu)
         mcu.create_oid.return_value = 7
-        steppers = [printer.steppers[axis] for axis in ('z', 'z1')]
+        mcu.estimated_print_time.side_effect = lambda now: now
+        mcu.setup_pin.side_effect = lambda _kind, _params: mock.Mock()
+        axes = ('z',) if single_z else ('z', 'z1')
+        steppers = [printer.steppers[axis] for axis in axes]
         for stepper in steppers:
             stepper.get_step_dist.return_value = .01
             stepper.get_pulse_duration.return_value = (.000002, False)
@@ -146,8 +153,28 @@ class ZConfigTests(unittest.TestCase):
         rail.get_steppers.return_value = steppers
         kin.rails = [None, None, rail]
         printer.objects['motor_control'] = mock.Mock(
-            kinematic_axes=('x', 'y', 'z', 'z1'))
+            kinematic_axes=('x', 'y') if single_z else ('x', 'y', 'z', 'z1'))
         return z_align.ZAlign(config), printer
+
+    def test_single_z_uses_one_bottom_switch_without_motor_controller_z(self):
+        with tempfile.TemporaryDirectory() as directory:
+            align, printer = self.build(directory, single_z=True)
+            align._build_config()
+            commands = [call.args[0] for call in
+                        printer.objects['mcu'].add_config_cmd.call_args_list]
+            self.assertEqual(len(commands), 2)
+            self.assertIn('zes_pin=PA15', commands[1])
+            align._handle_connect()
+            printer.steppers['z'].get_last_dir_level.return_value = 1
+            align._restore_z_stepper_pins()
+            motor = printer.objects['motor_control']
+            motor.pin_manager._schedule_sequence.assert_not_called()
+            step_pin, _ = align._unmanaged_z_pins['step']
+            dir_pin, _ = align._unmanaged_z_pins['dir']
+            step_pin.set_digital.assert_called_once_with(100.05, 0)
+            dir_pin.set_digital.assert_called_once_with(100.053, 0)
+            self.assertFalse(align._z_protection_active())
+            motor.query_kinematic_protection_status.assert_not_called()
 
     def test_upstream_subscription_and_reconnect_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:
