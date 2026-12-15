@@ -75,6 +75,9 @@ controller calibration. These are service operations, not startup or update
 hooks, and need a separate supervised hardware procedure. Cutter calibration
 additionally requires the CFS and service-motion integration.
 
+See the [XY homing direction investigation](xy-homing-direction-investigation.md)
+for the intermittent wrong-motion history and unproven trials.
+
 ## Validation and remaining qualification
 
 Run `python3 -m unittest discover -s test/k2 -v` in the Klipper environment.
