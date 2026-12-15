@@ -3198,6 +3198,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             self.motor_warning_code[str(num)] = 0
         self._stall_last_event = {axis: 0.0 for axis in AXIS_TO_NUM_MAP}
         self._homing_move_depth = 0
+        self._xy_home_pass = {}
         self._fault_cleanup_pending = False
         self._fault_cleanup_axes = set()
         self._fault_cleanup_homing_fault = False
@@ -3231,6 +3232,12 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                 setattr(self, f"motor_{axis}_stall", pin_cfg.raw)
         self.printer.register_event_handler(
             "homing:homing_move_begin", self._handle_homing_move_begin
+        )
+        self.printer.register_event_handler(
+            "homing:home_rails_begin", self._handle_xy_home_rails_begin
+        )
+        self.printer.register_event_handler(
+            "homing:home_rails_end", self._handle_xy_home_rails_end
         )
         self.printer.register_event_handler(
             "homing:homing_move_end", self._handle_homing_move_end
@@ -4770,9 +4777,95 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             _klog("xy homing move %s diagnostics failed", phase,
                   level=logging.exception)
 
+    def _handle_xy_home_rails_begin(self, _homing_state, rails):
+        for rail in rails:
+            axis = rail.get_name().removeprefix("stepper_")
+            if axis in ("x", "y"):
+                self._xy_home_pass[axis] = 0
+
+    def _handle_xy_home_rails_end(self, _homing_state, rails):
+        for rail in rails:
+            axis = rail.get_name().removeprefix("stepper_")
+            self._xy_home_pass.pop(axis, None)
+
+    def _guard_xy_homing_move(self, hmove):
+        if hmove is None:
+            return
+        axes = tuple(name.removeprefix("stepper_")
+                     for _endstop, name in hmove.endstops
+                     if name in ("stepper_x", "stepper_y"))
+        if len(axes) != 1:
+            return
+        axis = axes[0]
+        pass_number = self._xy_home_pass.get(axis, 0) + 1
+        stepper_enable = self.printer.lookup_object("stepper_enable")
+        enabled = stepper_enable.get_status(
+            self.reactor.monotonic())["steppers"]
+        if not all(enabled.get("stepper_" + name, False)
+                   for name in ("x", "y")):
+            stepper_enable.set_motors_enable(
+                ("stepper_x", "stepper_y"), True)
+            toolhead = self.printer.lookup_object("toolhead")
+            toolhead.dwell(0.250)
+            toolhead.wait_moves()
+        try:
+            controls = {
+                name: self.axes.target(name).control_query(timeout=0.3)
+                for name in ("x", "y")
+            }
+            protections = {
+                name: self.axes.target(name).protection(
+                    data=PROTECTION_QUERY_DATA, timeout=0.3)
+                for name in ("x", "y")
+            }
+        except Exception:
+            _klog("xy homing preflight query failed axis=%s pass=%d",
+                  axis, pass_number, level=logging.exception)
+            raise
+        _klog("xy homing preflight axis=%s pass=%d enabled=%s "
+              "drivers=%s protection=%s", axis, pass_number,
+              {name: enabled.get("stepper_" + name)
+               for name in ("x", "y")},
+              {name: {key: controls[name][key] for key in
+                      ("enable_pin", "controller_enabled", "driver_enabled")}
+               for name in ("x", "y")},
+              {name: {"stalled": bool(protections[name]["frame_status"]
+                                     & FRAME_STATUS_STALL),
+                      "error_code": protections[name]["error_code"],
+                      "warning_code": protections[name]["warning_code"]}
+               for name in ("x", "y")})
+        for name in ("x", "y"):
+            state = controls[name]
+            if (not state["controller_enabled"]
+                    or not state["driver_enabled"]):
+                raise self.printer.command_error(
+                    "%s motor driver is off before %s homing pass %d"
+                    % (name.upper(), axis.upper(), pass_number))
+            if protections[name]["has_error"]:
+                raise self.printer.command_error(
+                    "%s motor protection fault before %s homing pass %d"
+                    % (name.upper(), axis.upper(), pass_number))
+        # First X contact follows Y contact; a Y stall may still be latched.
+        # A second contact may retain the first contact's stall on either
+        # CoreXY motor. Neither is evidence of a stale stall.
+        allowed_stalls = set()
+        if pass_number > 1:
+            allowed_stalls.update(("x", "y"))
+        elif axis == "x":
+            allowed_stalls.add("y")
+        for name in ("x", "y"):
+            if (name not in allowed_stalls
+                    and protections[name]["frame_status"]
+                    & FRAME_STATUS_STALL):
+                raise self.printer.command_error(
+                    "%s motor still stalled before %s homing pass %d"
+                    % (name.upper(), axis.upper(), pass_number))
+        self._xy_home_pass[axis] = pass_number
+
     def _handle_homing_move_begin(self, _hmove):
         if not self.is_ready or not self.motor_params_init:
             raise self.printer.command_error("Motor control is not ready")
+        self._guard_xy_homing_move(_hmove)
         self._homing_move_depth += 1
         self._set_homing_move_active(True)
         self._log_xy_homing_move("begin", _hmove)

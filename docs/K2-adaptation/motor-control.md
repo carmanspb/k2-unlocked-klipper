@@ -75,6 +75,23 @@ controller calibration. These are service operations, not startup or update
 hooks, and need a separate supervised hardware procedure. Cutter calibration
 additionally requires the CFS and service-motion integration.
 
+## XY homing preflight
+
+Before each X or Y homing contact, the host queries both CoreXY motor
+controllers and logs one `xy homing preflight` line with the requested axis,
+contact pass, host enable state, controller and driver enable states, and
+protection status. If Klipper disabled either motor, it enables both and waits
+250 ms before querying. An offline driver, active protection fault, or stale
+stall aborts homing before the next step is sent. The second contact permits
+stall flags from the first contact; the first X contact permits the Y stall
+from the preceding Y home.
+
+This is a motion guard and diagnostic, not a proven root-cause fix for the
+intermittent wrong-direction movement. Review `klippy.log` preflight lines
+alongside the existing step-direction and motor-protection logs after a
+failure. A conservative stale-stall rejection can block an otherwise valid
+home and needs printer qualification.
+
 ## Validation and remaining qualification
 
 Run `python3 -m unittest discover -s test/k2 -v` in the Klipper environment.
