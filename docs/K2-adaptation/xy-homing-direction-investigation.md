@@ -8,8 +8,7 @@ axis was Y. One observed Y home ended with `No trigger on stepper_y after full
 movement`. A crash into the rear frame can trigger motor protection; a later
 sideways move after that protection event is not evidence that the sideways
 motion caused the original failure. The failure is intermittent and has not
-been reproduced reliably on demand. K2 Pro has not been qualified for this
-fault.
+been reproduced reliably on demand.
 
 CoreXY motion depends on both XY motors. A wrong physical direction can
 result from either motor's effective direction or drive state. Klipper's
