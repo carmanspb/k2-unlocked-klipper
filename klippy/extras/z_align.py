@@ -407,9 +407,20 @@ class ZAlign:
                 self._tilt_bias = value
                 return
             configfile = self.printer.lookup_object("configfile")
+            pending = configfile.get_status(self.reactor.monotonic())[
+                "save_config_pending_items"]
+            other_pending = any(
+                section != "z_align" or any(
+                    option != "tilt_bias" for option in (options or {}))
+                for section, options in pending.items())
             configfile.set("z_align", "tilt_bias", "%.6f" % value)
+            self._tilt_bias = value
+            if other_pending:
+                _klog("Z-tilt bias staged; automatic save deferred because "
+                      "other calibration is pending")
+                return
             self.gcode.run_script_from_command("SAVE_CONFIG RESTART=0")
-            self._saved_tilt_bias = self._tilt_bias = value
+            self._saved_tilt_bias = value
             _klog("learned Z-tilt bias %.6fmm", value)
         except Exception:
             _klog("unable to save learned Z-tilt bias",

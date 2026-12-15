@@ -197,6 +197,8 @@ class ZConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             align, printer = self.build(directory)
             configfile = printer.objects['configfile'] = mock.Mock()
+            configfile.get_status.return_value = {
+                'save_config_pending_items': {}}
             align._save_tilt_bias(.125)
             configfile.set.assert_called_once_with(
                 'z_align', 'tilt_bias', '0.125000')
@@ -205,6 +207,19 @@ class ZConfigTests(unittest.TestCase):
             self.assertEqual(align._tilt_bias, .125)
             align._save_tilt_bias(.1250001)
             self.assertEqual(configfile.set.call_count, 1)
+
+    def test_learned_bias_does_not_save_other_pending_calibration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            align, printer = self.build(directory)
+            configfile = printer.objects['configfile'] = mock.Mock()
+            configfile.get_status.return_value = {
+                'save_config_pending_items': {'probe': {'z_offset': '1.2'}}}
+            align._save_tilt_bias(.125)
+            configfile.set.assert_called_once_with(
+                'z_align', 'tilt_bias', '0.125000')
+            align.gcode.run_script_from_command.assert_not_called()
+            self.assertEqual(align._tilt_bias, .125)
+            self.assertEqual(align._saved_tilt_bias, 0.)
 
     def test_direct_alignment_compensates_each_motor_direction(self):
         with tempfile.TemporaryDirectory() as directory:
