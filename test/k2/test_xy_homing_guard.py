@@ -99,6 +99,17 @@ class XYHomingGuardTest(unittest.TestCase):
             self.control._handle_homing_move_begin(self.move("y"))
         self.assertEqual(self.control._homing_move_depth, 0)
 
+    def test_query_failure_is_recoverable_command_error(self):
+        class RecoverableError(Exception):
+            pass
+        self.printer.command_error = RecoverableError
+        self.targets["x"].control_query.side_effect = RuntimeError(
+            "driver offline")
+        with self.assertRaisesRegex(
+                RecoverableError, "driver offline"):
+            self.control._handle_homing_move_begin(self.move("y"))
+        self.assertEqual(self.control._homing_move_depth, 0)
+
     def test_home_rails_end_resets_pass_tracking(self):
         rail = mock.Mock(get_name=lambda: "stepper_y")
         self.control._handle_xy_home_rails_begin(None, [rail])

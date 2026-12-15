@@ -4818,10 +4818,12 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                     data=PROTECTION_QUERY_DATA, timeout=0.3)
                 for name in ("x", "y")
             }
-        except Exception:
+        except Exception as error:
             _klog("xy homing preflight query failed axis=%s pass=%d",
                   axis, pass_number, level=logging.exception)
-            raise
+            raise self.printer.command_error(
+                "XY motor preflight query failed before %s homing pass %d: %s"
+                % (axis.upper(), pass_number, error)) from error
         _klog("xy homing preflight axis=%s pass=%d enabled=%s "
               "drivers=%s protection=%s", axis, pass_number,
               {name: enabled.get("stepper_" + name)
