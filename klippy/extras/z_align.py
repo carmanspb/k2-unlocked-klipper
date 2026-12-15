@@ -1196,8 +1196,10 @@ class ZAlign:
                             raise self.printer.command_error(
                                 "BLOW_BED requires fan_generic auxiliary_fan")
                         side_fan = fan_obj.fan
-                        previous_speed = side_fan.get_status(
+                        output_speed = side_fan.get_status(
                             self.reactor.monotonic())["speed"]
+                        previous_speed = min(
+                            1.0, output_speed / side_fan.max_power)
                         side_fan.set_speed_from_command(1.0)
             finally:
                 if side_fan is not None:

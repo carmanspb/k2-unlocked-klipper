@@ -284,6 +284,7 @@ class ZRiseTests(unittest.TestCase):
         align = self.align
         align.blow_bed = True
         side = align.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
+        side.fan.max_power = .5
         side.fan.get_status.return_value = {'speed': .35}
         move = mock.Mock(triggered_endstops=())
         with mock.patch('extras.homing.HomingMove', return_value=move):
@@ -297,12 +298,13 @@ class ZRiseTests(unittest.TestCase):
                       check_triggered=False),
         ])
         self.assertEqual(side.fan.set_speed_from_command.call_args_list,
-                         [mock.call(1.), mock.call(.35)])
+                         [mock.call(1.), mock.call(.7)])
 
     def test_side_fan_is_restored_when_rise_aborts(self):
         align = self.align
         align.blow_bed = True
         side = align.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
+        side.fan.max_power = 1.
         side.fan.get_status.return_value = {'speed': .2}
         move = mock.Mock(triggered_endstops=())
         count = [0]
