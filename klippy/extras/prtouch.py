@@ -220,12 +220,6 @@ class PRTouchEndstopWrapper:
         self.home_contact_max_deviation = config.getfloat(
             "home_contact_max_deviation", 3.0, above=0.0
         )
-        self.home_debris_blow_seconds = config.getfloat(
-            "home_debris_blow_seconds", 3.0, minval=0.0
-        )
-        self.home_debris_settle_seconds = config.getfloat(
-            "home_debris_settle_seconds", 0.75, minval=0.0
-        )
         self.home_travel_speed = config.getfloat(
             "home_travel_speed", 200.0, above=0.0
         )
@@ -1028,31 +1022,6 @@ class PRTouchEndstopWrapper:
             toolhead.manual_move(
                 [None, None, slow_start], self.home_travel_speed)
             toolhead.wait_moves()
-
-    def blow_contact_debris(self, toolhead):
-        """Clear loose debris once, then let the fans stop before contact."""
-        if not self.home_debris_blow_seconds:
-            return
-        fans = []
-        for name in ("fan", "fan_generic auxiliary_fan"):
-            obj = self.printer.lookup_object(name, None)
-            if obj is not None:
-                fans.append(obj.fan)
-        try:
-            toolhead.wait_moves()
-            for fan in fans:
-                fan.set_speed_from_command(1.0)
-            toolhead.wait_moves()
-            if fans:
-                self.reactor.pause(
-                    self.reactor.monotonic() + self.home_debris_blow_seconds)
-        finally:
-            for fan in fans:
-                fan.set_speed_from_command(0.0)
-            toolhead.wait_moves()
-        if fans and self.home_debris_settle_seconds:
-            self.reactor.pause(
-                self.reactor.monotonic() + self.home_debris_settle_seconds)
 
     def _seed_z_homed_if_needed(self, toolhead):
         curtime = self.reactor.monotonic()

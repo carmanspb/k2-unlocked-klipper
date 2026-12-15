@@ -372,41 +372,6 @@ class PRTouchTests(unittest.TestCase):
             wrapper._multi_sample_probe_z(expected_z=0.)
         self.assertEqual(wrapper._probe_one.call_count, 2)
 
-    def test_debris_burst_turns_off_both_fans_after_pause_failure(self):
-        wrapper = self.wrapper
-        toolhead = self.printer.objects['toolhead']
-        model = mock.Mock()
-        model.get_status.return_value = {'speed': .25}
-        side = mock.Mock()
-        side.get_status.return_value = {'speed': .4}
-        self.printer.objects['fan'] = model
-        self.printer.objects['fan_generic auxiliary_fan'] = side
-        wrapper.reactor.pause = mock.Mock(
-            side_effect=RuntimeError('pause failed'))
-        with self.assertRaisesRegex(RuntimeError, 'pause failed'):
-            wrapper.blow_contact_debris(toolhead)
-        self.assertEqual([c.args[0] for c in
-                          model.fan.set_speed_from_command.call_args_list],
-                         [1., 0.])
-        self.assertEqual([c.args[0] for c in
-                          side.fan.set_speed_from_command.call_args_list],
-                         [1., 0.])
-
-    def test_debris_burst_finishes_before_probing(self):
-        wrapper = self.wrapper
-        model = self.printer.objects['fan'] = mock.Mock()
-        side = self.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
-        wrapper.blow_contact_debris(self.printer.objects['toolhead'])
-        homing_obj = self.printer.objects['homing'] = mock.Mock()
-        homing_obj.probing_move.return_value = [175., 175., 0.]
-        gcmd = mock.Mock()
-        gcmd.get_command.return_value = 'G28'
-        wrapper.probing_move([175., 175., -3.], 1., gcmd)
-        for fan in (model.fan, side.fan):
-            self.assertEqual([c.args[0] for c in
-                              fan.set_speed_from_command.call_args_list],
-                             [1., 0.])
-
     def test_precise_home_approaches_without_blowing(self):
         wrapper = self.wrapper
         toolhead = self.printer.objects['toolhead']

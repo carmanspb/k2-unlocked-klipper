@@ -35,6 +35,9 @@ class K2Homing:
         toolhead = self.printer.lookup_object("toolhead")
         probe = self.printer.lookup_object("prtouch")
         zone = self.printer.lookup_object("extended_zone_transform")
+        inspection = self.printer.lookup_object("bed_inspection", None)
+        if inspection is not None:
+            inspection.require_clear()
         homed = toolhead.get_status(self.reactor.monotonic())["homed_axes"]
         axes = [axis for axis in "yxz"
                 if gcmd.get(axis.upper(), None) is not None]
@@ -57,12 +60,15 @@ class K2Homing:
         try:
             if owned:
                 self.homing._start_managed_homing_session("".join(axes))
-            self._run_sequence(toolhead, probe, zone, homed, axes)
+            self._run_sequence(toolhead, probe, zone, homed, axes,
+                               inspection)
             if owned:
                 self.homing._finish_managed_homing_session()
         except Exception as error:
             if owned and self.homing._session_active:
-                self.homing.request_homing_abort(str(error))
+                self.homing.request_homing_abort(
+                    str(error), keep_z_enabled=bool(
+                        inspection is not None and inspection.blocked))
             raise
         finally:
             if owned and self.homing._session_active:
@@ -71,9 +77,16 @@ class K2Homing:
                 finally:
                     self.homing.end_homing_session()
 
-    def _run_sequence(self, toolhead, probe, zone, homed, axes):
+    def _run_sequence(self, toolhead, probe, zone, homed, axes,
+                      inspection=None):
         clearance = self.clearance
-        center = "z" in axes or ("x" in axes and "y" in axes)
+        z_unknown = "z" in axes and "z" not in homed
+        z_align = (self.printer.lookup_object("z_align", None)
+                   if z_unknown else None)
+        if z_align is not None:
+            # The MCU lowers to the bottom switches while Y/X home.
+            z_align.start_prepare()
+        center = "z" not in axes and "x" in axes and "y" in axes
         if "z" in homed and toolhead.get_position()[2] < clearance:
             self._move(toolhead, zone, [None, None, clearance],
                        self.z_service_speed)
@@ -101,27 +114,43 @@ class K2Homing:
             toolhead.set_max_velocities(None, previous_accel, None, None)
 
         if "z" in axes:
-            # Establish a monitored temporary Z position before service-zone
-            # travel when the nozzle-to-bed reference is still unknown.
-            bottom_referenced = False
-            if "z" not in homed:
-                z_align = self.printer.lookup_object("z_align", None)
-                if z_align is not None:
-                    z_align.start_prepare()
-                    z_align.wait_prepare_complete()
-                    z_align.perform_blocking_rise()
-                    bottom_referenced = True
-                else:
-                    # Single-Z models need an initial contact home to obtain
-                    # a safe Z position for travel to the wiper.
+            if z_align is not None:
+                z_align.wait_prepare_complete()
+                scan = (inspection.start_bed_rise()
+                        if inspection is not None else None)
+                try:
+                    # Clean in the rear service area while the bed is down.
+                    # Leave the head there so the camera sees the full bed.
+                    self.gcode.run_script_from_command(
+                        "NOZZLE_CLEAN RETURN=0")
+                    if inspection is not None:
+                        inspection.begin_monitored_rise(scan)
+                    try:
+                        z_align.perform_blocking_rise()
+                    finally:
+                        if inspection is not None:
+                            inspection.finish_monitored_rise(scan)
+                    if inspection is not None:
+                        inspection.require_clear()
+                finally:
+                    if inspection is not None:
+                        inspection.end_bed_rise(scan)
+                self._move(toolhead, zone, [*probe.home_xy, None],
+                           self.xy_service_speed)
+            else:
+                if z_unknown:
+                    # Older profiles without bottom preparation need an
+                    # initial contact before service-zone travel.
+                    self._move(toolhead, zone, [*probe.home_xy, None],
+                               self.xy_service_speed)
                     self._home_axis("z")
                     self._move(toolhead, zone, [None, None, clearance],
                                self.z_service_speed)
-            self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=1")
-            if bottom_referenced:
-                # Blow once at the coarse Z position, before PRTouch arms.
-                probe.blow_contact_debris(toolhead)
-            if "z" in homed:
+                else:
+                    self._move(toolhead, zone, [*probe.home_xy, None],
+                               self.xy_service_speed)
+                self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=1")
+            if not z_unknown:
                 probe.stage_contact_approach(toolhead)
             self._home_axis("z")
             self._move(toolhead, zone, [None, None, clearance],

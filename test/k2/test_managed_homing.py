@@ -162,6 +162,16 @@ class HomingTests(unittest.TestCase):
         self.assertFalse(self.phoming.is_homing_abort_in_progress())
         self.assertEqual(self.control._homing_move_depth, 0)
 
+    def test_debris_abort_leaves_z_steppers_enabled(self):
+        self.phoming._start_managed_homing_session("XYZ")
+        steppers = self.printer.objects["stepper_enable"]
+        self.phoming.request_homing_abort(
+            "Bed debris detected", keep_z_enabled=True)
+        steppers.set_motors_enable.assert_called_once_with(
+            ["stepper_x", "stepper_y"], False)
+        steppers.motor_off.assert_not_called()
+        self.assertFalse(self.phoming.has_active_homing_session())
+
     def test_failed_endstop_arming_releases_already_started_endstops(self):
         move, first = self.make_move()
         second = mock.Mock()
