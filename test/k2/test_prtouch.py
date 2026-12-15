@@ -403,6 +403,72 @@ class PRTouchTests(unittest.TestCase):
                               fan.set_speed_from_command.call_args_list],
                              [1., 0.])
 
+    def test_nested_contact_moves_do_not_cycle_fans(self):
+        wrapper = self.wrapper
+        toolhead = self.printer.objects['toolhead']
+        model = self.printer.objects['fan'] = mock.Mock()
+        side = self.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
+        with wrapper._contact_fans(toolhead):
+            with wrapper._contact_fans(toolhead):
+                pass
+            with wrapper._contact_fans(toolhead):
+                pass
+            for fan in (model.fan, side.fan):
+                fan.set_speed_from_command.assert_called_once_with(1.)
+        for fan in (model.fan, side.fan):
+            self.assertEqual([c.args[0] for c in
+                              fan.set_speed_from_command.call_args_list],
+                             [1., 0.])
+
+    def test_tilt_session_keeps_fans_on_between_points(self):
+        wrapper = self.wrapper
+        toolhead = self.printer.objects['toolhead']
+        model = self.printer.objects['fan'] = mock.Mock()
+        side = self.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
+        params = mock.Mock()
+        params.get_probe_params.return_value = {'probe_speed': 5.}
+        offsets = mock.Mock()
+        offsets.get_offsets.return_value = (0., 0., 0.)
+        session = prtouch._PRTouchHardwareSession(
+            wrapper, offsets, params)
+        gcmd = mock.Mock()
+        gcmd.get_command.return_value = 'Z_TILT_ADJUST_BASE'
+
+        def contact(*_args):
+            with wrapper._contact_fans(toolhead):
+                return [1., 2., 3.]
+
+        wrapper.probing_move = mock.Mock(side_effect=contact)
+        session.run_probe(gcmd)
+        toolhead.manual_move([20., 30., 5.], 100.)
+        session.run_probe(gcmd)
+        for fan in (model.fan, side.fan):
+            fan.set_speed_from_command.assert_called_once_with(1.)
+        session.end_probe_session()
+        for fan in (model.fan, side.fan):
+            self.assertEqual([c.args[0] for c in
+                              fan.set_speed_from_command.call_args_list],
+                             [1., 0.])
+
+    def test_tilt_session_turns_fans_off_on_probe_failure(self):
+        wrapper = self.wrapper
+        model = self.printer.objects['fan'] = mock.Mock()
+        side = self.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
+        params = mock.Mock()
+        params.get_probe_params.return_value = {'probe_speed': 5.}
+        session = prtouch._PRTouchHardwareSession(
+            wrapper, mock.Mock(), params)
+        gcmd = mock.Mock()
+        gcmd.get_command.return_value = 'Z_TILT_ADJUST_BASE'
+        wrapper.probing_move = mock.Mock(
+            side_effect=RuntimeError('touch failed'))
+        with self.assertRaisesRegex(RuntimeError, 'touch failed'):
+            session.run_probe(gcmd)
+        for fan in (model.fan, side.fan):
+            self.assertEqual([c.args[0] for c in
+                              fan.set_speed_from_command.call_args_list],
+                             [1., 0.])
+
     def test_precise_home_approaches_from_mid_travel_before_touch(self):
         wrapper = self.wrapper
         toolhead = self.printer.objects['toolhead']

@@ -112,15 +112,17 @@ class K2Homing:
                 else:
                     # Single-Z models need an initial contact home to obtain
                     # a safe Z position for travel to the wiper.
-                    self._home_axis("z")
+                    with probe._contact_fans(toolhead):
+                        self._home_axis("z")
                     self._move(toolhead, zone, [None, None, clearance],
                                self.z_service_speed)
             self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=1")
             if "z" in homed:
                 probe.stage_contact_approach(toolhead)
-            self._home_axis("z")
-            self._move(toolhead, zone, [None, None, clearance],
-                       self.z_service_speed)
+            with probe._contact_fans(toolhead):
+                self._home_axis("z")
+                self._move(toolhead, zone, [None, None, clearance],
+                           self.z_service_speed)
 
     def _home_axis(self, axis):
         self.homing._check_homing_cancelled()

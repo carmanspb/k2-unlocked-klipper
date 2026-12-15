@@ -4,6 +4,7 @@
 
 import configparser
 import unittest
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest import mock
 
@@ -39,6 +40,7 @@ class K2HomingTest(unittest.TestCase):
         self.zone.manual_move.side_effect = (
             lambda target, speed: self.moves.append(tuple(target)))
         self.probe = printer.objects["prtouch"] = mock.Mock()
+        self.probe._contact_fans.side_effect = lambda _toolhead: nullcontext()
         self.probe.home_xy = (175., 175.)
         self.probe.register_as_probe = True
         self.z_align = printer.objects["z_align"] = mock.Mock()
@@ -141,6 +143,22 @@ class K2HomingTest(unittest.TestCase):
         self.z_align.start_prepare.assert_not_called()
         self.probe.stage_contact_approach.assert_called_once_with(
             self.toolhead)
+
+    def test_regular_z_home_keeps_fans_on_through_final_lift(self):
+        self.homed = "xyz"
+
+        @contextmanager
+        def fans(_toolhead):
+            self.moves.append("FANS_ON")
+            try:
+                yield
+            finally:
+                self.moves.append("FANS_OFF")
+
+        self.probe._contact_fans.side_effect = fans
+        self.home("Z")
+        self.assertEqual(self.moves[-4:], [
+            "FANS_ON", "Z", (None, None, 5.), "FANS_OFF"])
 
     def test_without_z_align_rehomes_after_wipe(self):
         self.printer.objects.pop("z_align")

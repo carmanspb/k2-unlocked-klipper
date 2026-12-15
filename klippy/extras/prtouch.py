@@ -76,19 +76,33 @@ class _PRTouchHardwareSession:
         self.offsets = offsets
         self.params = params
         self.results = []
+        self._fan_scope = None
 
     def run_probe(self, gcmd):
         wrapper = self.wrapper
         toolhead = wrapper.printer.lookup_object("toolhead")
-        pos = list(toolhead.get_position())
-        pos[2] = wrapper.z_position
-        speed = self.params.get_probe_params(gcmd)["probe_speed"]
-        result = wrapper.probing_move(pos, speed, gcmd)
-        self.results.append(
-            manual_probe.create_probe_result(
-                result, self.offsets.get_offsets()
+        if (self._fan_scope is None and
+                gcmd.get_command().startswith("Z_TILT_ADJUST")):
+            # One probe session spans all tilt points and retries.
+            scope = wrapper._contact_fans(toolhead)
+            scope.__enter__()
+            self._fan_scope = scope
+        try:
+            pos = list(toolhead.get_position())
+            pos[2] = wrapper.z_position
+            speed = self.params.get_probe_params(gcmd)["probe_speed"]
+            result = wrapper.probing_move(pos, speed, gcmd)
+            self.results.append(
+                manual_probe.create_probe_result(
+                    result, self.offsets.get_offsets()
+                )
             )
-        )
+        except Exception:
+            try:
+                self.end_probe_session()
+            except Exception:
+                logging.exception("prtouch: tilt probe cleanup failed")
+            raise
 
     def pull_probed_results(self):
         result, self.results = self.results, []
@@ -96,7 +110,12 @@ class _PRTouchHardwareSession:
 
     def end_probe_session(self):
         self.results = []
-        self.wrapper.multi_probe_end()
+        try:
+            self.wrapper.multi_probe_end()
+        finally:
+            scope, self._fan_scope = self._fan_scope, None
+            if scope is not None:
+                scope.__exit__(None, None, None)
 
 
 class _PRTouchPrinterProbe(probe.PrinterProbe):
@@ -223,6 +242,7 @@ class PRTouchEndstopWrapper:
         self.home_debris_blow_seconds = config.getfloat(
             "home_debris_blow_seconds", 0.5, minval=0.0
         )
+        self._contact_fan_depth = 0
         self.home_travel_speed = config.getfloat(
             "home_travel_speed", 200.0, above=0.0
         )
@@ -1029,22 +1049,33 @@ class PRTouchEndstopWrapper:
 
     @contextmanager
     def _contact_fans(self, toolhead):
-        """Run model and side airflow for one PRTouch contact move."""
+        """Keep model and side airflow on across nested contact moves."""
+        if self._contact_fan_depth:
+            self._contact_fan_depth += 1
+            try:
+                yield
+            finally:
+                self._contact_fan_depth -= 1
+            return
+        if not self.home_debris_blow_seconds:
+            yield
+            return
+        self._contact_fan_depth = 1
         fans = []
         for name in ("fan", "fan_generic auxiliary_fan"):
             obj = self.printer.lookup_object(name, None)
             if obj is not None:
                 fans.append(obj.fan)
         try:
-            if self.home_debris_blow_seconds:
-                for fan in fans:
-                    fan.set_speed_from_command(1.0)
+            for fan in fans:
+                fan.set_speed_from_command(1.0)
             toolhead.wait_moves()
-            if fans and self.home_debris_blow_seconds:
+            if fans:
                 self.reactor.pause(
                     self.reactor.monotonic() + self.home_debris_blow_seconds)
             yield
         finally:
+            self._contact_fan_depth = 0
             for fan in fans:
                 fan.set_speed_from_command(0.0)
             toolhead.wait_moves()
@@ -1176,8 +1207,10 @@ class PRTouchEndstopWrapper:
                 )
             toolhead.wait_moves()
 
-            trigger_z, collected, best = self._multi_sample_probe_z(
-                gcmd, expected_z=contact_z)
+            self.stage_contact_approach(toolhead, contact_z)
+            with self._contact_fans(toolhead):
+                trigger_z, collected, best = self._multi_sample_probe_z(
+                    gcmd, expected_z=contact_z)
             toolhead.get_last_move_time()  # sync print_time before rewriting Z
             pos = toolhead.get_position()
             # Contact becomes z_offset - thermal_comp so hotter print tip
