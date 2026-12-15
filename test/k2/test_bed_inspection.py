@@ -31,9 +31,17 @@ class BedInspectionTests(unittest.TestCase):
         self.inspection.finish_monitored_rise(active)
         self.inspection.end_bed_rise(active)
         self.printer.objects["webhooks"].call_remote_method.assert_not_called()
+        self.printer.objects["gcode"].run_script_from_command.assert_not_called()
 
     def test_ready_then_complete_calls_agent_once_each(self):
+        calls = []
+        self.printer.objects["gcode"].run_script_from_command.side_effect = (
+            lambda command: calls.append(command))
+        self.printer.objects["webhooks"].call_remote_method.side_effect = (
+            lambda method: calls.append(method))
         active = self.inspection.start_bed_rise()
+        self.assertEqual(calls[:2], ["SET_PIN PIN=chamber_led VALUE=1",
+                                     "print_watch.bed_rise_start"])
         request = self.request()
         self.inspection._handle_ready(request)
         request.send.assert_called_with({"accepted": True})
