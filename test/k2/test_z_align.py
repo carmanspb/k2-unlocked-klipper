@@ -191,8 +191,20 @@ class ZConfigTests(unittest.TestCase):
             align._handle_connect()
             subscription.unregister.assert_called_once()
             self.assertEqual(align._read_toggles_per_step(), 2)
-            self.assertEqual(align.tilt_bias_file,
-                             str(Path(directory) / 'z_align_tilt_bias.json'))
+            self.assertEqual(align._tilt_bias, 0.0)
+
+    def test_learned_bias_saves_only_when_changed_without_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            align, printer = self.build(directory)
+            configfile = printer.objects['configfile'] = mock.Mock()
+            align._save_tilt_bias(.125)
+            configfile.set.assert_called_once_with(
+                'z_align', 'tilt_bias', '0.125000')
+            align.gcode.run_script_from_command.assert_called_once_with(
+                'SAVE_CONFIG RESTART=0')
+            self.assertEqual(align._tilt_bias, .125)
+            align._save_tilt_bias(.1250001)
+            self.assertEqual(configfile.set.call_count, 1)
 
     def test_direct_alignment_compensates_each_motor_direction(self):
         with tempfile.TemporaryDirectory() as directory:
