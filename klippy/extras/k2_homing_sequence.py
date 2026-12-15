@@ -103,26 +103,29 @@ class K2Homing:
         if "z" in axes:
             # Establish a monitored temporary Z position before service-zone
             # travel when the nozzle-to-bed reference is still unknown.
+            bottom_referenced = False
             if "z" not in homed:
                 z_align = self.printer.lookup_object("z_align", None)
                 if z_align is not None:
                     z_align.start_prepare()
                     z_align.wait_prepare_complete()
                     z_align.perform_blocking_rise()
+                    bottom_referenced = True
                 else:
                     # Single-Z models need an initial contact home to obtain
                     # a safe Z position for travel to the wiper.
-                    with probe._contact_fans(toolhead):
-                        self._home_axis("z")
+                    self._home_axis("z")
                     self._move(toolhead, zone, [None, None, clearance],
                                self.z_service_speed)
             self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=1")
+            if bottom_referenced:
+                # Blow once at the coarse Z position, before PRTouch arms.
+                probe.blow_contact_debris(toolhead)
             if "z" in homed:
                 probe.stage_contact_approach(toolhead)
-            with probe._contact_fans(toolhead):
-                self._home_axis("z")
-                self._move(toolhead, zone, [None, None, clearance],
-                           self.z_service_speed)
+            self._home_axis("z")
+            self._move(toolhead, zone, [None, None, clearance],
+                       self.z_service_speed)
 
     def _home_axis(self, axis):
         self.homing._check_homing_cancelled()

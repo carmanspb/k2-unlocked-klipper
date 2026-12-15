@@ -4,7 +4,6 @@
 
 import configparser
 import unittest
-from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest import mock
 
@@ -40,7 +39,6 @@ class K2HomingTest(unittest.TestCase):
         self.zone.manual_move.side_effect = (
             lambda target, speed: self.moves.append(tuple(target)))
         self.probe = printer.objects["prtouch"] = mock.Mock()
-        self.probe._contact_fans.side_effect = lambda _toolhead: nullcontext()
         self.probe.home_xy = (175., 175.)
         self.probe.register_as_probe = True
         self.z_align = printer.objects["z_align"] = mock.Mock()
@@ -98,16 +96,19 @@ class K2HomingTest(unittest.TestCase):
     def test_bare_g28_homes_y_then_x_then_z(self):
         self.z_align.perform_blocking_rise.side_effect = (
             lambda: self.moves.append("Z_ALIGN_RISE"))
+        self.probe.blow_contact_debris.side_effect = (
+            lambda _toolhead: self.moves.append("DEBRIS_BLOW"))
         self.home()
         self.assertEqual(self.moves, [
             "Y", (None, 4., None), "X", (340., None, None),
             (175., 175., None), "Z_ALIGN_RISE", "NOZZLE_CLEAN RETURN=1",
-            "Z", (None, None, 5.)])
+            "DEBRIS_BLOW", "Z", (None, None, 5.)])
         self.z_align.start_prepare.assert_called_once_with()
         self.z_align.wait_prepare_complete.assert_called_once_with()
         self.z_align.perform_blocking_rise.assert_called_once_with()
         self.probe.cmd_HOME_Z_PRECISE.assert_not_called()
         self.probe.stage_contact_approach.assert_not_called()
+        self.probe.blow_contact_debris.assert_called_once_with(self.toolhead)
 
     def test_bare_g28_homes_missing_axes_and_uses_nozzle_probe(self):
         self.homed = "xy"
@@ -116,6 +117,7 @@ class K2HomingTest(unittest.TestCase):
             (175., 175., None), "NOZZLE_CLEAN RETURN=1",
             "Z", (None, None, 5.)])
         self.probe.cmd_HOME_Z_PRECISE.assert_not_called()
+        self.probe.blow_contact_debris.assert_called_once_with(self.toolhead)
         self.moves.clear()
         self.home()
         self.assertEqual(self.moves, [])
@@ -143,22 +145,7 @@ class K2HomingTest(unittest.TestCase):
         self.z_align.start_prepare.assert_not_called()
         self.probe.stage_contact_approach.assert_called_once_with(
             self.toolhead)
-
-    def test_regular_z_home_keeps_fans_on_through_final_lift(self):
-        self.homed = "xyz"
-
-        @contextmanager
-        def fans(_toolhead):
-            self.moves.append("FANS_ON")
-            try:
-                yield
-            finally:
-                self.moves.append("FANS_OFF")
-
-        self.probe._contact_fans.side_effect = fans
-        self.home("Z")
-        self.assertEqual(self.moves[-4:], [
-            "FANS_ON", "Z", (None, None, 5.), "FANS_OFF"])
+        self.probe.blow_contact_debris.assert_not_called()
 
     def test_without_z_align_rehomes_after_wipe(self):
         self.printer.objects.pop("z_align")
