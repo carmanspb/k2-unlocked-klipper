@@ -220,9 +220,6 @@ class PRTouchEndstopWrapper:
         self.home_contact_max_deviation = config.getfloat(
             "home_contact_max_deviation", 3.0, above=0.0
         )
-        self.home_debris_blow_seconds = config.getfloat(
-            "home_debris_blow_seconds", 0.5, minval=0.0
-        )
         self.home_travel_speed = config.getfloat(
             "home_travel_speed", 200.0, above=0.0
         )
@@ -888,9 +885,8 @@ class PRTouchEndstopWrapper:
         probe_distance = abs(start_z - pos[2])
         self._probing_move_active = True
         try:
-            with self._contact_fans(toolhead):
-                return self._probe_with_retry(
-                    toolhead, pos, speed, start_z, probe_distance)
+            return self._probe_with_retry(
+                toolhead, pos, speed, start_z, probe_distance)
         finally:
             self._probing_move_active = False
 
@@ -1025,28 +1021,6 @@ class PRTouchEndstopWrapper:
         if toolhead.get_position()[2] > slow_start:
             toolhead.manual_move(
                 [None, None, slow_start], self.home_travel_speed)
-            toolhead.wait_moves()
-
-    @contextmanager
-    def _contact_fans(self, toolhead):
-        """Run model and side airflow for one PRTouch contact move."""
-        fans = []
-        for name in ("fan", "fan_generic auxiliary_fan"):
-            obj = self.printer.lookup_object(name, None)
-            if obj is not None:
-                fans.append(obj.fan)
-        try:
-            if self.home_debris_blow_seconds:
-                for fan in fans:
-                    fan.set_speed_from_command(1.0)
-            toolhead.wait_moves()
-            if fans and self.home_debris_blow_seconds:
-                self.reactor.pause(
-                    self.reactor.monotonic() + self.home_debris_blow_seconds)
-            yield
-        finally:
-            for fan in fans:
-                fan.set_speed_from_command(0.0)
             toolhead.wait_moves()
 
     def _seed_z_homed_if_needed(self, toolhead):

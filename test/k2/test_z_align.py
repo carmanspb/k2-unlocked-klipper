@@ -259,6 +259,10 @@ class ZRiseTests(unittest.TestCase):
         align._prepared_zmax = 350.
         align._target_z = 10.
         align.rise_speed = 50.
+        align.rise_slow_start_z = 25.
+        align.rise_slow_speed = 10.
+        align.blow_bed = False
+        align.blow_bed_start_z = 60.
         align.temp_rise_max_z_accel = 200.
         align._tilt_bias = 0.
         align._z_tilt = None
@@ -267,10 +271,53 @@ class ZRiseTests(unittest.TestCase):
         move = mock.Mock(triggered_endstops=())
         with mock.patch('extras.homing.HomingMove', return_value=move):
             self.assertTrue(self.align.perform_blocking_rise())
-        move.homing_move.assert_called_once_with(
-            [100., 100., 10., 0.], 50., triggered=True, check_triggered=False)
+        self.assertEqual(move.homing_move.call_args_list, [
+            mock.call([100., 100., 25., 0.], 50., triggered=True,
+                      check_triggered=False),
+            mock.call([100., 100., 10., 0.], 10., triggered=True,
+                      check_triggered=False),
+        ])
         kin = self.align._toolhead.get_kinematics()
         self.assertEqual((kin.max_z_velocity, kin.max_z_accel), (20., 50.))
+
+    def test_monitored_rise_blows_side_fan_and_slows_near_bed(self):
+        align = self.align
+        align.blow_bed = True
+        side = align.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
+        side.fan.max_power = .5
+        side.fan.get_status.return_value = {'speed': .35}
+        move = mock.Mock(triggered_endstops=())
+        with mock.patch('extras.homing.HomingMove', return_value=move):
+            self.assertTrue(align.perform_blocking_rise())
+        self.assertEqual(move.homing_move.call_args_list, [
+            mock.call([100., 100., 60., 0.], 50., triggered=True,
+                      check_triggered=False),
+            mock.call([100., 100., 25., 0.], 50., triggered=True,
+                      check_triggered=False),
+            mock.call([100., 100., 10., 0.], 10., triggered=True,
+                      check_triggered=False),
+        ])
+        self.assertEqual(side.fan.set_speed_from_command.call_args_list,
+                         [mock.call(1.), mock.call(.7)])
+
+    def test_side_fan_is_restored_when_rise_aborts(self):
+        align = self.align
+        align.blow_bed = True
+        side = align.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
+        side.fan.max_power = 1.
+        side.fan.get_status.return_value = {'speed': .2}
+        move = mock.Mock(triggered_endstops=())
+        count = [0]
+        def abort_after_first_stage():
+            count[0] += 1
+            return count[0] > 2
+        align._homing_session_aborted = abort_after_first_stage
+        align._get_homing_abort_reason = lambda: 'debris detected'
+        with mock.patch('extras.homing.HomingMove', return_value=move):
+            with self.assertRaisesRegex(RuntimeError, 'debris detected'):
+                align.perform_blocking_rise()
+        self.assertEqual(side.fan.set_speed_from_command.call_args_list,
+                         [mock.call(1.), mock.call(.2)])
 
     def test_safety_trigger_invalidates_z_and_restores_limits(self):
         move = mock.Mock(triggered_endstops=('probe',))

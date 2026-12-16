@@ -524,18 +524,16 @@ class HostTests(unittest.TestCase):
                       captured.output[-1])
         self.assertNotIn("queue_step", captured.output[-1])
 
-    def test_xy_homing_driver_query_failure_does_not_change_homing(self):
+    def test_xy_homing_driver_query_failure_blocks_move(self):
         self.start()
         hmove = SimpleNamespace(
             endstops=[(None, "stepper_y")], stepper_positions=[],
             triggered_endstops=())
         with mock.patch.object(motor.MotorAxisTarget, "control_query",
                                side_effect=RuntimeError("driver offline")):
-            with self.assertLogs(level="INFO") as captured:
+            with self.assertRaisesRegex(RuntimeError, "driver offline"):
                 self.control._handle_homing_move_begin(hmove)
-                self.control._handle_homing_move_end(hmove)
         self.assertEqual(self.control._homing_move_depth, 0)
-        self.assertIn("driver offline", captured.output[-1])
 
     def test_unmanaged_homing_fault_stops_instead_of_waiting(self):
         self.start()

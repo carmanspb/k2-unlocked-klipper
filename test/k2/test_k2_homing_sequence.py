@@ -110,6 +110,7 @@ class K2HomingTest(unittest.TestCase):
 
     def test_bottom_reference_starts_before_xy_and_scan_brackets_rise(self):
         inspection = self.printer.objects["bed_inspection"] = mock.Mock()
+        inspection.blocked = False
         inspection.start_bed_rise.return_value = True
         self.z_align.start_prepare.side_effect = (
             lambda: self.moves.append("BOTTOM_PREPARE"))
@@ -128,17 +129,18 @@ class K2HomingTest(unittest.TestCase):
         self.home()
         self.assertEqual(self.moves, [
             "BOTTOM_PREPARE", "Y", (None, 4., None), "X",
-            (340., None, None), "BOTTOM_READY", "WATCH_START",
-            "NOZZLE_CLEAN RETURN=0", "WATCH_READY", "Z_ALIGN_RISE",
+            (340., None, None), "BOTTOM_READY", "NOZZLE_CLEAN RETURN=0",
+            "WATCH_START", "WATCH_READY", "Z_ALIGN_RISE",
             "WATCH_FINISH", "WATCH_END", (175., 175., None),
             "Z", (None, None, 5.)])
 
     def test_inspection_failure_prevents_rise_and_contact(self):
         inspection = self.printer.objects["bed_inspection"] = mock.Mock()
+        inspection.blocked = False
         inspection.start_bed_rise.return_value = True
         inspection.begin_monitored_rise.side_effect = RuntimeError(
-            "Bed inspection service did not become ready")
-        with self.assertRaisesRegex(RuntimeError, "did not become ready"):
+            "Bed inspection failed")
+        with self.assertRaisesRegex(RuntimeError, "Bed inspection failed"):
             self.home()
         inspection.end_bed_rise.assert_called_once_with(True)
         self.z_align.perform_blocking_rise.assert_not_called()
