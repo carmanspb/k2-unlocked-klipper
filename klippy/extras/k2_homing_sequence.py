@@ -28,7 +28,7 @@ class K2Homing:
             "probe_max_temperature", 150., above=0.)
         self.reactor = self.printer.get_reactor()
         self.homing = self.printer.load_object(config, "homing")
-        self.printer.load_object(config, "bed_inspection")
+        self.printer.load_object(config, "print_watch")
         self.gcode = self.printer.lookup_object("gcode")
         self.gcode.register_command("G28", None)
         self.gcode.register_command("G28", self.cmd_G28)
@@ -37,7 +37,7 @@ class K2Homing:
         toolhead = self.printer.lookup_object("toolhead")
         probe = self.printer.lookup_object("prtouch")
         zone = self.printer.lookup_object("extended_zone_transform")
-        inspection = self.printer.lookup_object("bed_inspection", None)
+        inspection = self.printer.lookup_object("print_watch", None)
         if inspection is not None:
             try:
                 inspection.require_clear()

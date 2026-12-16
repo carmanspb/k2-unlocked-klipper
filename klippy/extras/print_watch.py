@@ -1,10 +1,10 @@
-# Optional camera inspection during the bottom-referenced bed rise.
+# Camera monitoring for the bottom-referenced bed rise and active prints.
 # Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging
 
 
-class BedInspection:
+class PrintWatch:
     def __init__(self, config):
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
@@ -14,13 +14,84 @@ class BedInspection:
         self.rising = False
         self.blocked = False
         self.reason = None
+        self.print_active = False
+        self.pause_requested = False
         self.gcode.register_command(
             "RETRY_BED_INSPECTION", self.cmd_RETRY_BED_INSPECTION)
+        self.gcode.register_command(
+            "PRINT_WATCH_START", self.cmd_PRINT_WATCH_START)
+        self.gcode.register_command(
+            "PRINT_WATCH_END", self.cmd_PRINT_WATCH_END)
         for name, callback in (
             ("debris", self._handle_debris),
+            ("failed", self._handle_failed),
             ("status", self._handle_status),
         ):
             self.webhooks.register_endpoint("print_watch/" + name, callback)
+        for event in ("complete_printing", "cancelled_printing",
+                      "error_printing", "reset"):
+            self.printer.register_event_handler(
+                "print_stats:" + event, self.end_print)
+
+    def _notify(self, method):
+        try:
+            self.webhooks.call_remote_method("print_watch." + method)
+        except Exception:
+            # Monitoring is optional; its service must not block printer work.
+            logging.debug("print_watch: no listener for %s", method)
+
+    def cmd_PRINT_WATCH_START(self, gcmd):
+        if self.print_active:
+            return
+        stats = self.printer.lookup_object("print_stats", None)
+        if stats is None or stats.state != "printing":
+            return
+        self.print_active = True
+        self.pause_requested = False
+        self._notify("print_start")
+
+    def cmd_PRINT_WATCH_END(self, gcmd):
+        self.end_print()
+
+    def end_print(self, *_args):
+        if not self.print_active:
+            return
+        self.print_active = False
+        self.pause_requested = False
+        self._notify("print_end")
+
+    def _handle_failed(self, request):
+        stats = self.printer.lookup_object("print_stats", None)
+        pause = self.printer.lookup_object("pause_resume", None)
+        if (self.pause_requested and pause is not None
+                and not pause.pause_command_sent and not pause.is_paused):
+            # The operator resumed; allow a later, separate failure report.
+            self.pause_requested = False
+        if (not self.print_active or self.pause_requested
+                or stats is None or stats.state != "printing"
+                or pause is None or pause.is_paused
+                or pause.pause_command_sent):
+            request.send({"accepted": False})
+            return
+        try:
+            # Gate virtual SD immediately; run the regular PAUSE macro later.
+            pause.send_pause_command()
+            self.pause_requested = True
+            self.reactor.register_async_callback(self._execute_pause)
+        except Exception:
+            logging.exception("print_watch: unable to request print pause")
+            request.send({"accepted": False})
+            return
+        self.gcode.respond_info("Print watch detected a failed print; pausing")
+        request.send({"accepted": True})
+
+    def _execute_pause(self, _eventtime):
+        if not self.print_active:
+            return
+        try:
+            self.gcode.run_script("PAUSE")
+        except Exception:
+            logging.exception("print_watch: PAUSE failed")
 
     def require_clear(self):
         if self.blocked:
@@ -36,11 +107,7 @@ class BedInspection:
         self.gcode.run_script_from_command("SET_PIN PIN=chamber_led VALUE=1")
         self.active = True
         self.rising = False
-        try:
-            self.webhooks.call_remote_method("print_watch.bed_rise_start")
-        except Exception:
-            # The inference service is optional. Homing continues when absent.
-            logging.debug("bed_inspection: no bed-rise listener")
+        self._notify("bed_rise_start")
         return True
 
     def begin_monitored_rise(self, active):
@@ -58,10 +125,7 @@ class BedInspection:
             return
         self.rising = False
         self.active = False
-        try:
-            self.webhooks.call_remote_method("print_watch.bed_rise_end")
-        except Exception:
-            logging.debug("bed_inspection: no bed-rise listener")
+        self._notify("bed_rise_end")
 
     def _handle_debris(self, request):
         if not self.active:
@@ -106,6 +170,8 @@ class BedInspection:
             "rising": self.rising,
             "blocked": self.blocked,
             "reason": self.reason,
+            "print_active": self.print_active,
+            "pause_requested": self.pause_requested,
         }
 
     def cmd_RETRY_BED_INSPECTION(self, gcmd):
@@ -121,4 +187,4 @@ class BedInspection:
 
 
 def load_config(config):
-    return BedInspection(config)
+    return PrintWatch(config)

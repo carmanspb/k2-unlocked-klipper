@@ -10,7 +10,7 @@ existing Cartographer scan macros remain in `k2-unlocked-cartographer`.
 | --- | --- |
 | UART to motors/CFS | Fragmented/noisy frames, CRC/address matching, timeouts, disconnect cancellation and caller sessions in `test_serial_485.py` |
 | Motors to homing | Readiness gates, protection modes, coordinated cancellation and restoration failures in `test_motor_control.py` and `test_managed_homing.py` |
-| Bed inspection to homing | Optional Moonraker start/end notifications, readiness, debris abort and retry in `test_bed_inspection.py` and `test_k2_homing_sequence.py` |
+| Print watch and homing | Moonraker bed-rise and print notifications, debris abort, failed-print pause, and retry in `test_print_watch.py` and `test_k2_homing_sequence.py` |
 | Motor direction to MCU motion | Native step-compression direction tracking and reset harness in `test_stepper_direction.py` |
 | Z alignment to probe | MCU reply validation, independent Z direction and monitored rise/probe deployment in `test_z_align.py` |
 | PRTouch to upstream probing | Verified arming, native probe results, cancellation before frame rewrite and current-XY contact zero in `test_prtouch.py` |
@@ -56,37 +56,38 @@ prove better timing. Process affinity does not set USB or Wi-Fi IRQ affinity.
 
 ## Companion contracts
 
-### Bed inspection agent
+### Print-watch agent
 
-Both K2 profiles load `[bed_inspection]` with `enabled: False`. Enable it with
-`SET_BED_INSPECTION ENABLE=1` for the current Klipper session. During an
-unknown-Z `G28`, bottom-switch preparation runs while Y and X home. The nozzle
-then wipes with the bed down and stays in the rear service area. Klipper calls
-the Moonraker agent method `print_watch.bed_rise_start`, waits for the agent to
-report ready, performs the monitored bottom-to-near-bed rise, and calls
-`print_watch.bed_rise_end` when the rise ends or fails. When inspection is
-disabled, the same moves run without the agent calls.
+Both K2 profiles load `[print_watch]`. During an unknown-Z `G28`, bottom-switch
+preparation runs while Y and X home. The nozzle wipes with the bed down and
+stays in the rear service area. Klipper calls the Moonraker agent method
+`print_watch.bed_rise_start` immediately before the monitored rise, then
+`print_watch.bed_rise_end` when the rise ends or fails. The service may ignore
+these events when bed inspection is disabled. There is no readiness handshake
+or confidence value in Klipper's contract.
 
-The agent registers both methods with Moonraker's remote-method API. After
-receiving `bed_rise_start`, it sends `POST /printer/print_watch/ready` before
-the configured `ready_timeout` (15 seconds by default). If it detects debris,
-it sends `POST /printer/print_watch/debris` with `confidence` between 0 and 1.
-The agent owns its detection threshold and must stop sending results when it
-receives `bed_rise_end`. Klipper accepts debris only during the active window;
-it acknowledges the report with `accepted` and `stop_requested`. There is one
-active homing rise, so the contract has no scan identifier. Moonraker already
-forwards agent methods and custom Klipper webhook endpoints; it needs no code
-change for this contract.
+If the service detects debris, it sends `{}` to
+`POST /printer/print_watch/debris`. Klipper accepts a report only while the
+bed-rise window is active. It acknowledges with `accepted` and
+`stop_requested`, aborts the active homing move, leaves Z enabled, and shows a
+retry prompt. `RETRY_BED_INSPECTION` starts a new `G28` from the bottom-switch
+reference. A print start with Z already homed has no bed-rise window.
 
-Debris during the rise requests an immediate homing move stop, leaves Z motors
-enabled, and blocks further homing. The operator clears the bed and runs
-`RETRY_BED_INSPECTION`; that command starts a new `G28` and re-establishes the
-bottom-switch reference. The result and block state are available in
-`printer.objects.bed_inspection` and `/printer/print_watch/status`. This is a
-homing stop, not a print pause. The ordinary idle timeout may eventually
-release the motors, so the operator should not rely on the bed staying at its
-stopped height indefinitely. A print start with Z already homed has no
-bottom-referenced rise and does not open an inspection window.
+After `START_PRINT` finishes first-layer preparation, the shared macro calls
+`PRINT_WATCH_START`, which sends `print_watch.print_start` if a print is active.
+`END_PRINT` sends `print_watch.print_end` after `M400` and before parking.
+Klipper also ends the window on print completion, cancellation, error, or
+print-stat reset, so interrupted jobs cannot leave monitoring active. The
+service may ignore print events when failed-print detection is disabled.
+
+For a failed print, the service sends `{}` to
+`POST /printer/print_watch/failed`. Klipper accepts one report only while the
+print window is active and the print is running. It gates virtual SD motion,
+then runs the existing `PAUSE` command through the reactor. An operator can
+resume or cancel normally. A later report can pause again after a resume.
+The bed and print states are available in `printer.objects.print_watch` and
+`/printer/print_watch/status`. Moonraker forwards the agent methods and custom
+Klipper webhooks without a Moonraker code change.
 
 [Companion configuration PR #3](https://github.com/carmanspb/k2-unlocked-config/pull/3)
 provides the reference profile and required helper macros.

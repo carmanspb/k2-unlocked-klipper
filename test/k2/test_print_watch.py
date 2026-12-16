@@ -1,4 +1,4 @@
-# Bed inspection contract and interruption tests; no printer hardware is used.
+# Print-watch lifecycle and interruption tests; no hardware is used.
 # Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import unittest
@@ -6,17 +6,23 @@ from unittest import mock
 
 from test_managed_homing import EventPrinter
 from test_thermal_supervision import config_for
-from extras.bed_inspection import load_config
+from extras.print_watch import load_config
 
 
-class BedInspectionTests(unittest.TestCase):
+class PrintWatchTests(unittest.TestCase):
     def setUp(self):
         self.printer = EventPrinter()
         self.printer.command_error = RuntimeError
         self.printer.objects['webhooks'] = mock.Mock()
         self.printer.objects['homing'] = mock.Mock(active_hmove=None)
+        self.printer.objects['print_stats'] = mock.Mock(state='printing')
+        pause = self.printer.objects['pause_resume']
+        pause.is_paused = False
+        pause.pause_command_sent = False
+        pause.send_pause_command.side_effect = (
+            lambda: setattr(pause, 'pause_command_sent', True))
         self.inspection = load_config(config_for(
-            self.printer, 'bed_inspection', {}))
+            self.printer, 'print_watch', {}))
 
     def request(self):
         request = mock.Mock()
@@ -87,6 +93,77 @@ class BedInspectionTests(unittest.TestCase):
         self.inspection._handle_debris(request)
         request.send.assert_called_with({'accepted': False})
         self.assertFalse(self.inspection.blocked)
+
+    def test_print_window_starts_after_preparation_and_ends_once(self):
+        command = mock.Mock()
+        stats = self.printer.objects['print_stats']
+        stats.state = 'standby'
+        self.inspection.cmd_PRINT_WATCH_START(command)
+        self.assertFalse(self.inspection.print_active)
+        stats.state = 'printing'
+        self.inspection.cmd_PRINT_WATCH_START(command)
+        self.inspection.cmd_PRINT_WATCH_START(command)
+        self.inspection.cmd_PRINT_WATCH_END(command)
+        self.printer.send_event('print_stats:complete_printing')
+        self.assertEqual(
+            self.printer.objects['webhooks'].call_remote_method.call_args_list,
+            [mock.call('print_watch.print_start'),
+             mock.call('print_watch.print_end')])
+
+    def test_failure_gates_sd_and_runs_existing_pause_once(self):
+        self.inspection.cmd_PRINT_WATCH_START(mock.Mock())
+        pause = self.printer.objects['pause_resume']
+        request = self.request()
+        self.inspection._handle_failed(request)
+        request.send.assert_called_with({'accepted': True})
+        pause.send_pause_command.assert_called_once_with()
+        self.inspection._handle_failed(self.request())
+        self.assertEqual(pause.send_pause_command.call_count, 1)
+        self.assertEqual(len(self.printer.reactor.callbacks), 1)
+        self.printer.reactor.callbacks.pop()(0.)
+        self.printer.objects['gcode'].run_script.assert_called_once_with(
+            'PAUSE')
+
+    def test_failure_ignored_outside_print_or_after_cancel(self):
+        request = self.request()
+        self.inspection._handle_failed(request)
+        request.send.assert_called_with({'accepted': False})
+        self.inspection.cmd_PRINT_WATCH_START(mock.Mock())
+        self.printer.send_event('print_stats:cancelled_printing')
+        self.inspection._handle_failed(self.request())
+        self.assertFalse(self.inspection.print_active)
+        self.printer.objects['pause_resume'].send_pause_command\
+            .assert_not_called()
+
+    def test_failure_can_pause_again_after_operator_resumes(self):
+        self.inspection.cmd_PRINT_WATCH_START(mock.Mock())
+        pause = self.printer.objects['pause_resume']
+        self.inspection._handle_failed(self.request())
+        pause.pause_command_sent = True
+        pause.is_paused = True
+        self.inspection._handle_failed(self.request())
+        pause.pause_command_sent = False
+        pause.is_paused = False
+        self.inspection._handle_failed(self.request())
+        self.assertEqual(pause.send_pause_command.call_count, 2)
+
+    def test_print_error_ends_window_and_cancels_queued_pause(self):
+        self.inspection.cmd_PRINT_WATCH_START(mock.Mock())
+        self.inspection._handle_failed(self.request())
+        self.printer.send_event('print_stats:error_printing')
+        self.assertFalse(self.inspection.print_active)
+        self.printer.reactor.callbacks.pop()(0.)
+        self.printer.objects['gcode'].run_script.assert_not_called()
+        self.printer.objects['webhooks'].call_remote_method\
+            .assert_any_call('print_watch.print_end')
+
+    def test_missing_print_listener_does_not_block_print(self):
+        webhooks = self.printer.objects['webhooks']
+        webhooks.call_remote_method.side_effect = RuntimeError('no listener')
+        self.inspection.cmd_PRINT_WATCH_START(mock.Mock())
+        self.assertTrue(self.inspection.print_active)
+        self.printer.send_event('print_stats:reset')
+        self.assertFalse(self.inspection.print_active)
 
 
 if __name__ == '__main__':
