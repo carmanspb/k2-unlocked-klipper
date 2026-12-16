@@ -41,11 +41,9 @@
 # (measured switch - zmax). position_max is therefore set as zmax plus the
 # travel allowed past the switch (at most MAX_PAST_SWITCH).
 #
-import json
 from contextlib import ExitStack
 import logging
 import math
-import os
 
 import mcu
 
@@ -94,15 +92,9 @@ class ZAlign:
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
         self.gcode = self.printer.lookup_object("gcode")
-        config_dir = os.path.dirname(
-            os.path.abspath(self.printer.get_start_args()["config_file"])
-        )
-        self.tilt_bias_file = os.path.expanduser(
-            config.get(
-                "tilt_bias_file",
-                os.path.join(config_dir, "z_align_tilt_bias.json"),
-            )
-        )
+        self._tilt_bias = config.getfloat("tilt_bias", 0.0,
+                                          minval=-MAX_TILT_BIAS,
+                                          maxval=MAX_TILT_BIAS)
         self.endstop_pin_z = config.getlist("endstop_pin_z", ("PA15", "PA8"))
         if len(self.endstop_pin_z) not in (1, 2):
             raise config.error("z_align requires one or two bottom switches")
@@ -185,7 +177,6 @@ class ZAlign:
         self._last_retry_delta_mm = 0.0
         self._last_retry_delta_steps = 0
         self._z_tilt = None
-        self._tilt_bias = 0.0
         self._learn_delta = None
         self._bottom_anchor = None
         self._toggles_per_step = 2
@@ -373,7 +364,6 @@ class ZAlign:
             )
 
     def _install_tilt_learning(self):
-        self._load_tilt_bias()
         z_tilt = self.printer.lookup_object("z_tilt", None)
         if z_tilt is None or len(z_tilt.z_helper.z_steppers) != 2:
             return
@@ -415,44 +405,33 @@ class ZAlign:
         self._learn_delta = None
         self._bottom_anchor = None
 
-    def _load_tilt_bias(self):
-        self._tilt_bias = 0.0
-        try:
-            with open(self.tilt_bias_file) as stream:
-                value = float(json.load(stream)["bias_mm"])
-            if not math.isfinite(value) or abs(value) > MAX_TILT_BIAS:
-                raise ValueError("bias outside +/-%.1fmm" % MAX_TILT_BIAS)
-            self._tilt_bias = value
-        except FileNotFoundError:
-            pass
-        except Exception:
-            _klog(
-                "ignoring invalid tilt-bias file %s",
-                self.tilt_bias_file,
-                level=logging.exception,
-            )
-
     def _save_tilt_bias(self, value):
         try:
             value = round(float(value), 6)
             if not math.isfinite(value) or abs(value) > MAX_TILT_BIAS:
-                raise ValueError(
-                    "learned bias outside +/-%.1fmm" % MAX_TILT_BIAS
-                )
-            os.makedirs(os.path.dirname(self.tilt_bias_file), exist_ok=True)
-            temp = self.tilt_bias_file + ".tmp"
-            with open(temp, "w") as stream:
-                json.dump({"version": 1, "bias_mm": value}, stream)
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temp, self.tilt_bias_file)
+                raise ValueError("learned bias outside +/-%.1fmm" %
+                                 MAX_TILT_BIAS)
+            configfile = self.printer.lookup_object("configfile")
+            pending = configfile.get_status(self.reactor.monotonic())[
+                "save_config_pending_items"]
+            staged_bias = (pending.get("z_align") or {}).get("tilt_bias")
+            if value == self._tilt_bias and staged_bias is None:
+                return
+            other_pending = any(
+                section != "z_align" or any(
+                    option != "tilt_bias" for option in (options or {}))
+                for section, options in pending.items())
+            configfile.set("z_align", "tilt_bias", "%.6f" % value)
             self._tilt_bias = value
+            if other_pending:
+                _klog("Z-tilt bias staged; automatic save deferred because "
+                      "other calibration is pending")
+                return
+            self.gcode.run_script_from_command("SAVE_CONFIG RESTART=0")
             _klog("learned Z-tilt bias %.6fmm", value)
         except Exception:
-            _klog(
-                "unable to save learned Z-tilt bias", level=logging.exception
-            )
+            _klog("unable to save learned Z-tilt bias",
+                  level=logging.exception)
 
     def _apply_tilt_bias(self):
         if self._z_tilt is None:

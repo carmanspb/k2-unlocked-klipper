@@ -191,8 +191,73 @@ class ZConfigTests(unittest.TestCase):
             align._handle_connect()
             subscription.unregister.assert_called_once()
             self.assertEqual(align._read_toggles_per_step(), 2)
-            self.assertEqual(align.tilt_bias_file,
-                             str(Path(directory) / 'z_align_tilt_bias.json'))
+            self.assertEqual(align._tilt_bias, 0.0)
+
+    def test_learned_bias_saves_only_when_changed_without_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            align, printer = self.build(directory)
+            configfile = printer.objects['configfile'] = mock.Mock()
+            configfile.get_status.return_value = {
+                'save_config_pending_items': {}}
+            align._save_tilt_bias(.125)
+            configfile.set.assert_called_once_with(
+                'z_align', 'tilt_bias', '0.125000')
+            align.gcode.run_script_from_command.assert_called_once_with(
+                'SAVE_CONFIG RESTART=0')
+            self.assertEqual(align._tilt_bias, .125)
+            align._save_tilt_bias(.1250001)
+            self.assertEqual(configfile.set.call_count, 1)
+
+    def test_learned_bias_does_not_save_other_pending_calibration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            align, printer = self.build(directory)
+            configfile = printer.objects['configfile'] = mock.Mock()
+            configfile.get_status.return_value = {
+                'save_config_pending_items': {'probe': {'z_offset': '1.2'}}}
+            align._save_tilt_bias(.125)
+            configfile.set.assert_called_once_with(
+                'z_align', 'tilt_bias', '0.125000')
+            align.gcode.run_script_from_command.assert_not_called()
+            self.assertEqual(align._tilt_bias, .125)
+
+    def test_return_to_saved_bias_replaces_staged_bias(self):
+        with tempfile.TemporaryDirectory() as directory:
+            align, printer = self.build(directory)
+            configfile = printer.objects['configfile'] = mock.Mock()
+            configfile.get_status.side_effect = [
+                {'save_config_pending_items': {
+                    'probe': {'z_offset': '1.2'}}},
+                {'save_config_pending_items': {
+                    'probe': {'z_offset': '1.2'},
+                    'z_align': {'tilt_bias': '0.125000'}}},
+            ]
+            align._save_tilt_bias(.125)
+            align._save_tilt_bias(0.)
+            self.assertEqual(configfile.set.call_args_list, [
+                mock.call('z_align', 'tilt_bias', '0.125000'),
+                mock.call('z_align', 'tilt_bias', '0.000000'),
+            ])
+            align.gcode.run_script_from_command.assert_not_called()
+            self.assertEqual(align._tilt_bias, 0.)
+
+    def test_new_bias_after_external_save_is_persisted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            align, printer = self.build(directory)
+            configfile = printer.objects['configfile'] = mock.Mock()
+            configfile.get_status.side_effect = [
+                {'save_config_pending_items': {
+                    'probe': {'z_offset': '1.2'}}},
+                # The operator saved the staged bias without a restart.
+                {'save_config_pending_items': {}},
+            ]
+            align._save_tilt_bias(.125)
+            align._save_tilt_bias(0.)
+            self.assertEqual(configfile.set.call_args_list, [
+                mock.call('z_align', 'tilt_bias', '0.125000'),
+                mock.call('z_align', 'tilt_bias', '0.000000'),
+            ])
+            align.gcode.run_script_from_command.assert_called_once_with(
+                'SAVE_CONFIG RESTART=0')
 
     def test_direct_alignment_compensates_each_motor_direction(self):
         with tempfile.TemporaryDirectory() as directory:
