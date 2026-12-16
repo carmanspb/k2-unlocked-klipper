@@ -86,10 +86,13 @@ class PrintWatch:
         request.send({"accepted": True})
 
     def _execute_pause(self, _eventtime):
-        if not self.print_active:
-            return
         try:
-            self.gcode.run_script("PAUSE")
+            with self.gcode.get_mutex():
+                if (not self.print_active
+                        or self.printer.lookup_object(
+                            "pause_resume").is_paused):
+                    return
+                self.gcode.run_script_from_command("PAUSE")
         except Exception:
             logging.exception("print_watch: PAUSE failed")
 

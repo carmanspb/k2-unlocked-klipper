@@ -2,6 +2,7 @@
 # Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import unittest
+from contextlib import nullcontext
 from unittest import mock
 
 from test_managed_homing import EventPrinter
@@ -16,6 +17,7 @@ class PrintWatchTests(unittest.TestCase):
         self.printer.objects['webhooks'] = mock.Mock()
         self.printer.objects['homing'] = mock.Mock(active_hmove=None)
         self.printer.objects['print_stats'] = mock.Mock(state='printing')
+        self.printer.objects['gcode'].get_mutex.return_value = nullcontext()
         pause = self.printer.objects['pause_resume']
         pause.is_paused = False
         pause.pause_command_sent = False
@@ -121,8 +123,8 @@ class PrintWatchTests(unittest.TestCase):
         self.assertEqual(pause.send_pause_command.call_count, 1)
         self.assertEqual(len(self.printer.reactor.callbacks), 1)
         self.printer.reactor.callbacks.pop()(0.)
-        self.printer.objects['gcode'].run_script.assert_called_once_with(
-            'PAUSE')
+        self.printer.objects['gcode'].run_script_from_command\
+            .assert_called_with('PAUSE')
 
     def test_failure_ignored_outside_print_or_after_cancel(self):
         request = self.request()
@@ -153,7 +155,8 @@ class PrintWatchTests(unittest.TestCase):
         self.printer.send_event('print_stats:error_printing')
         self.assertFalse(self.inspection.print_active)
         self.printer.reactor.callbacks.pop()(0.)
-        self.printer.objects['gcode'].run_script.assert_not_called()
+        self.printer.objects['gcode'].run_script_from_command\
+            .assert_not_called()
         self.printer.objects['webhooks'].call_remote_method\
             .assert_any_call('print_watch.print_end')
 
@@ -164,6 +167,23 @@ class PrintWatchTests(unittest.TestCase):
         self.assertTrue(self.inspection.print_active)
         self.printer.send_event('print_stats:reset')
         self.assertFalse(self.inspection.print_active)
+
+    def test_window_closes_while_pause_waits_for_gcode_mutex(self):
+        self.inspection.cmd_PRINT_WATCH_START(mock.Mock())
+        self.inspection._handle_failed(self.request())
+        watch = self.inspection
+
+        class EndPrintOnLock:
+            def __enter__(self):
+                watch.end_print()
+
+            def __exit__(self, *_args):
+                return False
+
+        gcode = self.printer.objects['gcode']
+        gcode.get_mutex.return_value = EndPrintOnLock()
+        self.printer.reactor.callbacks.pop()(0.)
+        gcode.run_script_from_command.assert_not_called()
 
 
 if __name__ == '__main__':
