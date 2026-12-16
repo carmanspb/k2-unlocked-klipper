@@ -1577,6 +1577,11 @@ G-Code macros (one may define any number of sections with a
 #   commands. Care should be taken when overriding commands as it can
 #   cause complex and unexpected results. The default is to not
 #   override an existing G-Code command.
+#preserve_gcode_state: False
+#   Save G-Code parsing state before running the macro and restore it
+#   when the macro finishes or raises an error. This does not move the
+#   toolhead back, restore heater targets, or undo commands already run.
+#   If restoration itself fails, Klipper shuts down. The default is False.
 #description: G-Code macro
 #   This will add a short description used at the HELP command or while
 #   using the auto completion feature. Default "G-Code macro"

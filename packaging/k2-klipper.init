@@ -2,10 +2,10 @@
 
 description="K2 Unlocked Klipper host"
 
-# Alpine prerequisite: apk add util-linux-misc (provides /usr/bin/taskset).
+# Optional CPU restriction requires util-linux-misc (provides taskset).
 # Optional overrides belong in /etc/conf.d/k2-klipper. Keep paths space-free
 # for OpenRC's command_args. Stop any manually launched Klipper before starting.
-: "${klipper_cpu:=1}"
+: "${klipper_cpu:=}"
 : "${klipper_nice:=-5}"
 : "${klipper_user:=klipper:klipper}"
 : "${klipper_data:=/mnt/UDISK/.k2-unlocked/printer_data}"
@@ -17,8 +17,13 @@ klipper_entry="/usr/lib/k2-unlocked/klipper/klippy/klippy.py"
 : "${klipper_config:=$klipper_data/config/printer.cfg}"
 klipper_state_dir="$klipper_data/state"
 
-command="/usr/bin/taskset"
-command_args="-c $klipper_cpu $klipper_python $klipper_entry $klipper_config -l $klipper_logs/klippy.log -a $klipper_runtime/klippy.sock"
+command="$klipper_python"
+command_args="$klipper_entry $klipper_config -l $klipper_logs/klippy.log -a $klipper_runtime/klippy.sock"
+# Leave native helper threads free to use all CPUs unless explicitly restricted.
+if [ -n "$klipper_cpu" ]; then
+    command="/usr/bin/taskset"
+    command_args="-c $klipper_cpu $klipper_python $command_args"
+fi
 command_user="$klipper_user"
 umask="0007"
 supervisor="supervise-daemon"
@@ -40,7 +45,7 @@ start_pre() {
 
     if [ ! -x "$command" ] || [ ! -x "$klipper_python" ] ||
         [ ! -r "$klipper_entry" ] || [ ! -s "$klipper_config" ]; then
-        eerror "Klipper requires taskset, its packaged Python environment and code, and $klipper_config."
+        eerror "Klipper requires its configured launcher, Python environment and code, and $klipper_config."
         return 1
     fi
 

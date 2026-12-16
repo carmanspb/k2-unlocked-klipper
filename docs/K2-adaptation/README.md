@@ -6,13 +6,33 @@ belong in [k2-unlocked-config](https://github.com/carmanspb/k2-unlocked-config).
 The K2 extensions require Python 3.10 or newer. OS services, UART
 permissions and runtime dependencies belong in the platform package. Interfaces consume Klipper status through Moonraker.
 
+## SAVE_CONFIG backup retention
+
+Use a separate section to set the number of timestamped
+`printer-YYYYMMDD_HHMMSS.cfg` backups to retain:
+
+```ini
+[save_config]
+backup_count: 2
+```
+
+The default is `2`; the minimum is `1`.
+Klipper prunes older backups after each successful `SAVE_CONFIG`, including
+`SAVE_CONFIG RESTART=0`. It leaves the active `printer.cfg`, unrelated config
+files and symlinks untouched. Existing backups are pruned on the next save;
+starting Klipper alone does not remove them.
+
 ## Components
 
 - [Motor control](motor-control.md): startup, parameters, faults and upstream
   controller compatibility.
+- [XY homing direction investigation](xy-homing-direction-investigation.md):
+  intermittent wrong motion, trials, and evidence to capture.
 - [Managed homing](homing.md): motor protection modes, coordinated abort and
   endstop cleanup.
 - [Z alignment](z-alignment.md): bottom alignment and monitored rise.
+- [Print watch](integration-verification.md#print-watch-agent): bed-rise and
+  print monitoring through Moonraker, with homing abort or print pause.
 - [PRTouch](prtouch.md): upstream probe API and existing macro compatibility.
 - [Thermal supervision](thermal-supervision.md): fan and chamber interlocks.
 - [CFS](cfs.md): filament operations, runout and recovery.

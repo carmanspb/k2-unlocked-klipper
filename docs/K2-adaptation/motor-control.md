@@ -75,6 +75,26 @@ controller calibration. These are service operations, not startup or update
 hooks, and need a separate supervised hardware procedure. Cutter calibration
 additionally requires the CFS and service-motion integration.
 
+## XY homing preflight
+
+Before each X or Y homing contact, the host queries both CoreXY motor
+controllers and logs one `xy homing preflight` line with the requested axis,
+contact pass, host enable state, controller and driver enable states, and
+protection status. If Klipper disabled either motor, it enables both and waits
+250 ms before querying. An offline driver, active protection fault, or stale
+stall aborts homing before the next step is sent. The second contact permits
+stall flags from the first contact; the first X contact permits the Y stall
+from the preceding Y home.
+
+This is a motion guard and diagnostic, not a proven root-cause fix for the
+intermittent wrong-direction movement. Review `klippy.log` preflight lines
+alongside the existing step-direction and motor-protection logs after a
+failure. A conservative stale-stall rejection can block an otherwise valid
+home and needs printer qualification.
+
+See the [XY homing direction investigation](xy-homing-direction-investigation.md)
+for the intermittent wrong-motion history and unproven trials.
+
 ## Validation and remaining qualification
 
 Run `python3 -m unittest discover -s test/k2 -v` in the Klipper environment.
@@ -88,8 +108,14 @@ for this port. Qualify the exact Plus model/board, MCU command dictionaries,
 motor firmware, address straps, pin polarity and fault latency on hardware.
 Do not treat `motor_ready` as proof of model-wide hardware compatibility.
 
-Address discovery restores each stepper's tracked physical DIR level after
-strapping. The host step compressor retains that level across ordinary clock
-resets and updates it to zero after a homing trigger, matching the MCU's
-`stepper_stop()` behavior. Discovery requires completed motion before reading
-these levels.
+Shared STEP and DIR outputs start at physical zero. Address discovery reads
+the MCU's physical pin levels before strapping, then restores those measured
+levels after motor wake. It also logs the step compressor's tracked DIR levels
+for comparison. Discovery requires completed motion before reading the pins.
+The address straps remain held for 0.7 seconds before the wake broadcast;
+each wake broadcast settles for 2.2 seconds before controller queries.
+
+The first Y and first X homing contacts each log one MCU pin and host DIR
+snapshot before motion. Every homing contact still logs its step counts and
+driver state; sent direction commands are reduced to the last eight compact
+`(oid, level)` pairs. The snapshots do not measure motor rotation.

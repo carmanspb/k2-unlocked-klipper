@@ -5,7 +5,16 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import os, re, logging, collections, shlex, operator
 
+# Only plain, uppercase moves take this path; all other syntax uses the
+# general parser. Adapted from Jacob10383/kalico c92284b.
+_FAST_MOVE_MATCH = re.compile(
+    r'G[01](?: +[XYZEF][-+0-9.]+)* *', re.ASCII).fullmatch
+
 class CommandError(Exception):
+    pass
+
+class SilentCommandError(CommandError):
+    """Abort the G-code command without a duplicate console error line."""
     pass
 
 # Custom "tuple" class for coordinates - add easy access to x, y, z components
@@ -200,6 +209,7 @@ class GCodeDispatch:
     # Parse input into commands
     args_r = re.compile('([A-Z_]+|[A-Z*])')
     def _process_commands(self, commands, need_ack=True):
+        fast_move_match = _FAST_MOVE_MATCH
         for line in commands:
             # Ignore comments and leading/trailing spaces
             line = origline = line.strip()
@@ -207,22 +217,28 @@ class GCodeDispatch:
             if cpos >= 0:
                 line = line[:cpos]
             # Break line into parts and determine command
-            parts = self.args_r.split(line.upper())
-            if ''.join(parts[:2]) == 'N':
-                # Skip line number at start of command
-                cmd = ''.join(parts[3:5]).strip()
+            if fast_move_match(line) is not None:
+                words = line.split()
+                cmd = words[0]
+                params = {word[0]: word[1:] for word in words}
             else:
-                cmd = ''.join(parts[:3]).strip()
-            # Build gcode "params" dictionary
-            params = { parts[i]: parts[i+1].strip()
-                       for i in range(1, len(parts), 2) }
+                parts = self.args_r.split(line.upper())
+                if ''.join(parts[:2]) == 'N':
+                    # Skip line number at start of command
+                    cmd = ''.join(parts[3:5]).strip()
+                else:
+                    cmd = ''.join(parts[:3]).strip()
+                # Build gcode "params" dictionary
+                params = { parts[i]: parts[i+1].strip()
+                           for i in range(1, len(parts), 2) }
             gcmd = GCodeCommand(self, cmd, origline, params, need_ack)
             # Invoke handler for command
             handler = self.gcode_handlers.get(cmd, self.cmd_default)
             try:
                 handler(gcmd)
             except self.error as e:
-                self._respond_error(str(e))
+                if not isinstance(e, SilentCommandError):
+                    self._respond_error(str(e))
                 self.printer.send_event("gcode:command_error")
                 if not need_ack:
                     raise

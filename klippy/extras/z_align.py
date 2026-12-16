@@ -41,11 +41,9 @@
 # (measured switch - zmax). position_max is therefore set as zmax plus the
 # travel allowed past the switch (at most MAX_PAST_SWITCH).
 #
-import json
 from contextlib import ExitStack
 import logging
 import math
-import os
 
 import mcu
 
@@ -94,18 +92,12 @@ class ZAlign:
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
         self.gcode = self.printer.lookup_object("gcode")
-        config_dir = os.path.dirname(
-            os.path.abspath(self.printer.get_start_args()["config_file"])
-        )
-        self.tilt_bias_file = os.path.expanduser(
-            config.get(
-                "tilt_bias_file",
-                os.path.join(config_dir, "z_align_tilt_bias.json"),
-            )
-        )
+        self._tilt_bias = config.getfloat("tilt_bias", 0.0,
+                                          minval=-MAX_TILT_BIAS,
+                                          maxval=MAX_TILT_BIAS)
         self.endstop_pin_z = config.getlist("endstop_pin_z", ("PA15", "PA8"))
-        if len(self.endstop_pin_z) != 2:
-            raise config.error("K2 Plus z_align requires two bottom switches")
+        if len(self.endstop_pin_z) not in (1, 2):
+            raise config.error("z_align requires one or two bottom switches")
         if config.getsection("printer").get("kinematics") != "corexy":
             raise config.error("K2 z_align requires corexy kinematics")
         self.zd_up = config.getint("zd_up", 0, minval=0, maxval=1)
@@ -120,6 +112,13 @@ class ZAlign:
         self.retry_tolerance = config.getint("retry_tolerance", 10, minval=0)
         self.rise_distance = config.getfloat("rise_distance", 340.0, above=0.0)
         self.rise_speed = config.getfloat("rise_speed", 50.0, above=0.0)
+        self.rise_slow_start_z = config.getfloat(
+            "rise_slow_start_z", 25.0, above=0.0)
+        self.rise_slow_speed = config.getfloat(
+            "rise_slow_speed", self.rise_speed * 0.5, above=0.0)
+        self.blow_bed = config.getboolean("blow_bed", False)
+        self.blow_bed_start_z = config.getfloat(
+            "blow_bed_start_z", 60.0, above=0.0)
         self.temp_rise_max_z_accel = config.getfloat(
             "temp_rise_max_z_accel", TEMP_RISE_MAX_Z_ACCEL, above=0.0
         )
@@ -127,7 +126,9 @@ class ZAlign:
         self.timeout = config.getfloat("timeout", 30.0, above=0.0)
         self.zmax = config.getfloat("zmax", 350.0, above=0.0)
         for name in ("fast_drop_speed", "settle_drop_speed", "mcu_rising_dist",
-                     "rise_distance", "rise_speed", "temp_rise_max_z_accel",
+                     "rise_distance", "rise_speed", "rise_slow_start_z",
+                     "rise_slow_speed", "blow_bed_start_z",
+                     "temp_rise_max_z_accel",
                      "safe_dist", "timeout", "zmax"):
             if not math.isfinite(getattr(self, name)):
                 raise config.error(
@@ -138,6 +139,22 @@ class ZAlign:
         self._main_mcu = mcu.get_printer_mcu(self.printer, "mcu")
         self._oidz = self._main_mcu.create_oid()
         self._main_mcu.register_config_callback(self._build_config)
+        self._unmanaged_z_pins = {}
+        managed_axes = {
+            axis.strip() for axis in config.getsection("motor_control")
+            .get("motor_axes").lower().split(",")
+        }
+        if len(self.endstop_pin_z) == 1 and "z" not in managed_axes:
+            pins = self.printer.lookup_object("pins")
+            stepper_z = config.getsection("stepper_z")
+            for kind in ("step", "dir"):
+                desc = stepper_z.get(kind + "_pin")
+                pins.allow_multi_use_pin(desc.lstrip("!^~"))
+                pin = pins.setup_pin("digital_out", desc)
+                invert = pins.parse_pin(desc, can_invert=True)["invert"]
+                pin.setup_max_duration(0.0)
+                pin.setup_start_value(invert, invert)
+                self._unmanaged_z_pins[kind] = (pin, invert)
         self._safety_endstop = None
         safety_pin = config.get("safety_endstop_pin", None)
         if safety_pin is not None:
@@ -160,7 +177,6 @@ class ZAlign:
         self._last_retry_delta_mm = 0.0
         self._last_retry_delta_steps = 0
         self._z_tilt = None
-        self._tilt_bias = 0.0
         self._learn_delta = None
         self._bottom_anchor = None
         self._toggles_per_step = 2
@@ -184,7 +200,7 @@ class ZAlign:
         self.printer.register_event_handler(
             "gcode:request_restart", self._handle_request_restart
         )
-        # Homing (G28, PRTOUCH_HOME) resets the Z limit to the rail range.
+        # Homing (G28, HOME_Z_PRECISE) resets the Z limit to the rail range.
         self.printer.register_event_handler(
             "toolhead:set_position", self.apply_measured_z_limit
         )
@@ -277,15 +293,18 @@ class ZAlign:
             )
         self._step_distance = stepper_z.get_step_dist()
         z_steppers = self._z_steppers()
-        if len(z_steppers) != 2 or any(
+        if len(z_steppers) != len(self.endstop_pin_z) or any(
             abs(stepper.get_step_dist() - self._step_distance) > 1.0e-12
             for stepper in z_steppers
         ):
             raise self.printer.config_error(
-                "z_align requires two Z motors with equal step distance"
+                "z_align requires one Z motor per bottom switch, with equal"
+                " step distance"
             )
         motor = self.printer.lookup_object("motor_control")
-        if not {"z", "z1"}.issubset(motor.kinematic_axes):
+        if len(z_steppers) == 2 and not {"z", "z1"}.issubset(
+            motor.kinematic_axes
+        ):
             raise self.printer.config_error(
                 "z_align requires motor_control to manage Z and Z1")
         self._reset_runtime()
@@ -345,7 +364,6 @@ class ZAlign:
             )
 
     def _install_tilt_learning(self):
-        self._load_tilt_bias()
         z_tilt = self.printer.lookup_object("z_tilt", None)
         if z_tilt is None or len(z_tilt.z_helper.z_steppers) != 2:
             return
@@ -387,44 +405,33 @@ class ZAlign:
         self._learn_delta = None
         self._bottom_anchor = None
 
-    def _load_tilt_bias(self):
-        self._tilt_bias = 0.0
-        try:
-            with open(self.tilt_bias_file) as stream:
-                value = float(json.load(stream)["bias_mm"])
-            if not math.isfinite(value) or abs(value) > MAX_TILT_BIAS:
-                raise ValueError("bias outside +/-%.1fmm" % MAX_TILT_BIAS)
-            self._tilt_bias = value
-        except FileNotFoundError:
-            pass
-        except Exception:
-            _klog(
-                "ignoring invalid tilt-bias file %s",
-                self.tilt_bias_file,
-                level=logging.exception,
-            )
-
     def _save_tilt_bias(self, value):
         try:
             value = round(float(value), 6)
             if not math.isfinite(value) or abs(value) > MAX_TILT_BIAS:
-                raise ValueError(
-                    "learned bias outside +/-%.1fmm" % MAX_TILT_BIAS
-                )
-            os.makedirs(os.path.dirname(self.tilt_bias_file), exist_ok=True)
-            temp = self.tilt_bias_file + ".tmp"
-            with open(temp, "w") as stream:
-                json.dump({"version": 1, "bias_mm": value}, stream)
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temp, self.tilt_bias_file)
+                raise ValueError("learned bias outside +/-%.1fmm" %
+                                 MAX_TILT_BIAS)
+            configfile = self.printer.lookup_object("configfile")
+            pending = configfile.get_status(self.reactor.monotonic())[
+                "save_config_pending_items"]
+            staged_bias = (pending.get("z_align") or {}).get("tilt_bias")
+            if value == self._tilt_bias and staged_bias is None:
+                return
+            other_pending = any(
+                section != "z_align" or any(
+                    option != "tilt_bias" for option in (options or {}))
+                for section, options in pending.items())
+            configfile.set("z_align", "tilt_bias", "%.6f" % value)
             self._tilt_bias = value
+            if other_pending:
+                _klog("Z-tilt bias staged; automatic save deferred because "
+                      "other calibration is pending")
+                return
+            self.gcode.run_script_from_command("SAVE_CONFIG RESTART=0")
             _klog("learned Z-tilt bias %.6fmm", value)
         except Exception:
-            _klog(
-                "unable to save learned Z-tilt bias", level=logging.exception
-            )
+            _klog("unable to save learned Z-tilt bias",
+                  level=logging.exception)
 
     def _apply_tilt_bias(self):
         if self._z_tilt is None:
@@ -518,6 +525,9 @@ class ZAlign:
 
     def _z_protection_active(self):
         motor_control = self.printer.lookup_object("motor_control")
+        managed_z = set(motor_control.kinematic_axes).intersection(("z", "z1"))
+        if not managed_z:
+            return False
         try:
             result = motor_control.query_kinematic_protection_status(
                 data=11, timeout=MOTOR_COMMAND_TIMEOUT
@@ -533,9 +543,8 @@ class ZAlign:
         if self._homing_session_aborted():
             raise self.printer.command_error(
                 self._get_homing_abort_reason() or "Z alignment cancelled")
-        return any(
-            bool(result.get(axis, {}).get("has_error")) for axis in ("z", "z1")
-        )
+        return any(bool(result.get(axis, {}).get("has_error"))
+                   for axis in managed_z)
 
     def _calc_speed_ticks(self, speed):
         # Ticks between step-pin toggles.
@@ -714,15 +723,39 @@ class ZAlign:
         return self.reactor.NOW
 
     def _restore_z_stepper_pins(self):
-        manager = self.printer.lookup_object("motor_control").pin_manager
+        motor = self.printer.lookup_object("motor_control")
+        manager = motor.pin_manager
         sequence = []
         for stepper in self._z_steppers():
             axis = stepper.get_name().removeprefix("stepper_")
+            if axis not in motor.kinematic_axes:
+                # The MCU has driven these pins directly. Restore both to
+                # Klipper's tracked state before its next step sequence.
+                if axis == "z" and self._unmanaged_z_pins:
+                    start = (self._main_mcu.estimated_print_time(
+                        self.reactor.monotonic()) + 0.05)
+                    deadline = start
+                    for index, (kind, level) in enumerate((
+                        ("step", 0), ("dir", stepper.get_last_dir_level())
+                    )):
+                        pin, invert = self._unmanaged_z_pins[kind]
+                        deadline = start + index * 0.003
+                        pin.set_digital(deadline, level ^ invert)
+                    deadline += 0.010
+                    while True:
+                        now = self.reactor.monotonic()
+                        remaining = (deadline -
+                                     self._main_mcu.estimated_print_time(now))
+                        if remaining <= 0.0:
+                            break
+                        self.reactor.pause(now + remaining)
+                continue
             sequence.extend((
                 ("motor_%s_step" % axis, 0),
                 ("motor_%s_dir" % axis, stepper.get_last_dir_level()),
             ))
-        manager._schedule_sequence(sequence)
+        if sequence:
+            manager._schedule_sequence(sequence)
 
     def _get_z_home_endstops(self, cleanup):
         if getattr(self, "_safety_endstop", None) is not None:
@@ -1097,17 +1130,59 @@ class ZAlign:
             pos[2] = reference_z
             self._toolhead.set_position(pos, homing_axes="z")
             self._record_bottom_anchor()
-            target = list(pos)
-            target[2] = target_z
-            hmove = HomingMove(self.printer, endstops, self._toolhead)
-            hmove.homing_move(
-                target, move_speed, triggered=monitored, check_triggered=False
-            )
-            if monitored and getattr(hmove, "triggered_endstops", ()):
-                raise self.printer.command_error(
-                    "Z prep safety stop: Z endstop triggered during fast rise"
-                    " (%s)" % (",".join(hmove.triggered_endstops),)
-                )
+            stage_positions = {target_z}
+            slow_enabled = (monitored and target_z < self.rise_slow_start_z
+                            < reference_z)
+            if slow_enabled:
+                stage_positions.add(self.rise_slow_start_z)
+            blow_start = self.blow_bed_start_z
+            blow_enabled = (monitored and self.blow_bed
+                            and target_z < blow_start < reference_z)
+            if blow_enabled:
+                stage_positions.add(blow_start)
+            stages = [
+                (stage_z,
+                 min(move_speed, self.rise_slow_speed)
+                 if slow_enabled and stage_z < self.rise_slow_start_z
+                 else move_speed)
+                for stage_z in sorted(stage_positions, reverse=True)
+            ]
+            side_fan = None
+            previous_speed = None
+            try:
+                for stage_z, stage_speed in stages:
+                    target = list(pos)
+                    target[2] = stage_z
+                    hmove = HomingMove(self.printer, endstops, self._toolhead)
+                    hmove.homing_move(
+                        target, stage_speed, triggered=monitored,
+                        check_triggered=False)
+                    if monitored and getattr(hmove, "triggered_endstops", ()):
+                        triggered = ",".join(hmove.triggered_endstops)
+                        raise self.printer.command_error(
+                            "Z prep safety stop: Z endstop triggered during"
+                            " rise (%s)" % (triggered,))
+                    if self._homing_session_aborted():
+                        raise self.printer.command_error(
+                            self._get_homing_abort_reason()
+                            or "Z prep blocking rise aborted with the"
+                            " homing session")
+                    pos = target
+                    if blow_enabled and stage_z == blow_start:
+                        fan_obj = self.printer.lookup_object(
+                            "fan_generic auxiliary_fan", None)
+                        if fan_obj is None:
+                            raise self.printer.command_error(
+                                "BLOW_BED requires fan_generic auxiliary_fan")
+                        side_fan = fan_obj.fan
+                        output_speed = side_fan.get_status(
+                            self.reactor.monotonic())["speed"]
+                        previous_speed = min(
+                            1.0, output_speed / side_fan.max_power)
+                        side_fan.set_speed_from_command(1.0)
+            finally:
+                if side_fan is not None:
+                    side_fan.set_speed_from_command(previous_speed)
             if self._homing_session_aborted():
                 raise self.printer.command_error(
                     self._get_homing_abort_reason()

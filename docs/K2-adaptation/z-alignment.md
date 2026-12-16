@@ -64,10 +64,10 @@ verify retry ordering and controller status timing on the qualified firmware.
 ## Learned tilt and reference frames
 
 The upstream Z-tilt callback interface is used to learn a bounded two-motor
-bias after successful tilt adjustment. `tilt_bias_file` defaults to
-`z_align_tilt_bias.json` beside the active printer configuration. It is runtime
-calibration data, never a supplied machine calibration file. Writes use a
-temporary file and atomic replacement; invalid or excessive values are ignored.
+bias after successful tilt adjustment. A changed bias is saved as
+`[z_align] tilt_bias` in Klipper's generated `SAVE_CONFIG` section using
+`SAVE_CONFIG RESTART=0`, so calibration persists without a restart.
+Invalid or excessive learned values are ignored.
 
 Reference-frame helpers validate motor count, finite positions, travel range
 and the allowed differential before restoring a prior bottom reference.

@@ -76,6 +76,12 @@ mode" and the `RESTORE_GCODE_STATE` command restores the state to what
 it was prior to entering the macro. Be sure to specify an explicit
 speed (via the `F` parameter) on the first `G1` command.
 
+K2 Unlocked Klipper also supports `preserve_gcode_state: True` in a
+`[gcode_macro]` section. It saves the parsing state before the macro and
+restores it even if a command fails. Use it when a macro changes coordinate
+mode, extrusion mode, feedrate, or speed factors. It does not reverse motion
+or heater changes. A restoration failure shuts Klipper down.
+
 ## Template expansion
 
 The gcode_macro `gcode:` config section is evaluated using the Jinja2

@@ -70,6 +70,7 @@ class Firmware:
             motor.DEFAULT_REGISTRY_PATH)
         self.requests = []
         self.values = {}
+        self.xy_enabled = False
         self.errors = {}
         self.missing = set()
 
@@ -109,7 +110,8 @@ class Firmware:
         elif func == motor.FUNC_GET:
             payload = struct.pack("<f", 45.)
         elif func == motor.FUNC_CONTROL:
-            payload = b"\x01\x00\x00"
+            payload = (b"\x00\x01\x01" if self.xy_enabled
+                       else b"\x01\x00\x00")
         else:
             raise AssertionError("Unexpected motor operation: %r" % func)
         return serial_485.build_485_frame(
@@ -191,14 +193,26 @@ class Printer:
         self.objects["toolhead"].get_kinematics().get_steppers.return_value = (
             list(self.steppers.values()))
         self.objects["stepper_enable"] = mock.Mock()
+        self.objects["stepper_enable"].set_motors_enable.side_effect = (
+            lambda names, enabled: setattr(
+                self.firmware, "xy_enabled", enabled)
+            if "stepper_x" in names or "stepper_y" in names else None)
         self.objects["stepper_enable"].get_status.return_value = {
             "steppers": {"stepper_x": False, "extruder": False}}
         self.objects["pins"] = mock.Mock()
-        self.objects["pins"].setup_pin.side_effect = lambda *a: mock.Mock()
+        self.objects["pins"].setup_pin.side_effect = (
+            lambda *a: mock.Mock(get_mcu=lambda: self.objects["mcu"]))
         self.objects["pins"].parse_pin.side_effect = (
-            lambda desc, **kw: {"invert": desc.startswith("!")})
+            lambda desc, **kw: {
+                "invert": desc.startswith("!"),
+                "chip_name": desc.lstrip("!").split(":")[0]
+                if ":" in desc else "mcu",
+                "pin": desc.lstrip("!").split(":")[-1]})
+        self.objects["pins"].get_pin_resolver.return_value.aliases = {}
         self.objects["mcu"] = mock.Mock()
         self.objects["mcu"].estimated_print_time.side_effect = lambda t: t
+        query = self.objects["mcu"].lookup_query_command.return_value
+        query.send.return_value = {"status": 0}
         self.nozzle = self.objects["mcu nozzle_mcu"] = Nozzle(
             self, self.firmware)
         bus = self.objects["serial_485 serial485"] = mock.Mock()
@@ -331,6 +345,97 @@ class HostTests(unittest.TestCase):
         self.assertEqual(self.printer.nozzle.config_commands,
                          ["config_transparent oid=7"])
 
+    def test_startup_enables_and_settles_xy_before_reporting_ready(self):
+        self.start()
+        enable = self.printer.objects["stepper_enable"]
+        toolhead = self.printer.objects["toolhead"]
+        enable.set_motors_enable.assert_called_once_with(
+            ["stepper_x", "stepper_y"], True)
+        toolhead.dwell.assert_called_once_with(0.250)
+        toolhead.wait_moves.assert_called_once_with()
+        self.assertTrue(self.control.is_ready)
+        self.assertIn("startup succeeded",
+                      self.printer.gcode.respond_info.call_args.args[0])
+
+    def test_homing_waits_for_asynchronous_startup(self):
+        self.control._handle_serial485_ready()
+        original_pause = self.printer.reactor.pause
+        running_step = False
+
+        def advance(deadline):
+            nonlocal running_step
+            original_pause(deadline)
+            if not running_step and not self.control._startup_complete:
+                running_step = True
+                try:
+                    self.control._startup_handler(deadline)
+                finally:
+                    running_step = False
+
+        self.printer.reactor.pause = advance
+        self.control.wait_for_homing_ready()
+        self.assertTrue(self.control.is_ready)
+        self.assertEqual(self.control._startup_step_index,
+                         len(self.control._startup_steps()))
+        enable = self.printer.objects['stepper_enable']
+        enable.set_motors_enable.assert_called_with(
+            ['stepper_x', 'stepper_y'], True)
+
+    def test_homing_startup_wait_times_out_without_motion(self):
+        self.control._handle_serial485_ready()
+        with self.assertRaisesRegex(RuntimeError, 'timed out'):
+            self.control.wait_for_homing_ready(timeout=.1)
+        self.assertFalse(self.control.is_ready)
+        enable = self.printer.objects['stepper_enable']
+        enable.set_motors_enable.assert_not_called()
+
+    def test_startup_rejects_a_driver_that_did_not_enable(self):
+        self.control.auto_retry = False
+        original = self.printer.firmware.reply
+
+        def driver_off(packet, **kwargs):
+            if bytes(packet)[3] == motor.FUNC_CONTROL:
+                return serial_485.build_485_frame(
+                    bytes(packet)[0], motor.FUNC_CONTROL, b"\x01\x00\x00")
+            return original(packet, **kwargs)
+
+        bus = self.printer.objects["serial_485 serial485"]
+        bus.cmd_send_data_with_response.side_effect = (
+            lambda packet, *args, **kwargs: driver_off(packet))
+        self.control._handle_serial485_ready()
+        for _ in range(20):
+            result = self.control._startup_handler(100.)
+            if result == self.printer.reactor.NEVER:
+                break
+        self.assertFalse(self.control.is_ready)
+        self.assertIn("driver did not enable", self.control._startup_error)
+        self.assertFalse(self.printer.firmware.xy_enabled)
+        enable = self.printer.objects["stepper_enable"]
+        enable.set_motors_enable.assert_called_with(
+            ["stepper_x", "stepper_y"], False)
+
+    def test_transient_xy_query_failure_leaves_startup_retryable(self):
+        self.start()
+        enable = self.printer.objects["stepper_enable"]
+        enable.set_motors_enable.reset_mock()
+        ready = {"enable_pin": 0, "controller_enabled": True,
+                 "driver_enabled": True}
+        with mock.patch.object(
+            motor.MotorAxisTarget, "control_query",
+            side_effect=[RuntimeError("query timeout"), ready, ready],
+        ):
+            with self.assertRaisesRegex(RuntimeError, "query timeout"):
+                self.control._startup_prepare_xy_drivers()
+            self.assertFalse(self.printer.firmware.xy_enabled)
+            self.assertTrue(self.control._startup_allow_auto_retry)
+            self.control._startup_prepare_xy_drivers()
+        self.assertTrue(self.printer.firmware.xy_enabled)
+        self.assertEqual(
+            enable.set_motors_enable.call_args_list,
+            [mock.call(["stepper_x", "stepper_y"], True),
+             mock.call(["stepper_x", "stepper_y"], False),
+             mock.call(["stepper_x", "stepper_y"], True)])
+
     def test_controller_disable_synchronizes_host_and_unhomes(self):
         self.start()
         for axis, cleared in (("x", "xy"), ("z1", "z"), ("e", None)):
@@ -349,18 +454,92 @@ class HostTests(unittest.TestCase):
                 else:
                     kin.clear_homing_state.assert_not_called()
 
-    def test_discovery_restores_each_cached_direction(self):
+    def test_discovery_restores_measured_mcu_levels_not_cached_direction(self):
         for levels in ((0, 1, 0, 1), (1, 0, 1, 0)):
             for axis, level in zip(("x", "y", "z", "z1"), levels):
                 self.printer.steppers[axis].get_last_dir_level.return_value = (
-                    level)
-            self.control.pin_manager.set_motor_pin_dir()
-            self.control.pin_manager.set_motor_pin_normal()
+                    1 - level)
+            manager = self.control.pin_manager
+            measured = tuple(
+                (option, levels[("x", "y", "z", "z1").index(
+                    option.split("_")[1])] if option.endswith("_dir") else 0)
+                for option, _level in manager.dir_sequence)
+            with mock.patch.object(manager, "_read_pin_levels",
+                                   return_value=measured):
+                manager.set_motor_pin_dir()
+                self.assertEqual(manager.normal_sequence, measured)
+                manager.set_motor_pin_normal()
             for axis, level in zip(("x", "y", "z", "z1"), levels):
                 option = "motor_%s_dir" % axis
-                manager = self.control.pin_manager
                 written = manager.outputs[option].set_digital.call_args.args[1]
                 self.assertEqual(written, level ^ manager._inverted[option])
+
+    def test_discovery_outputs_start_at_physical_zero(self):
+        manager = self.control.pin_manager
+        for option, _level in manager.dir_sequence:
+            pin = manager.outputs[option]
+            pin.setup_start_value.assert_called_once_with(
+                manager._inverted[option], manager._inverted[option])
+
+    def test_startup_logs_xy_mcu_and_cached_pin_state(self):
+        self.start()
+        with self.assertLogs(level="INFO") as captured:
+            self.control._startup_prepare_xy_drivers()
+        self.assertTrue(any("startup XY pin snapshot:" in line and
+                            "'mcu_pins':" in line and
+                            "'cached_dir_levels':" in line
+                            for line in captured.output))
+
+    def test_discovery_queries_mcu_pin_levels_before_writing(self):
+        manager = self.control.pin_manager
+        query = self.printer.objects["mcu"].lookup_query_command.return_value
+        query.send.side_effect = [
+            {"status": i % 2} for i in range(len(manager.dir_sequence))]
+        levels = manager._read_pin_levels()
+        self.assertEqual([level for _option, level in levels],
+                         [i % 2 for i in range(len(manager.dir_sequence))])
+        self.assertEqual(query.send.call_count, len(manager.dir_sequence))
+
+    def test_discovery_queries_resolved_alias_without_chip_prefix(self):
+        manager = self.control.pin_manager
+        manager._pin_names["motor_x_dir"] = ("mcu", "X_DIR_ALIAS")
+        self.printer.objects["pins"].get_pin_resolver.return_value.aliases = {
+            "X_DIR_ALIAS": "PB7"}
+        manager._read_pin_levels(("motor_x_dir",))
+        query = self.printer.objects["mcu"].lookup_query_command.return_value
+        query.send.assert_called_once_with(
+            [manager.outputs["motor_x_dir"]._oid, "PB7"])
+
+    def test_discovery_queries_explicit_main_mcu_pin(self):
+        self.control.config_model.pins["motor_x_dir"] = motor.MotorPinConfig(
+            raw="!mcu:PB7", pin_desc="!mcu:PB7")
+        manager = motor.MotorPinManager(
+            self.printer, self.control.config_model)
+        self.assertEqual(manager._pin_names["motor_x_dir"], ("mcu", "PB7"))
+        manager._read_pin_levels(("motor_x_dir",))
+        query = self.printer.objects["mcu"].lookup_query_command.return_value
+        query.send.assert_called_once_with(
+            [manager.outputs["motor_x_dir"]._oid, "PB7"])
+
+    def test_discovery_readback_failure_does_not_write_default_levels(self):
+        manager = self.control.pin_manager
+        query = self.printer.objects["mcu"].lookup_query_command.return_value
+        query.send.side_effect = RuntimeError("GPIO read failed")
+        with self.assertRaisesRegex(RuntimeError, "GPIO read failed"):
+            manager.set_motor_pin_dir()
+        manager.set_motor_pin_normal()
+        for pin in manager.outputs.values():
+            pin.set_digital.assert_not_called()
+
+    def test_discovery_rejects_restore_level_mismatch(self):
+        manager = self.control.pin_manager
+        before = tuple((option, 0) for option, _level in manager.dir_sequence)
+        after = tuple((option, 1) for option, _level in manager.dir_sequence)
+        with mock.patch.object(manager, "_read_pin_levels",
+                               side_effect=[before, after]):
+            manager.set_motor_pin_dir()
+            with self.assertRaisesRegex(RuntimeError, "restore did not match"):
+                manager.set_motor_pin_normal()
 
     def test_discovery_retries_a_late_motor(self):
         original = self.control.axes.poll_serial_addr
@@ -398,6 +577,47 @@ class HostTests(unittest.TestCase):
         self.assertTrue(self.control._is_homing_context_active())
         self.control._handle_gcode_command_error()
         self.assertFalse(self.control._is_homing_context_active())
+
+    def test_xy_homing_logs_driver_and_direction_state_after_move(self):
+        self.start()
+        hmove = SimpleNamespace(
+            endstops=[(None, "stepper_y")],
+            stepper_positions=[SimpleNamespace(
+                stepper_name="stepper_x", start_pos=0, halt_pos=100,
+                trig_pos=98)],
+            triggered_endstops=("stepper_y",))
+        self.printer.objects["stepper_enable"].get_status.return_value = {
+            "steppers": {"stepper_x": True, "stepper_y": True}}
+        state = {"enable_pin": 1, "controller_enabled": True,
+                 "driver_enabled": True}
+        self.printer.objects["mcu"]._serial.dump_debug.return_value = (
+            "Sent 01: set_next_step_dir oid=2 dir=1\n"
+            "Sent 02: queue_step oid=2 count=100")
+        with mock.patch.object(motor.MotorAxisTarget, "control_query",
+                               return_value=state):
+            with self.assertLogs(level="INFO") as captured:
+                self.control._handle_homing_move_begin(hmove)
+                self.control._handle_homing_move_end(hmove)
+        self.assertEqual(self.control._homing_move_depth, 0)
+        self.assertTrue(any("xy homing pin snapshot axis=y pass=1" in line
+                            and "'mcu_pins':" in line
+                            for line in captured.output))
+        self.assertIn("steps(start,halt,trigger)={'stepper_x': (0, 100, 98)}",
+                      captured.output[-1])
+        self.assertIn("'driver_enabled': True", captured.output[-1])
+        self.assertIn("sent_directions=[(2, 1)]", captured.output[-1])
+        self.assertNotIn("queue_step", captured.output[-1])
+
+    def test_xy_homing_driver_query_failure_blocks_move(self):
+        self.start()
+        hmove = SimpleNamespace(
+            endstops=[(None, "stepper_y")], stepper_positions=[],
+            triggered_endstops=())
+        with mock.patch.object(motor.MotorAxisTarget, "control_query",
+                               side_effect=RuntimeError("driver offline")):
+            with self.assertRaisesRegex(RuntimeError, "driver offline"):
+                self.control._handle_homing_move_begin(hmove)
+        self.assertEqual(self.control._homing_move_depth, 0)
 
     def test_unmanaged_homing_fault_stops_instead_of_waiting(self):
         self.start()

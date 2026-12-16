@@ -16,11 +16,21 @@ mkdir -p ${BUILD_DIR} ${CACHE_DIR}
 ######################################################################
 
 echo -e "\n\n=============== Install system dependencies\n\n"
-PKGS="virtualenv python3-dev libffi-dev build-essential"
-PKGS="${PKGS} gcc-avr avr-libc"
-PKGS="${PKGS} libnewlib-arm-none-eabi gcc-arm-none-eabi binutils-arm-none-eabi"
-sudo apt-get update
-sudo apt-get install --no-install-recommends ${PKGS}
+packages=(python3-dev libffi-dev build-essential gcc-avr avr-libc
+          libnewlib-arm-none-eabi gcc-arm-none-eabi binutils-arm-none-eabi)
+if [[ "${KLIPPER_CI_REUSE_VENV:-false}" != true ]]; then
+    packages+=(virtualenv)
+fi
+missing=()
+for package in "${packages[@]}"; do
+    if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null)" != installed ]]; then
+        missing+=("$package")
+    fi
+done
+if (( ${#missing[@]} )); then
+    sudo apt-get update
+    sudo apt-get install -y --no-install-recommends "${missing[@]}"
+fi
 
 
 ######################################################################
@@ -59,6 +69,10 @@ tar xJf ${CACHE_DIR}/${OR1K_ARCHIVE}
 
 echo -e "\n\n=============== Install python3 virtualenv\n\n"
 cd ${MAIN_DIR}
-virtualenv -p python3 ${BUILD_DIR}/python-env
-${BUILD_DIR}/python-env/bin/pip install -r ${MAIN_DIR}/scripts/klippy-requirements.txt
-${BUILD_DIR}/python-env/bin/pip install -r ${MAIN_DIR}/scripts/tests-requirements.txt
+if [[ "${KLIPPER_CI_REUSE_VENV:-false}" == true ]]; then
+    "${BUILD_DIR}/python-env/bin/python" -m pip check
+else
+    virtualenv -p python3 "${BUILD_DIR}/python-env"
+    "${BUILD_DIR}/python-env/bin/pip" install -r "${MAIN_DIR}/scripts/klippy-requirements.txt"
+    "${BUILD_DIR}/python-env/bin/pip" install -r "${MAIN_DIR}/scripts/tests-requirements.txt"
+fi

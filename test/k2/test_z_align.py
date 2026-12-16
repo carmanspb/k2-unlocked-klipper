@@ -40,7 +40,8 @@ class ZAlignTests(unittest.TestCase):
         align._request_homing_abort = mock.Mock()
         align._z_steppers = lambda: [align.printer.steppers[axis]
                                     for axis in ('z', 'z1')]
-        align.printer.objects['motor_control'] = mock.Mock()
+        align.printer.objects['motor_control'] = mock.Mock(
+            kinematic_axes=('x', 'y', 'z', 'z1'))
 
     def test_success_applies_only_prepared_reference(self):
         align = self.align
@@ -121,14 +122,17 @@ class ZHomingIntegrationTests(unittest.TestCase):
 
 
 class ZConfigTests(unittest.TestCase):
-    def build(self, directory):
+    def build(self, directory, single_z=False):
         printer = Printer()
         printer.config_error = RuntimeError
         printer.get_start_args = lambda: {
             'config_file': str(Path(directory) / 'printer.cfg')}
         parser = configparser.RawConfigParser()
         parser.read_dict({
-            'z_align': {}, 'printer': {'kinematics': 'corexy'},
+            'z_align': {'endstop_pin_z': 'PA15'} if single_z else {},
+            'printer': {'kinematics': 'corexy'},
+            'motor_control': {'motor_axes': 'x, y' if single_z
+                              else 'x, y, z, z1'},
             'stepper_z': {'step_pin': 'PA1', 'dir_pin': '!PA2'},
             'stepper_z1': {'step_pin': 'PA3', 'dir_pin': 'PA4'}})
         config = ConfigWrapper(printer, parser, {}, 'z_align')
@@ -136,7 +140,10 @@ class ZConfigTests(unittest.TestCase):
         printer.objects['pins'] = PrinterPins()
         printer.objects['pins'].register_chip('mcu', mcu)
         mcu.create_oid.return_value = 7
-        steppers = [printer.steppers[axis] for axis in ('z', 'z1')]
+        mcu.estimated_print_time.side_effect = lambda now: now
+        mcu.setup_pin.side_effect = lambda _kind, _params: mock.Mock()
+        axes = ('z',) if single_z else ('z', 'z1')
+        steppers = [printer.steppers[axis] for axis in axes]
         for stepper in steppers:
             stepper.get_step_dist.return_value = .01
             stepper.get_pulse_duration.return_value = (.000002, False)
@@ -146,8 +153,28 @@ class ZConfigTests(unittest.TestCase):
         rail.get_steppers.return_value = steppers
         kin.rails = [None, None, rail]
         printer.objects['motor_control'] = mock.Mock(
-            kinematic_axes=('x', 'y', 'z', 'z1'))
+            kinematic_axes=('x', 'y') if single_z else ('x', 'y', 'z', 'z1'))
         return z_align.ZAlign(config), printer
+
+    def test_single_z_uses_one_bottom_switch_without_motor_controller_z(self):
+        with tempfile.TemporaryDirectory() as directory:
+            align, printer = self.build(directory, single_z=True)
+            align._build_config()
+            commands = [call.args[0] for call in
+                        printer.objects['mcu'].add_config_cmd.call_args_list]
+            self.assertEqual(len(commands), 2)
+            self.assertIn('zes_pin=PA15', commands[1])
+            align._handle_connect()
+            printer.steppers['z'].get_last_dir_level.return_value = 1
+            align._restore_z_stepper_pins()
+            motor = printer.objects['motor_control']
+            motor.pin_manager._schedule_sequence.assert_not_called()
+            step_pin, _ = align._unmanaged_z_pins['step']
+            dir_pin, _ = align._unmanaged_z_pins['dir']
+            step_pin.set_digital.assert_called_once_with(100.05, 0)
+            dir_pin.set_digital.assert_called_once_with(100.053, 0)
+            self.assertFalse(align._z_protection_active())
+            motor.query_kinematic_protection_status.assert_not_called()
 
     def test_upstream_subscription_and_reconnect_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -164,8 +191,73 @@ class ZConfigTests(unittest.TestCase):
             align._handle_connect()
             subscription.unregister.assert_called_once()
             self.assertEqual(align._read_toggles_per_step(), 2)
-            self.assertEqual(align.tilt_bias_file,
-                             str(Path(directory) / 'z_align_tilt_bias.json'))
+            self.assertEqual(align._tilt_bias, 0.0)
+
+    def test_learned_bias_saves_only_when_changed_without_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            align, printer = self.build(directory)
+            configfile = printer.objects['configfile'] = mock.Mock()
+            configfile.get_status.return_value = {
+                'save_config_pending_items': {}}
+            align._save_tilt_bias(.125)
+            configfile.set.assert_called_once_with(
+                'z_align', 'tilt_bias', '0.125000')
+            align.gcode.run_script_from_command.assert_called_once_with(
+                'SAVE_CONFIG RESTART=0')
+            self.assertEqual(align._tilt_bias, .125)
+            align._save_tilt_bias(.1250001)
+            self.assertEqual(configfile.set.call_count, 1)
+
+    def test_learned_bias_does_not_save_other_pending_calibration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            align, printer = self.build(directory)
+            configfile = printer.objects['configfile'] = mock.Mock()
+            configfile.get_status.return_value = {
+                'save_config_pending_items': {'probe': {'z_offset': '1.2'}}}
+            align._save_tilt_bias(.125)
+            configfile.set.assert_called_once_with(
+                'z_align', 'tilt_bias', '0.125000')
+            align.gcode.run_script_from_command.assert_not_called()
+            self.assertEqual(align._tilt_bias, .125)
+
+    def test_return_to_saved_bias_replaces_staged_bias(self):
+        with tempfile.TemporaryDirectory() as directory:
+            align, printer = self.build(directory)
+            configfile = printer.objects['configfile'] = mock.Mock()
+            configfile.get_status.side_effect = [
+                {'save_config_pending_items': {
+                    'probe': {'z_offset': '1.2'}}},
+                {'save_config_pending_items': {
+                    'probe': {'z_offset': '1.2'},
+                    'z_align': {'tilt_bias': '0.125000'}}},
+            ]
+            align._save_tilt_bias(.125)
+            align._save_tilt_bias(0.)
+            self.assertEqual(configfile.set.call_args_list, [
+                mock.call('z_align', 'tilt_bias', '0.125000'),
+                mock.call('z_align', 'tilt_bias', '0.000000'),
+            ])
+            align.gcode.run_script_from_command.assert_not_called()
+            self.assertEqual(align._tilt_bias, 0.)
+
+    def test_new_bias_after_external_save_is_persisted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            align, printer = self.build(directory)
+            configfile = printer.objects['configfile'] = mock.Mock()
+            configfile.get_status.side_effect = [
+                {'save_config_pending_items': {
+                    'probe': {'z_offset': '1.2'}}},
+                # The operator saved the staged bias without a restart.
+                {'save_config_pending_items': {}},
+            ]
+            align._save_tilt_bias(.125)
+            align._save_tilt_bias(0.)
+            self.assertEqual(configfile.set.call_args_list, [
+                mock.call('z_align', 'tilt_bias', '0.125000'),
+                mock.call('z_align', 'tilt_bias', '0.000000'),
+            ])
+            align.gcode.run_script_from_command.assert_called_once_with(
+                'SAVE_CONFIG RESTART=0')
 
     def test_direct_alignment_compensates_each_motor_direction(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -193,6 +285,7 @@ class ZConfigTests(unittest.TestCase):
             align._handle_connect()
             align._toolhead.get_last_move_time.return_value = 100.25
             enable = printer.objects['stepper_enable']
+            enable.set_motors_enable.side_effect = None
             enable.set_motors_enable.return_value = True
             self.assertEqual(align._enable_z_align_steppers(), 100.25)
             self.assertEqual(enable.set_motors_enable.call_args_list,
@@ -231,6 +324,10 @@ class ZRiseTests(unittest.TestCase):
         align._prepared_zmax = 350.
         align._target_z = 10.
         align.rise_speed = 50.
+        align.rise_slow_start_z = 25.
+        align.rise_slow_speed = 10.
+        align.blow_bed = False
+        align.blow_bed_start_z = 60.
         align.temp_rise_max_z_accel = 200.
         align._tilt_bias = 0.
         align._z_tilt = None
@@ -239,10 +336,53 @@ class ZRiseTests(unittest.TestCase):
         move = mock.Mock(triggered_endstops=())
         with mock.patch('extras.homing.HomingMove', return_value=move):
             self.assertTrue(self.align.perform_blocking_rise())
-        move.homing_move.assert_called_once_with(
-            [100., 100., 10., 0.], 50., triggered=True, check_triggered=False)
+        self.assertEqual(move.homing_move.call_args_list, [
+            mock.call([100., 100., 25., 0.], 50., triggered=True,
+                      check_triggered=False),
+            mock.call([100., 100., 10., 0.], 10., triggered=True,
+                      check_triggered=False),
+        ])
         kin = self.align._toolhead.get_kinematics()
         self.assertEqual((kin.max_z_velocity, kin.max_z_accel), (20., 50.))
+
+    def test_monitored_rise_blows_side_fan_and_slows_near_bed(self):
+        align = self.align
+        align.blow_bed = True
+        side = align.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
+        side.fan.max_power = .5
+        side.fan.get_status.return_value = {'speed': .35}
+        move = mock.Mock(triggered_endstops=())
+        with mock.patch('extras.homing.HomingMove', return_value=move):
+            self.assertTrue(align.perform_blocking_rise())
+        self.assertEqual(move.homing_move.call_args_list, [
+            mock.call([100., 100., 60., 0.], 50., triggered=True,
+                      check_triggered=False),
+            mock.call([100., 100., 25., 0.], 50., triggered=True,
+                      check_triggered=False),
+            mock.call([100., 100., 10., 0.], 10., triggered=True,
+                      check_triggered=False),
+        ])
+        self.assertEqual(side.fan.set_speed_from_command.call_args_list,
+                         [mock.call(1.), mock.call(.7)])
+
+    def test_side_fan_is_restored_when_rise_aborts(self):
+        align = self.align
+        align.blow_bed = True
+        side = align.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
+        side.fan.max_power = 1.
+        side.fan.get_status.return_value = {'speed': .2}
+        move = mock.Mock(triggered_endstops=())
+        count = [0]
+        def abort_after_first_stage():
+            count[0] += 1
+            return count[0] > 2
+        align._homing_session_aborted = abort_after_first_stage
+        align._get_homing_abort_reason = lambda: 'debris detected'
+        with mock.patch('extras.homing.HomingMove', return_value=move):
+            with self.assertRaisesRegex(RuntimeError, 'debris detected'):
+                align.perform_blocking_rise()
+        self.assertEqual(side.fan.set_speed_from_command.call_args_list,
+                         [mock.call(1.), mock.call(.2)])
 
     def test_safety_trigger_invalidates_z_and_restores_limits(self):
         move = mock.Mock(triggered_endstops=('probe',))

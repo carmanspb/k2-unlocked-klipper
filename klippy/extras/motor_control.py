@@ -3009,6 +3009,8 @@ class MotorPinManager:
         )
         self.outputs = {}
         self._inverted = {}
+        self._pin_names = {}
+        self._strapped = False
         self._init_outputs()
 
     def _init_outputs(self):
@@ -3023,14 +3025,39 @@ class MotorPinManager:
             )
             pin = self.ppins.setup_pin("digital_out", pin_cfg.pin_desc)
             # Klipper writes logical values; undo the [stepper_*] pin's "!".
-            inverted = self.ppins.parse_pin(pin_cfg.pin_desc, can_invert=True)[
-                "invert"
-            ]
-            initial = start_level ^ inverted
+            pin_params = self.ppins.parse_pin(
+                pin_cfg.pin_desc, can_invert=True)
+            inverted = pin_params["invert"]
+            # Start at physical zero, then apply the address straps only
+            # during discovery. This matches the motor wake pin lifecycle.
+            initial = inverted
             pin.setup_max_duration(0.0)
             pin.setup_start_value(initial, initial)
             self.outputs[option] = pin
             self._inverted[option] = inverted
+            self._pin_names[option] = (
+                pin_params["chip_name"], pin_params["pin"])
+
+    def _read_pin_levels(self, options=None):
+        # Both the stepper and this manager can write these shared MCU pins.
+        levels = []
+        for option, _level in self.dir_sequence:
+            if options is not None and option not in options:
+                continue
+            pin = self.outputs[option]
+            chip_name, pin_name = self._pin_names[option]
+            resolver = self.ppins.get_pin_resolver(chip_name)
+            pin_name = resolver.aliases.get(pin_name, pin_name)
+            query = pin.get_mcu().lookup_query_command(
+                "query_gpio_status oid=%c gpio_pin=%c",
+                "gpio_status oid=%c status=%c", oid=pin._oid)
+            level = int(query.send(
+                [pin._oid, pin_name])["status"])
+            if level not in (0, 1):
+                raise RuntimeError("invalid MCU GPIO level for %s: %s"
+                                   % (option, level))
+            levels.append((option, level))
+        return tuple(levels)
 
     def _schedule_sequence(self, sequence: Iterable[tuple[str, int]]):
         start = self.mcu.estimated_print_time(self.reactor.monotonic()) + 0.05
@@ -3047,27 +3074,39 @@ class MotorPinManager:
             if remaining <= 0.0:
                 break
             self.reactor.pause(now + remaining)
+        _klog("motor discovery pin sequence settled start=%.6f "
+              "deadline=%.6f levels=%s", start, deadline, tuple(sequence))
 
     def set_motor_pin_dir(self):
+        self.normal_sequence = self._read_pin_levels()
         steppers = {
             stepper.get_name(): stepper
             for stepper in self.printer.lookup_object("toolhead")
             .get_kinematics().get_steppers()
         }
-        # Snapshot before changing any shared pins. The MCU retains its DIR
-        # state across disable/reset_step_clock and toggles on direction change.
-        normal = []
-        for option, _level in self.dir_sequence:
-            axis, kind = option.removeprefix("motor_").rsplit("_", 1)
-            level = 0
-            if kind == "dir":
-                level = steppers["stepper_" + axis].get_last_dir_level()
-            normal.append((option, level))
-        self.normal_sequence = tuple(normal)
+        cached = tuple(
+            (option, steppers["stepper_" + option.split("_")[1]]
+             .get_last_dir_level())
+            for option, _level in self.dir_sequence
+            if option.endswith("_dir"))
+        _klog("motor discovery pin strap start: MCU levels=%s "
+              "cached DIR levels=%s strap levels=%s",
+              self.normal_sequence, cached, self.dir_sequence)
+        self._strapped = True
         return self._schedule_sequence(self.dir_sequence)
 
     def set_motor_pin_normal(self):
-        return self._schedule_sequence(self.normal_sequence)
+        if not self._strapped:
+            return
+        _klog("motor discovery pin restore: levels=%s", self.normal_sequence)
+        result = self._schedule_sequence(self.normal_sequence)
+        self._strapped = False
+        restored = self._read_pin_levels()
+        _klog("motor discovery pin restore readback: levels=%s", restored)
+        if restored != self.normal_sequence:
+            raise RuntimeError("motor discovery pin restore did not match "
+                               "the pre-wake MCU levels")
+        return result
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -3193,6 +3232,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             self.motor_warning_code[str(num)] = 0
         self._stall_last_event = {axis: 0.0 for axis in AXIS_TO_NUM_MAP}
         self._homing_move_depth = 0
+        self._xy_home_pass = {}
         self._fault_cleanup_pending = False
         self._fault_cleanup_axes = set()
         self._fault_cleanup_homing_fault = False
@@ -3226,6 +3266,12 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                 setattr(self, f"motor_{axis}_stall", pin_cfg.raw)
         self.printer.register_event_handler(
             "homing:homing_move_begin", self._handle_homing_move_begin
+        )
+        self.printer.register_event_handler(
+            "homing:home_rails_begin", self._handle_xy_home_rails_begin
+        )
+        self.printer.register_event_handler(
+            "homing:home_rails_end", self._handle_xy_home_rails_end
         )
         self.printer.register_event_handler(
             "homing:homing_move_end", self._handle_homing_move_end
@@ -3950,7 +3996,43 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                     calibration_timeout=MOTOR_COMMAND_TIMEOUT,
                 ),
             ),
+            ("xy_driver_ready", self._startup_prepare_xy_drivers),
         )
+
+    def _startup_prepare_xy_drivers(self):
+        # The first CoreXY step after startup must not race driver enable.
+        toolhead = self.printer.lookup_object("toolhead")
+        stepper_enable = self.printer.lookup_object("stepper_enable")
+        xy_steppers = ["stepper_x", "stepper_y"]
+        try:
+            stepper_enable.set_motors_enable(xy_steppers, True)
+            toolhead.dwell(0.250)
+            toolhead.wait_moves()
+            for axis in ("x", "y"):
+                state = self.axes.target(axis).control_query(
+                    timeout=MOTOR_COMMAND_TIMEOUT)
+                _klog("startup %s driver state: enable_pin=%s controller=%s "
+                      "driver=%s", axis, state["enable_pin"],
+                      state["controller_enabled"], state["driver_enabled"])
+                if (not state["controller_enabled"]
+                        or not state["driver_enabled"]):
+                    raise RuntimeError(
+                        "%s driver did not enable at startup" % axis)
+            try:
+                _klog("startup XY pin snapshot: %s", self._xy_pin_snapshot())
+            except Exception:
+                _klog("startup XY pin snapshot failed",
+                      level=logging.exception)
+        except Exception:
+            # The next attempt begins with serial discovery, which requires
+            # disabled motors. Keep a transient query failure retryable.
+            try:
+                stepper_enable.set_motors_enable(xy_steppers, False)
+            except Exception:
+                self._startup_allow_auto_retry = False
+                _klog("failed disabling XY motors after startup error",
+                      level=logging.exception)
+            raise
 
     def _startup_discover_serial_targets(self):
         self._require_service_idle()
@@ -3962,10 +4044,13 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         passes = 0
         try:
             self.pin_manager.set_motor_pin_dir()
+            # Let the address straps settle before waking the controllers.
+            self.reactor.pause(self.reactor.monotonic() + 0.7)
             with self.transport.priority():
                 while True:
                     passes += 1
                     prepared = self.axes.prepare_serial_bus()
+                    self.reactor.pause(self.reactor.monotonic() + 2.2)
                     for addr in self.axes.serial_target_addrs():
                         key = f"0x{addr:02X}"
                         if key in result:
@@ -3983,6 +4068,15 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         _klog("serial discovery: %d/%d motor(s) in %.2fs, %d pass(es)",
               len(result), len(result) + len(errors),
               time.monotonic() - start, passes)
+        for axis in ("x", "y"):
+            key = "0x%02X" % self.axes.target(axis).addr
+            detail = result.get(key)
+            _klog("serial discovery axis=%s addr=%s discovered=%s "
+                  "faulted=%s stalled=%s error=%s",
+                  axis, key, detail is not None,
+                  detail.get("faulted") if detail else None,
+                  detail.get("stalled") if detail else None,
+                  str(errors[key]) if key in errors else None)
         if errors:
             raise errors[min(errors)]
         faulted = sorted(
@@ -4673,13 +4767,180 @@ class MotorControl(MotorControlDebugSurfaceMixin):
     def _set_homing_move_active(self, active: bool):
         self.is_homing = bool(active)
 
+    def _xy_pin_snapshot(self, steppers=None):
+        if steppers is None:
+            toolhead = self.printer.lookup_object("toolhead")
+            steppers = {s.get_name(): s for s in
+                        toolhead.get_kinematics().get_steppers()
+                        if s.get_name() in ("stepper_x", "stepper_y")}
+        options = ("motor_x_dir", "motor_x_step",
+                   "motor_y_dir", "motor_y_step")
+        try:
+            mcu_pins = dict(self.pin_manager._read_pin_levels(options))
+        except Exception as exc:
+            mcu_pins = {"query_error": str(exc)}
+        cached = {name: stepper.get_last_dir_level()
+                  for name, stepper in steppers.items()}
+        return {"mcu_pins": mcu_pins, "cached_dir_levels": cached}
+
+    def _log_xy_homing_move(self, phase, hmove):
+        if hmove is None:
+            return
+        axes = tuple(name for _endstop, name in hmove.endstops
+                     if name in ("stepper_x", "stepper_y"))
+        if not axes:
+            return
+        try:
+            toolhead = self.printer.lookup_object("toolhead")
+            steppers = {s.get_name(): s for s in
+                        toolhead.get_kinematics().get_steppers()
+                        if s.get_name() in ("stepper_x", "stepper_y")}
+            directions = {name: s.get_last_dir_level()
+                          for name, s in steppers.items()}
+            enabled = self.printer.lookup_object("stepper_enable").get_status(
+                self.reactor.monotonic())["steppers"]
+            driver_states = {}
+            sent_directions = []
+            if phase == "end":
+                try:
+                    serial = self.printer.lookup_object("mcu")._serial
+                    sent_directions = [
+                        (int(oid), int(level)) for oid, level in
+                        re.findall(r"set_next_step_dir oid=(\d+) dir=(\d+)",
+                                   serial.dump_debug())][-8:]
+                except Exception as exc:
+                    sent_directions = ["send history unavailable: %s" % exc]
+                for axis in ("x", "y"):
+                    try:
+                        state = self.axes.target(axis).control_query(
+                            timeout=0.3)
+                        driver_states[axis] = {
+                            key: state[key] for key in
+                            ("enable_pin", "controller_enabled",
+                             "driver_enabled")}
+                    except Exception as exc:
+                        driver_states[axis] = {"query_error": str(exc)}
+            steps = {sp.stepper_name: (sp.start_pos, sp.halt_pos,
+                                      sp.trig_pos)
+                     for sp in hmove.stepper_positions
+                     if sp.stepper_name in steppers}
+            _klog("xy homing move %s endstops=%s enabled=%s "
+                  "cached_dir_levels=%s "
+                  "steps(start,halt,trigger)=%s "
+                  "triggered=%s driver_states=%s sent_directions=%s",
+                  phase, axes,
+                  {name: enabled.get(name) for name in steppers},
+                  directions, steps,
+                  getattr(hmove, "triggered_endstops", None),
+                  driver_states, sent_directions)
+        except Exception:
+            _klog("xy homing move %s diagnostics failed", phase,
+                  level=logging.exception)
+
+    def _handle_xy_home_rails_begin(self, _homing_state, rails):
+        for rail in rails:
+            axis = rail.get_name().removeprefix("stepper_")
+            if axis in ("x", "y"):
+                self._xy_home_pass[axis] = 0
+
+    def _handle_xy_home_rails_end(self, _homing_state, rails):
+        for rail in rails:
+            axis = rail.get_name().removeprefix("stepper_")
+            self._xy_home_pass.pop(axis, None)
+
+    def _guard_xy_homing_move(self, hmove):
+        if hmove is None:
+            return
+        axes = tuple(name.removeprefix("stepper_")
+                     for _endstop, name in hmove.endstops
+                     if name in ("stepper_x", "stepper_y"))
+        if len(axes) != 1:
+            return
+        axis = axes[0]
+        pass_number = self._xy_home_pass.get(axis, 0) + 1
+        stepper_enable = self.printer.lookup_object("stepper_enable")
+        enabled = stepper_enable.get_status(
+            self.reactor.monotonic())["steppers"]
+        if not all(enabled.get("stepper_" + name, False)
+                   for name in ("x", "y")):
+            stepper_enable.set_motors_enable(
+                ("stepper_x", "stepper_y"), True)
+            toolhead = self.printer.lookup_object("toolhead")
+            toolhead.dwell(0.250)
+            toolhead.wait_moves()
+        try:
+            controls = {
+                name: self.axes.target(name).control_query(timeout=0.3)
+                for name in ("x", "y")
+            }
+            protections = {
+                name: self.axes.target(name).protection(
+                    data=PROTECTION_QUERY_DATA, timeout=0.3)
+                for name in ("x", "y")
+            }
+        except Exception as error:
+            _klog("xy homing preflight query failed axis=%s pass=%d",
+                  axis, pass_number, level=logging.exception)
+            raise self.printer.command_error(
+                "XY motor preflight query failed before %s homing pass %d: %s"
+                % (axis.upper(), pass_number, error)) from error
+        _klog("xy homing preflight axis=%s pass=%d enabled=%s "
+              "drivers=%s protection=%s", axis, pass_number,
+              {name: enabled.get("stepper_" + name)
+               for name in ("x", "y")},
+              {name: {key: controls[name][key] for key in
+                      ("enable_pin", "controller_enabled", "driver_enabled")}
+               for name in ("x", "y")},
+              {name: {"stalled": bool(protections[name]["frame_status"]
+                                     & FRAME_STATUS_STALL),
+                      "error_code": protections[name]["error_code"],
+                      "warning_code": protections[name]["warning_code"]}
+               for name in ("x", "y")})
+        for name in ("x", "y"):
+            state = controls[name]
+            if (not state["controller_enabled"]
+                    or not state["driver_enabled"]):
+                raise self.printer.command_error(
+                    "%s motor driver is off before %s homing pass %d"
+                    % (name.upper(), axis.upper(), pass_number))
+            if protections[name]["has_error"]:
+                raise self.printer.command_error(
+                    "%s motor protection fault before %s homing pass %d"
+                    % (name.upper(), axis.upper(), pass_number))
+        # First X contact follows Y contact; a Y stall may still be latched.
+        # A second contact may retain the first contact's stall on either
+        # CoreXY motor. Neither is evidence of a stale stall.
+        allowed_stalls = set()
+        if pass_number > 1:
+            allowed_stalls.update(("x", "y"))
+        elif axis == "x":
+            allowed_stalls.add("y")
+        for name in ("x", "y"):
+            if (name not in allowed_stalls
+                    and protections[name]["frame_status"]
+                    & FRAME_STATUS_STALL):
+                raise self.printer.command_error(
+                    "%s motor still stalled before %s homing pass %d"
+                    % (name.upper(), axis.upper(), pass_number))
+        if pass_number == 1:
+            try:
+                _klog("xy homing pin snapshot axis=%s pass=1: %s",
+                      axis, self._xy_pin_snapshot())
+            except Exception:
+                _klog("xy homing pin snapshot failed axis=%s pass=1",
+                      axis, level=logging.exception)
+        self._xy_home_pass[axis] = pass_number
+
     def _handle_homing_move_begin(self, _hmove):
         if not self.is_ready or not self.motor_params_init:
             raise self.printer.command_error("Motor control is not ready")
+        self._guard_xy_homing_move(_hmove)
         self._homing_move_depth += 1
         self._set_homing_move_active(True)
+        self._log_xy_homing_move("begin", _hmove)
 
     def _handle_homing_move_end(self, _hmove):
+        self._log_xy_homing_move("end", _hmove)
         if self._homing_move_depth > 0:
             self._homing_move_depth -= 1
         self._set_homing_move_active(self._homing_move_depth > 0)
@@ -4900,6 +5161,22 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                 f" motor_params_init={self.motor_params_init}"
             )
         return None
+
+    def wait_for_homing_ready(self, timeout=20.0):
+        """Let the asynchronous motor startup finish before a K2 G28."""
+        deadline = self.reactor.monotonic() + timeout
+        while self._startup_started and not self._startup_complete:
+            now = self.reactor.monotonic()
+            if now >= deadline:
+                raise self.printer.command_error(
+                    "Motor control startup timed out before homing")
+            if self.printer.is_shutdown():
+                raise self.printer.command_error(
+                    "Printer shut down while motor control was starting")
+            self.reactor.pause(min(now + 0.05, deadline))
+        blocker = self.get_homing_fault_blocker()
+        if blocker is not None:
+            raise self.printer.command_error(blocker)
 
     def _query_protection_axes(
         self, axes, data: int, timeout: float, source: str

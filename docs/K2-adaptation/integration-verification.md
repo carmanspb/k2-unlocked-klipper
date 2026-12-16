@@ -10,6 +10,7 @@ existing Cartographer scan macros remain in `k2-unlocked-cartographer`.
 | --- | --- |
 | UART to motors/CFS | Fragmented/noisy frames, CRC/address matching, timeouts, disconnect cancellation and caller sessions in `test_serial_485.py` |
 | Motors to homing | Readiness gates, protection modes, coordinated cancellation and restoration failures in `test_motor_control.py` and `test_managed_homing.py` |
+| Print watch and homing | Moonraker bed-rise and print notifications, debris abort, failed-print pause, and retry in `test_print_watch.py` and `test_k2_homing_sequence.py` |
 | Motor direction to MCU motion | Native step-compression direction tracking and reset harness in `test_stepper_direction.py` |
 | Z alignment to probe | MCU reply validation, independent Z direction and monitored rise/probe deployment in `test_z_align.py` |
 | PRTouch to upstream probing | Verified arming, native probe results, cancellation before frame rewrite and current-XY contact zero in `test_prtouch.py` |
@@ -30,7 +31,68 @@ git diff --check
 
 For automated verification and release preparation, follow the [shared K2 Unlocked release pipeline](https://github.com/carmanspb/k2-unlocked/blob/develop/docs/development/package-releases.md).
 
+## Host CPU scheduling
+
+The OpenRC service leaves Klipper unrestricted by default. Its Python reactor,
+native step-generation workers, and communication threads can use the CPUs
+available to the service. The existing nice level remains `-5`; this is a
+scheduler preference, not a real-time guarantee or a reserved CPU.
+
+An optional override in `/etc/conf.d/k2-klipper` retains explicit affinity:
+
+```sh
+klipper_cpu="1"
+```
+
+Set `klipper_cpu=""` or remove the override to restore unrestricted scheduling.
+Explicit affinity requires `taskset` from `util-linux-misc`. A pre-existing
+CPU override continues to take effect after an update. Apply service changes
+only while the printer is idle; restarting Klipper interrupts its connection.
+
+Compare scheduling policies with the same print workload, camera viewers,
+and network traffic. Check Klipper buffer time, scheduling delays, MCU errors,
+retransmissions, and per-thread CPU use. Lower average CPU use alone does not
+prove better timing. Process affinity does not set USB or Wi-Fi IRQ affinity.
+
 ## Companion contracts
+
+### Print-watch agent
+
+Both K2 profiles load `[print_watch]`. During an unknown-Z `G28`, bottom-switch
+preparation runs while Y and X home. The nozzle wipes with the bed down and
+stays in the rear service area. Klipper calls the Moonraker agent method
+`print_watch.bed_rise_start` immediately before the monitored rise, then
+`print_watch.bed_rise_end` when the rise ends or fails. The service may ignore
+these events when bed inspection is disabled. There is no readiness handshake
+or confidence value in Klipper's contract.
+
+If the service detects debris, it sends `{}` to
+`POST /printer/print_watch/debris`. Klipper accepts a report only while the
+bed-rise window is active. It acknowledges with `accepted` and
+`stop_requested`, aborts the active homing move, leaves Z enabled, and shows a
+retry prompt. `RETRY_BED_INSPECTION` starts a new `G28` from the bottom-switch
+reference. A print start with Z already homed has no bed-rise window.
+
+After `START_PRINT` finishes first-layer preparation, the shared macro calls
+`PRINT_WATCH_START`, which sends `print_watch.print_start` if a print is active.
+`END_PRINT` sends `print_watch.print_end` after `M400` and before parking.
+Klipper also ends the window on print completion, cancellation, error, or
+print-stat reset, so interrupted jobs cannot leave monitoring active. The
+service may ignore print events when failed-print detection is disabled.
+
+For a failed print, the service sends `{}` to
+`POST /printer/print_watch/failed`. Klipper accepts one report only while the
+print window is active and the print is running. A reactor callback rechecks
+the print state under the G-code mutex, then runs the existing `PAUSE` command.
+That command gates virtual SD motion. An operator can
+resume or cancel normally. After the pause, Klipper sends a standard Moonraker
+action prompt: "Something appears to have gone wrong with the print. Check it
+before continuing." The buttons run `RESUME` or `CANCEL_PRINT`; Klipper closes
+the prompt on resume, cancel, or print end. A later report can pause again
+after a resume.
+The bed and print states are available in `printer.objects.print_watch` and
+`/printer/print_watch/status`. Moonraker forwards the agent methods and custom
+Klipper webhooks without a Moonraker code change.
 
 [Companion configuration PR #3](https://github.com/carmanspb/k2-unlocked-config/pull/3)
 provides the reference profile and required helper macros.
@@ -48,7 +110,7 @@ Modern firmware can use the upstream `[lis2dw]` driver.
 For the existing Cartographer workflow, retain PRTouch as the registered probe and
 load the existing scan macros with local scanner hardware/geometry. Use the
 companion scan overlay instead of importing Grant's `[prtouch_mainline]` section
-from the old common include. `PRTOUCH_HOME_Z` establishes contact zero at the
+from the old common include. `HOME_Z_PRECISE CURRENT_XY=1` establishes contact zero at the
 current reference point; it does not replace the scan workflow.
 
 ## Limits of the evidence

@@ -47,13 +47,27 @@ jobs:
     - name: Parse K2 Plus and K2 Pro profiles
       run: python3 scripts/check-k2-profiles.py config/k2
 
-    - name: Setup cache
+    - name: Restore downloaded MCU toolchains
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ci_cache
         key: ${{ runner.os }}-build-${{ hashFiles('scripts/ci-install.sh') }}
+        restore-keys: ${{ runner.os }}-build-
+
+    - name: Identify the test Python runtime
+      id: python
+      run: echo "version=$(python3 --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+    - name: Restore the Klipper test virtual environment
+      id: python-env
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ci_build/python-env
+        key: klipper-test-venv-ubuntu22-${{ runner.arch }}-${{ steps.python.outputs.version }}-${{ hashFiles('scripts/ci-install.sh', 'scripts/klippy-requirements.txt', 'scripts/tests-requirements.txt') }}
 
     - name: Prepare tests
+      env:
+        KLIPPER_CI_REUSE_VENV: ${{ steps.python-env.outputs.cache-hit }}
       run: ./scripts/ci-install.sh
 
     - name: Test

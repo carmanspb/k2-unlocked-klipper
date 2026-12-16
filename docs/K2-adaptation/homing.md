@@ -25,6 +25,20 @@ ownership. The state API includes `has_active_homing_session()`,
 `is_homing_session_aborted()` and `is_homing_abort_in_progress()`.
 The `homing` status object exposes axes, abort reason and pending cleanup.
 
+## K2 Plus and K2 Pro sequence
+
+`[k2_homing_sequence]` homes Y before X, including an explicit `G28 X`.
+XY-only homing does not clean the nozzle. A Z home runs the wastebin scraper
+and pad without heating the nozzle or extruding filament. On the K2 Plus,
+unknown Z first runs monitored Z-alignment preparation to establish a
+temporary position for service travel. On single-Z models without alignment,
+unknown Z first requires a contact home to establish safe travel clearance,
+then wipes and repeats the contact home. When Z is already known, the wipe
+precedes the only contact home. A failed alignment or wipe stops before the
+final contact home. The Config print workflow calls `Z_TILT_ADJUST` on K2 Plus
+so each print performs one nozzle clean before side sampling and final precise
+Z homing.
+
 ## Abort and failure cleanup
 
 `request_homing_abort()` and `request_motor_fault_abort()` stop an active

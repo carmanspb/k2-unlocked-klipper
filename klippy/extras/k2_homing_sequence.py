@@ -3,6 +3,9 @@
 # Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
+import logging
+import gcode
+
 
 class K2Homing:
     def __init__(self, config):
@@ -21,9 +24,11 @@ class K2Homing:
         self.z_service_speed = config.getfloat("z_service_speed", 5., above=0.)
         self.xy_backoff_accel = config.getfloat(
             "xy_backoff_accel", 500., above=0.)
-        config.getfloat("probe_max_temperature", 150., above=0.)
+        self.probe_max_temperature = config.getfloat(
+            "probe_max_temperature", 150., above=0.)
         self.reactor = self.printer.get_reactor()
         self.homing = self.printer.load_object(config, "homing")
+        self.printer.load_object(config, "print_watch")
         self.gcode = self.printer.lookup_object("gcode")
         self.gcode.register_command("G28", None)
         self.gcode.register_command("G28", self.cmd_G28)
@@ -32,11 +37,21 @@ class K2Homing:
         toolhead = self.printer.lookup_object("toolhead")
         probe = self.printer.lookup_object("prtouch")
         zone = self.printer.lookup_object("extended_zone_transform")
+        inspection = self.printer.lookup_object("print_watch", None)
+        if inspection is not None:
+            try:
+                inspection.require_clear()
+            except self.printer.command_error as error:
+                inspection._show_debris_prompt()
+                raise gcode.SilentCommandError(str(error)) from error
         homed = toolhead.get_status(self.reactor.monotonic())["homed_axes"]
         axes = [axis for axis in "yxz"
                 if gcmd.get(axis.upper(), None) is not None]
         if not axes:
             axes = [axis for axis in "yxz" if axis not in homed]
+        # X homing needs a fresh Y reference even for an explicit G28 X.
+        if "x" in axes and "y" not in axes:
+            axes.insert(0, "y")
         if not axes:
             return
         if "z" in axes and any(axis not in homed and axis not in axes
@@ -44,17 +59,24 @@ class K2Homing:
             raise gcmd.error("Home X and Y before Z, or use G28")
 
         managed = self.printer.lookup_object("motor_control", None)
+        if managed is not None:
+            managed.wait_for_homing_ready()
         owned = (managed is not None
                  and not self.homing.has_active_homing_session())
         try:
             if owned:
                 self.homing._start_managed_homing_session("".join(axes))
-            self._run_sequence(toolhead, probe, zone, homed, axes)
+            self._run_sequence(toolhead, probe, zone, homed, axes,
+                               inspection)
             if owned:
                 self.homing._finish_managed_homing_session()
         except Exception as error:
             if owned and self.homing._session_active:
-                self.homing.request_homing_abort(str(error))
+                self.homing.request_homing_abort(
+                    str(error), keep_z_enabled=bool(
+                        inspection is not None and inspection.blocked))
+            if inspection is not None and inspection.blocked:
+                raise gcode.SilentCommandError(str(error)) from error
             raise
         finally:
             if owned and self.homing._session_active:
@@ -63,9 +85,16 @@ class K2Homing:
                 finally:
                     self.homing.end_homing_session()
 
-    def _run_sequence(self, toolhead, probe, zone, homed, axes):
+    def _run_sequence(self, toolhead, probe, zone, homed, axes,
+                      inspection=None):
         clearance = self.clearance
-        center = "z" in axes or ("x" in axes and "y" in axes)
+        z_unknown = "z" in axes and "z" not in homed
+        z_align = (self.printer.lookup_object("z_align", None)
+                   if z_unknown else None)
+        if z_align is not None:
+            # The MCU lowers to the bottom switches while Y/X home.
+            z_align.start_prepare()
+        center = "z" not in axes and "x" in axes and "y" in axes
         if "z" in homed and toolhead.get_position()[2] < clearance:
             self._move(toolhead, zone, [None, None, clearance],
                        self.z_service_speed)
@@ -93,6 +122,44 @@ class K2Homing:
             toolhead.set_max_velocities(None, previous_accel, None, None)
 
         if "z" in axes:
+            if z_align is not None:
+                z_align.wait_prepare_complete()
+                # Clean in the rear service area while the bed is down.
+                # Leave the head there so the camera sees the full bed.
+                self.gcode.run_script_from_command(
+                    "NOZZLE_CLEAN RETURN=0")
+                scan = (inspection.start_bed_rise()
+                        if inspection is not None else None)
+                try:
+                    if inspection is not None:
+                        inspection.begin_monitored_rise(scan)
+                    try:
+                        z_align.perform_blocking_rise()
+                    finally:
+                        if inspection is not None:
+                            inspection.finish_monitored_rise(scan)
+                    if inspection is not None:
+                        inspection.require_clear()
+                finally:
+                    if inspection is not None:
+                        inspection.end_bed_rise(scan)
+                self._move(toolhead, zone, [*probe.home_xy, None],
+                           self.xy_service_speed)
+            else:
+                if z_unknown:
+                    # Older profiles without bottom preparation need an
+                    # initial contact before service-zone travel.
+                    self._move(toolhead, zone, [*probe.home_xy, None],
+                               self.xy_service_speed)
+                    self._home_axis("z")
+                    self._move(toolhead, zone, [None, None, clearance],
+                               self.z_service_speed)
+                else:
+                    self._move(toolhead, zone, [*probe.home_xy, None],
+                               self.xy_service_speed)
+                self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=1")
+            if not z_unknown:
+                probe.stage_contact_approach(toolhead)
             self._home_axis("z")
             self._move(toolhead, zone, [None, None, clearance],
                        self.z_service_speed)
@@ -100,8 +167,52 @@ class K2Homing:
     def _home_axis(self, axis):
         self.homing._check_homing_cancelled()
         axis = axis.upper()
-        self.homing.cmd_G28(self.gcode.create_gcode_command(
-            "G28", "G28 " + axis, {axis: ""}))
+        if axis in ("X", "Y"):
+            toolhead = self.printer.lookup_object("toolhead")
+            try:
+                rail = toolhead.get_kinematics().rails["XY".index(axis)]
+                info = rail.get_homing_info()
+                steppers = {s.get_name(): s for s in
+                            toolhead.get_kinematics().get_steppers()
+                            if s.get_name() in ("stepper_x", "stepper_y")}
+                cached = {name: s.get_last_dir_level()
+                          for name, s in steppers.items()}
+                # CoreXY A = X+Y; B = X-Y. These are requested physical
+                # levels, not readback from the shared GPIO pins.
+                positive = info.positive_dir
+                requested = {
+                    name: (positive if axis == "X" else
+                           (positive if name == "stepper_x" else
+                            not positive)) ^ s.get_dir_inverted()[0]
+                    for name, s in steppers.items()}
+                motor = self.printer.lookup_object("motor_control", None)
+                status = (motor.get_status(self.reactor.monotonic())
+                          if motor is not None else {})
+                logging.info(
+                    "k2_homing_sequence: %s home start position=%s "
+                    "homed_axes=%s endstop=%.3f positive_dir=%s "
+                    "motor_ready=%s motor_homing=%s cached_dir_levels=%s "
+                    "requested_dir_levels=%s",
+                    axis, toolhead.get_position(),
+                    toolhead.get_status(self.reactor.monotonic())["homed_axes"],
+                    info.position_endstop, positive,
+                    status.get("motor_ready"), status.get("is_homing"),
+                    cached, requested)
+            except Exception:
+                logging.exception("k2_homing_sequence: %s diagnostics failed",
+                                  axis)
+        try:
+            self.homing.cmd_G28(self.gcode.create_gcode_command(
+                "G28", "G28 " + axis, {axis: ""}))
+        except Exception:
+            if axis in ("X", "Y"):
+                logging.exception(
+                    "k2_homing_sequence: %s home failed position=%s", axis,
+                    toolhead.get_position())
+            raise
+        if axis in ("X", "Y"):
+            logging.info("k2_homing_sequence: %s home complete position=%s",
+                         axis, toolhead.get_position())
 
     def _move(self, toolhead, zone, target, speed):
         # Route around the rear service zone without applying bed compensation.
