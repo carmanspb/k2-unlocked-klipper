@@ -13,6 +13,10 @@ _FAST_MOVE_MATCH = re.compile(
 class CommandError(Exception):
     pass
 
+class SilentCommandError(CommandError):
+    """Abort the G-code command without a duplicate console error line."""
+    pass
+
 # Custom "tuple" class for coordinates - add easy access to x, y, z components
 class Coord(tuple):
     __slots__ = ()
@@ -233,7 +237,8 @@ class GCodeDispatch:
             try:
                 handler(gcmd)
             except self.error as e:
-                self._respond_error(str(e))
+                if not isinstance(e, SilentCommandError):
+                    self._respond_error(str(e))
                 self.printer.send_event("gcode:command_error")
                 if not need_ack:
                     raise

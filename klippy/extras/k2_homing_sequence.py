@@ -4,6 +4,7 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
 import logging
+import gcode
 
 
 class K2Homing:
@@ -27,6 +28,7 @@ class K2Homing:
             "probe_max_temperature", 150., above=0.)
         self.reactor = self.printer.get_reactor()
         self.homing = self.printer.load_object(config, "homing")
+        self.printer.load_object(config, "bed_inspection")
         self.gcode = self.printer.lookup_object("gcode")
         self.gcode.register_command("G28", None)
         self.gcode.register_command("G28", self.cmd_G28)
@@ -37,7 +39,11 @@ class K2Homing:
         zone = self.printer.lookup_object("extended_zone_transform")
         inspection = self.printer.lookup_object("bed_inspection", None)
         if inspection is not None:
-            inspection.require_clear()
+            try:
+                inspection.require_clear()
+            except self.printer.command_error as error:
+                inspection._show_debris_prompt()
+                raise gcode.SilentCommandError(str(error)) from error
         homed = toolhead.get_status(self.reactor.monotonic())["homed_axes"]
         axes = [axis for axis in "yxz"
                 if gcmd.get(axis.upper(), None) is not None]
@@ -69,6 +75,8 @@ class K2Homing:
                 self.homing.request_homing_abort(
                     str(error), keep_z_enabled=bool(
                         inspection is not None and inspection.blocked))
+            if inspection is not None and inspection.blocked:
+                raise gcode.SilentCommandError(str(error)) from error
             raise
         finally:
             if owned and self.homing._session_active:
@@ -116,13 +124,13 @@ class K2Homing:
         if "z" in axes:
             if z_align is not None:
                 z_align.wait_prepare_complete()
+                # Clean in the rear service area while the bed is down.
+                # Leave the head there so the camera sees the full bed.
+                self.gcode.run_script_from_command(
+                    "NOZZLE_CLEAN RETURN=0")
                 scan = (inspection.start_bed_rise()
                         if inspection is not None else None)
                 try:
-                    # Clean in the rear service area while the bed is down.
-                    # Leave the head there so the camera sees the full bed.
-                    self.gcode.run_script_from_command(
-                        "NOZZLE_CLEAN RETURN=0")
                     if inspection is not None:
                         inspection.begin_monitored_rise(scan)
                     try:
