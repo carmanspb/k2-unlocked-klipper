@@ -412,12 +412,13 @@ class ZAlign:
             if not math.isfinite(value) or abs(value) > MAX_TILT_BIAS:
                 raise ValueError("learned bias outside +/-%.1fmm" %
                                  MAX_TILT_BIAS)
-            if value == self._saved_tilt_bias:
-                self._tilt_bias = value
-                return
             configfile = self.printer.lookup_object("configfile")
             pending = configfile.get_status(self.reactor.monotonic())[
                 "save_config_pending_items"]
+            staged_bias = (pending.get("z_align") or {}).get("tilt_bias")
+            if value == self._saved_tilt_bias and staged_bias is None:
+                self._tilt_bias = value
+                return
             other_pending = any(
                 section != "z_align" or any(
                     option != "tilt_bias" for option in (options or {}))
