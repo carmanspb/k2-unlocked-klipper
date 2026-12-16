@@ -1,0 +1,234 @@
+# Camera monitoring for the bottom-referenced bed rise and active prints.
+# Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
+# This file may be distributed under the terms of the GNU GPLv3 license.
+import logging
+
+
+class PrintWatch:
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        self.reactor = self.printer.get_reactor()
+        self.gcode = self.printer.lookup_object("gcode")
+        self.webhooks = self.printer.lookup_object("webhooks")
+        self.active = False
+        self.rising = False
+        self.blocked = False
+        self.reason = None
+        self.print_active = False
+        self.pause_requested = False
+        self.pause_delivered = False
+        self.failed_prompt_active = False
+        self.gcode.register_command(
+            "RETRY_BED_INSPECTION", self.cmd_RETRY_BED_INSPECTION)
+        self.gcode.register_command(
+            "PRINT_WATCH_START", self.cmd_PRINT_WATCH_START)
+        self.gcode.register_command(
+            "PRINT_WATCH_END", self.cmd_PRINT_WATCH_END)
+        for name, callback in (
+            ("debris", self._handle_debris),
+            ("failed", self._handle_failed),
+            ("status", self._handle_status),
+        ):
+            self.webhooks.register_endpoint("print_watch/" + name, callback)
+        for event in ("complete_printing", "cancelled_printing",
+                      "error_printing", "reset"):
+            self.printer.register_event_handler(
+                "print_stats:" + event, self.end_print)
+        self.printer.register_event_handler(
+            "pause_resume:resumed", self._handle_resumed)
+        self.printer.register_event_handler(
+            "pause_resume:cancelled", self._close_failed_prompt)
+
+    def _notify(self, method):
+        try:
+            self.webhooks.call_remote_method("print_watch." + method)
+        except Exception:
+            # Monitoring is optional; its service must not block printer work.
+            logging.debug("print_watch: no listener for %s", method)
+
+    def cmd_PRINT_WATCH_START(self, gcmd):
+        if self.print_active:
+            return
+        stats = self.printer.lookup_object("print_stats", None)
+        if stats is None or stats.state != "printing":
+            return
+        self.print_active = True
+        self.pause_requested = False
+        self.pause_delivered = False
+        self._notify("print_start")
+
+    def cmd_PRINT_WATCH_END(self, gcmd):
+        self.end_print()
+
+    def end_print(self, *_args):
+        self._close_failed_prompt()
+        if not self.print_active:
+            return
+        self.print_active = False
+        self.pause_requested = False
+        self.pause_delivered = False
+        self._notify("print_end")
+
+    def _handle_failed(self, request):
+        stats = self.printer.lookup_object("print_stats", None)
+        pause = self.printer.lookup_object("pause_resume", None)
+        if (self.pause_requested and self.pause_delivered
+                and pause is not None
+                and not pause.pause_command_sent and not pause.is_paused):
+            # The operator resumed; allow a later, separate failure report.
+            self.pause_requested = False
+        if (not self.print_active or self.pause_requested
+                or stats is None or stats.state != "printing"
+                or pause is None or pause.is_paused
+                or pause.pause_command_sent):
+            request.send({"accepted": False})
+            return
+        try:
+            self.pause_requested = True
+            self.pause_delivered = False
+            self.reactor.register_async_callback(self._execute_pause)
+        except Exception:
+            logging.exception("print_watch: unable to request print pause")
+            request.send({"accepted": False})
+            return
+        self.gcode.respond_info("Print watch detected a failed print; pausing")
+        request.send({"accepted": True})
+
+    def _execute_pause(self, _eventtime):
+        try:
+            with self.gcode.get_mutex():
+                pause = self.printer.lookup_object("pause_resume")
+                stats = self.printer.lookup_object("print_stats")
+                if (not self.print_active or pause.is_paused
+                        or pause.pause_command_sent
+                        or stats.state != "printing"):
+                    self.pause_requested = False
+                    return
+                self.gcode.run_script_from_command("PAUSE")
+                self.pause_delivered = True
+                self._show_failed_prompt()
+        except Exception:
+            self.pause_requested = False
+            logging.exception("print_watch: PAUSE failed")
+
+    def _show_failed_prompt(self):
+        if self.failed_prompt_active:
+            return
+        self.failed_prompt_active = True
+        for action in (
+            "prompt_begin Print needs attention",
+            "prompt_text Something appears to have gone wrong with the"
+            " print. Check it before continuing.",
+            "prompt_button Continue print|RESUME|primary",
+            "prompt_button Cancel print|CANCEL_PRINT|error",
+            "prompt_show",
+        ):
+            self.gcode.respond_raw("// action:" + action)
+
+    def _close_failed_prompt(self, *_args):
+        if not self.failed_prompt_active:
+            return
+        self.failed_prompt_active = False
+        self.gcode.respond_raw("// action:prompt_end")
+
+    def _handle_resumed(self):
+        self._close_failed_prompt()
+        self.pause_requested = False
+        self.pause_delivered = False
+
+    def require_clear(self):
+        if self.blocked:
+            raise self.printer.command_error(
+                self.reason or "Bed inspection blocked homing")
+
+    def start_bed_rise(self):
+        self.require_clear()
+        if self.active:
+            raise self.printer.command_error("Bed inspection already active")
+        # The camera needs chamber illumination before the service starts
+        # watching. Leave it on so the user can control it afterward.
+        self.gcode.run_script_from_command("SET_PIN PIN=chamber_led VALUE=1")
+        self.active = True
+        self.rising = False
+        self._notify("bed_rise_start")
+        return True
+
+    def begin_monitored_rise(self, active):
+        if active:
+            self.require_clear()
+            self.rising = True
+
+    def finish_monitored_rise(self, active):
+        if active:
+            self.rising = False
+            self.require_clear()
+
+    def end_bed_rise(self, active):
+        if not active or not self.active:
+            return
+        self.rising = False
+        self.active = False
+        self._notify("bed_rise_end")
+
+    def _handle_debris(self, request):
+        if not self.active:
+            request.send({"accepted": False})
+            return
+        stop_requested = self.rising
+        self._block("Bed debris detected; clear the bed and retry homing")
+        request.send({"accepted": True, "stop_requested": stop_requested})
+
+    def _block(self, reason):
+        if self.blocked:
+            return
+        self.blocked = True
+        self.reason = reason
+        self.rising = False
+        self.gcode.respond_info(reason)
+        homing = self.printer.lookup_object("homing")
+        if homing.active_hmove is not None:
+            homing.request_homing_abort(
+                reason, detail={"source": "bed_inspection"},
+                keep_z_enabled=True)
+        self._show_debris_prompt()
+
+    def _show_debris_prompt(self):
+        # Standard Klipper action commands are forwarded by Moonraker and
+        # displayed as a prompt by Fluidd and Mainsail.
+        for action in (
+            "prompt_begin Bed debris detected",
+            "prompt_text Remove the object from the bed before"
+            " retrying homing.",
+            "prompt_button Retry homing|RETRY_BED_INSPECTION|primary",
+            "prompt_show",
+        ):
+            self.gcode.respond_raw("// action:" + action)
+
+    def _handle_status(self, request):
+        request.send(self.get_status(self.reactor.monotonic()))
+
+    def get_status(self, _eventtime):
+        return {
+            "active": self.active,
+            "rising": self.rising,
+            "blocked": self.blocked,
+            "reason": self.reason,
+            "print_active": self.print_active,
+            "pause_requested": self.pause_requested,
+            "failed_prompt_active": self.failed_prompt_active,
+        }
+
+    def cmd_RETRY_BED_INSPECTION(self, gcmd):
+        if self.active:
+            raise gcmd.error("Wait for bed inspection to end")
+        if not self.blocked:
+            raise gcmd.error("Bed inspection has no blocked homing to retry")
+        self.blocked = False
+        self.reason = None
+        self.gcode.respond_raw("// action:prompt_end")
+        # G28 re-establishes the bottom switch before any upward bed rise.
+        self.gcode.run_script_from_command("G28")
+
+
+def load_config(config):
+    return PrintWatch(config)

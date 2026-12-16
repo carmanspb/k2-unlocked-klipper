@@ -31,6 +31,8 @@ starting Klipper alone does not remove them.
 - [Managed homing](homing.md): motor protection modes, coordinated abort and
   endstop cleanup.
 - [Z alignment](z-alignment.md): bottom alignment and monitored rise.
+- [Print watch](integration-verification.md#print-watch-agent): bed-rise and
+  print monitoring through Moonraker, with homing abort or print pause.
 - [PRTouch](prtouch.md): upstream probe API and existing macro compatibility.
 - [Thermal supervision](thermal-supervision.md): fan and chamber interlocks.
 - [CFS](cfs.md): filament operations, runout and recovery.

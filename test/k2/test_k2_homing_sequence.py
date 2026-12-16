@@ -109,7 +109,7 @@ class K2HomingTest(unittest.TestCase):
         self.probe.stage_contact_approach.assert_not_called()
 
     def test_bottom_reference_starts_before_xy_and_scan_brackets_rise(self):
-        inspection = self.printer.objects["bed_inspection"] = mock.Mock()
+        inspection = self.printer.objects["print_watch"] = mock.Mock()
         inspection.blocked = False
         inspection.start_bed_rise.return_value = True
         self.z_align.start_prepare.side_effect = (
@@ -135,7 +135,7 @@ class K2HomingTest(unittest.TestCase):
             "Z", (None, None, 5.)])
 
     def test_inspection_failure_prevents_rise_and_contact(self):
-        inspection = self.printer.objects["bed_inspection"] = mock.Mock()
+        inspection = self.printer.objects["print_watch"] = mock.Mock()
         inspection.blocked = False
         inspection.start_bed_rise.return_value = True
         inspection.begin_monitored_rise.side_effect = RuntimeError(
