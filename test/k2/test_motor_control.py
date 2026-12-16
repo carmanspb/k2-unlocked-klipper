@@ -205,6 +205,8 @@ class Printer:
             lambda desc, **kw: {"invert": desc.startswith("!")})
         self.objects["mcu"] = mock.Mock()
         self.objects["mcu"].estimated_print_time.side_effect = lambda t: t
+        self.objects["mcu"].lookup_query_command.return_value.send.return_value = {
+            "status": 0}
         self.nozzle = self.objects["mcu nozzle_mcu"] = Nozzle(
             self, self.firmware)
         bus = self.objects["serial_485 serial485"] = mock.Mock()
@@ -446,18 +448,55 @@ class HostTests(unittest.TestCase):
                 else:
                     kin.clear_homing_state.assert_not_called()
 
-    def test_discovery_restores_each_cached_direction(self):
+    def test_discovery_restores_measured_mcu_levels_not_cached_direction(self):
         for levels in ((0, 1, 0, 1), (1, 0, 1, 0)):
             for axis, level in zip(("x", "y", "z", "z1"), levels):
                 self.printer.steppers[axis].get_last_dir_level.return_value = (
-                    level)
-            self.control.pin_manager.set_motor_pin_dir()
-            self.control.pin_manager.set_motor_pin_normal()
+                    1 - level)
+            manager = self.control.pin_manager
+            measured = tuple(
+                (option, levels[("x", "y", "z", "z1").index(
+                    option.split("_")[1])] if option.endswith("_dir") else 0)
+                for option, _level in manager.dir_sequence)
+            with mock.patch.object(manager, "_read_pin_levels",
+                                   return_value=measured):
+                manager.set_motor_pin_dir()
+                self.assertEqual(manager.normal_sequence, measured)
+                manager.set_motor_pin_normal()
             for axis, level in zip(("x", "y", "z", "z1"), levels):
                 option = "motor_%s_dir" % axis
-                manager = self.control.pin_manager
                 written = manager.outputs[option].set_digital.call_args.args[1]
                 self.assertEqual(written, level ^ manager._inverted[option])
+
+    def test_discovery_queries_mcu_pin_levels_before_writing(self):
+        manager = self.control.pin_manager
+        query = self.printer.objects["mcu"].lookup_query_command.return_value
+        query.send.side_effect = [
+            {"status": i % 2} for i in range(len(manager.dir_sequence))]
+        levels = manager._read_pin_levels()
+        self.assertEqual([level for _option, level in levels],
+                         [i % 2 for i in range(len(manager.dir_sequence))])
+        self.assertEqual(query.send.call_count, len(manager.dir_sequence))
+
+    def test_discovery_readback_failure_does_not_write_default_levels(self):
+        manager = self.control.pin_manager
+        query = self.printer.objects["mcu"].lookup_query_command.return_value
+        query.send.side_effect = RuntimeError("GPIO read failed")
+        with self.assertRaisesRegex(RuntimeError, "GPIO read failed"):
+            manager.set_motor_pin_dir()
+        manager.set_motor_pin_normal()
+        for pin in manager.outputs.values():
+            pin.set_digital.assert_not_called()
+
+    def test_discovery_rejects_restore_level_mismatch(self):
+        manager = self.control.pin_manager
+        before = tuple((option, 0) for option, _level in manager.dir_sequence)
+        after = tuple((option, 1) for option, _level in manager.dir_sequence)
+        with mock.patch.object(manager, "_read_pin_levels",
+                               side_effect=[before, after]):
+            manager.set_motor_pin_dir()
+            with self.assertRaisesRegex(RuntimeError, "restore did not match"):
+                manager.set_motor_pin_normal()
 
     def test_discovery_retries_a_late_motor(self):
         original = self.control.axes.poll_serial_addr

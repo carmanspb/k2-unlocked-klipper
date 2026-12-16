@@ -3009,6 +3009,8 @@ class MotorPinManager:
         )
         self.outputs = {}
         self._inverted = {}
+        self._pin_names = {}
+        self._strapped = False
         self._init_outputs()
 
     def _init_outputs(self):
@@ -3031,6 +3033,23 @@ class MotorPinManager:
             pin.setup_start_value(initial, initial)
             self.outputs[option] = pin
             self._inverted[option] = inverted
+            self._pin_names[option] = _shareable_pin_desc(pin_cfg.pin_desc)
+
+    def _read_pin_levels(self):
+        # Both the stepper and this manager can write these shared MCU pins.
+        levels = []
+        for option, _level in self.dir_sequence:
+            pin = self.outputs[option]
+            query = self.mcu.lookup_query_command(
+                "query_gpio_status oid=%c gpio_pin=%c",
+                "gpio_status oid=%c status=%c", oid=pin._oid)
+            level = int(query.send(
+                [pin._oid, self._pin_names[option]])["status"])
+            if level not in (0, 1):
+                raise RuntimeError("invalid MCU GPIO level for %s: %s"
+                                   % (option, level))
+            levels.append((option, level))
+        return tuple(levels)
 
     def _schedule_sequence(self, sequence: Iterable[tuple[str, int]]):
         start = self.mcu.estimated_print_time(self.reactor.monotonic()) + 0.05
@@ -3051,28 +3070,35 @@ class MotorPinManager:
               "deadline=%.6f levels=%s", start, deadline, tuple(sequence))
 
     def set_motor_pin_dir(self):
+        self.normal_sequence = self._read_pin_levels()
         steppers = {
             stepper.get_name(): stepper
             for stepper in self.printer.lookup_object("toolhead")
             .get_kinematics().get_steppers()
         }
-        # Snapshot before changing any shared pins. The MCU retains its DIR
-        # state across disable/reset_step_clock and toggles on direction change.
-        normal = []
-        for option, _level in self.dir_sequence:
-            axis, kind = option.removeprefix("motor_").rsplit("_", 1)
-            level = 0
-            if kind == "dir":
-                level = steppers["stepper_" + axis].get_last_dir_level()
-            normal.append((option, level))
-        self.normal_sequence = tuple(normal)
-        _klog("motor discovery pin strap start: cached restore levels=%s "
-              "strap levels=%s", self.normal_sequence, self.dir_sequence)
+        cached = tuple(
+            (option, steppers["stepper_" + option.split("_")[1]]
+             .get_last_dir_level())
+            for option, _level in self.dir_sequence
+            if option.endswith("_dir"))
+        _klog("motor discovery pin strap start: MCU levels=%s "
+              "cached DIR levels=%s strap levels=%s",
+              self.normal_sequence, cached, self.dir_sequence)
+        self._strapped = True
         return self._schedule_sequence(self.dir_sequence)
 
     def set_motor_pin_normal(self):
+        if not self._strapped:
+            return
         _klog("motor discovery pin restore: levels=%s", self.normal_sequence)
-        return self._schedule_sequence(self.normal_sequence)
+        result = self._schedule_sequence(self.normal_sequence)
+        self._strapped = False
+        restored = self._read_pin_levels()
+        _klog("motor discovery pin restore readback: levels=%s", restored)
+        if restored != self.normal_sequence:
+            raise RuntimeError("motor discovery pin restore did not match "
+                               "the pre-wake MCU levels")
+        return result
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -4005,10 +4031,13 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         passes = 0
         try:
             self.pin_manager.set_motor_pin_dir()
+            # Let the address straps settle before waking the controllers.
+            self.reactor.pause(self.reactor.monotonic() + 0.7)
             with self.transport.priority():
                 while True:
                     passes += 1
                     prepared = self.axes.prepare_serial_bus()
+                    self.reactor.pause(self.reactor.monotonic() + 2.2)
                     for addr in self.axes.serial_target_addrs():
                         key = f"0x{addr:02X}"
                         if key in result:
