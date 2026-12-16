@@ -16,6 +16,7 @@ class PrintWatch:
         self.reason = None
         self.print_active = False
         self.pause_requested = False
+        self.pause_delivered = False
         self.gcode.register_command(
             "RETRY_BED_INSPECTION", self.cmd_RETRY_BED_INSPECTION)
         self.gcode.register_command(
@@ -48,6 +49,7 @@ class PrintWatch:
             return
         self.print_active = True
         self.pause_requested = False
+        self.pause_delivered = False
         self._notify("print_start")
 
     def cmd_PRINT_WATCH_END(self, gcmd):
@@ -58,12 +60,14 @@ class PrintWatch:
             return
         self.print_active = False
         self.pause_requested = False
+        self.pause_delivered = False
         self._notify("print_end")
 
     def _handle_failed(self, request):
         stats = self.printer.lookup_object("print_stats", None)
         pause = self.printer.lookup_object("pause_resume", None)
-        if (self.pause_requested and pause is not None
+        if (self.pause_requested and self.pause_delivered
+                and pause is not None
                 and not pause.pause_command_sent and not pause.is_paused):
             # The operator resumed; allow a later, separate failure report.
             self.pause_requested = False
@@ -74,9 +78,8 @@ class PrintWatch:
             request.send({"accepted": False})
             return
         try:
-            # Gate virtual SD immediately; run the regular PAUSE macro later.
-            pause.send_pause_command()
             self.pause_requested = True
+            self.pause_delivered = False
             self.reactor.register_async_callback(self._execute_pause)
         except Exception:
             logging.exception("print_watch: unable to request print pause")
@@ -88,12 +91,17 @@ class PrintWatch:
     def _execute_pause(self, _eventtime):
         try:
             with self.gcode.get_mutex():
-                if (not self.print_active
-                        or self.printer.lookup_object(
-                            "pause_resume").is_paused):
+                pause = self.printer.lookup_object("pause_resume")
+                stats = self.printer.lookup_object("print_stats")
+                if (not self.print_active or pause.is_paused
+                        or pause.pause_command_sent
+                        or stats.state != "printing"):
+                    self.pause_requested = False
                     return
                 self.gcode.run_script_from_command("PAUSE")
+                self.pause_delivered = True
         except Exception:
+            self.pause_requested = False
             logging.exception("print_watch: PAUSE failed")
 
     def require_clear(self):

@@ -82,8 +82,9 @@ service may ignore print events when failed-print detection is disabled.
 
 For a failed print, the service sends `{}` to
 `POST /printer/print_watch/failed`. Klipper accepts one report only while the
-print window is active and the print is running. It gates virtual SD motion,
-then runs the existing `PAUSE` command through the reactor. An operator can
+print window is active and the print is running. A reactor callback rechecks
+the print state under the G-code mutex, then runs the existing `PAUSE` command.
+That command gates virtual SD motion. An operator can
 resume or cancel normally. A later report can pause again after a resume.
 The bed and print states are available in `printer.objects.print_watch` and
 `/printer/print_watch/status`. Moonraker forwards the agent methods and custom

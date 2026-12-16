@@ -112,15 +112,15 @@ class PrintWatchTests(unittest.TestCase):
             [mock.call('print_watch.print_start'),
              mock.call('print_watch.print_end')])
 
-    def test_failure_gates_sd_and_runs_existing_pause_once(self):
+    def test_failure_queues_existing_pause_once(self):
         self.inspection.cmd_PRINT_WATCH_START(mock.Mock())
         pause = self.printer.objects['pause_resume']
         request = self.request()
         self.inspection._handle_failed(request)
         request.send.assert_called_with({'accepted': True})
-        pause.send_pause_command.assert_called_once_with()
+        pause.send_pause_command.assert_not_called()
         self.inspection._handle_failed(self.request())
-        self.assertEqual(pause.send_pause_command.call_count, 1)
+        self.assertEqual(pause.send_pause_command.call_count, 0)
         self.assertEqual(len(self.printer.reactor.callbacks), 1)
         self.printer.reactor.callbacks.pop()(0.)
         self.printer.objects['gcode'].run_script_from_command\
@@ -141,13 +141,14 @@ class PrintWatchTests(unittest.TestCase):
         self.inspection.cmd_PRINT_WATCH_START(mock.Mock())
         pause = self.printer.objects['pause_resume']
         self.inspection._handle_failed(self.request())
+        self.printer.reactor.callbacks.pop()(0.)
         pause.pause_command_sent = True
         pause.is_paused = True
         self.inspection._handle_failed(self.request())
         pause.pause_command_sent = False
         pause.is_paused = False
         self.inspection._handle_failed(self.request())
-        self.assertEqual(pause.send_pause_command.call_count, 2)
+        self.assertEqual(len(self.printer.reactor.callbacks), 1)
 
     def test_print_error_ends_window_and_cancels_queued_pause(self):
         self.inspection.cmd_PRINT_WATCH_START(mock.Mock())
