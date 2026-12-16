@@ -372,38 +372,7 @@ class PRTouchTests(unittest.TestCase):
             wrapper._multi_sample_probe_z(expected_z=0.)
         self.assertEqual(wrapper._probe_one.call_count, 2)
 
-    def test_precise_home_turns_off_both_fans_after_probe_failure(self):
-        wrapper = self.wrapper
-        toolhead = self.printer.objects['toolhead']
-        model = mock.Mock()
-        model.get_status.return_value = {'speed': .25}
-        side = mock.Mock()
-        side.get_status.return_value = {'speed': .4}
-        self.printer.objects['fan'] = model
-        self.printer.objects['fan_generic auxiliary_fan'] = side
-        with self.assertRaisesRegex(RuntimeError, 'probe failed'):
-            with wrapper._contact_fans(toolhead):
-                raise RuntimeError('probe failed')
-        self.assertEqual([c.args[0] for c in
-                          model.fan.set_speed_from_command.call_args_list],
-                         [1., 0.])
-        self.assertEqual([c.args[0] for c in
-                          side.fan.set_speed_from_command.call_args_list],
-                         [1., 0.])
-
-    def test_precise_home_keeps_fans_on_during_sampling(self):
-        wrapper = self.wrapper
-        model = self.printer.objects['fan'] = mock.Mock()
-        side = self.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
-        with wrapper._contact_fans(self.printer.objects['toolhead']):
-            model.fan.set_speed_from_command.assert_called_once_with(1.)
-            side.fan.set_speed_from_command.assert_called_once_with(1.)
-        for fan in (model.fan, side.fan):
-            self.assertEqual([c.args[0] for c in
-                              fan.set_speed_from_command.call_args_list],
-                             [1., 0.])
-
-    def test_precise_home_approaches_from_mid_travel_before_touch(self):
+    def test_precise_home_approaches_without_blowing(self):
         wrapper = self.wrapper
         toolhead = self.printer.objects['toolhead']
         position = [175., 175., 175., 0.]
@@ -422,13 +391,9 @@ class PRTouchTests(unittest.TestCase):
         side.fan.set_speed_from_command.side_effect = (
             lambda speed: events.append(('side', speed)))
         wrapper.stage_contact_approach(toolhead, 0.)
-        with wrapper._contact_fans(toolhead):
-            events.append(('probe', 1.))
-        self.assertEqual(events, [
-            ('move', 15., 200.), ('model', 1.), ('side', 1.),
-            ('probe', 1.), ('model', 0.), ('side', 0.)])
+        self.assertEqual(events, [('move', 15., 200.)])
 
-    def test_regular_home_and_tilt_share_contact_fan_owner(self):
+    def test_regular_home_and_tilt_do_not_cycle_fans(self):
         wrapper = self.wrapper
         toolhead = self.printer.objects['toolhead']
         position = [175., 175., 175., 0.]
@@ -446,11 +411,9 @@ class PRTouchTests(unittest.TestCase):
         toolhead.manual_move.assert_called_once_with(
             [None, None, 15.], wrapper.home_travel_speed)
         for fan in (model.fan, side.fan):
-            self.assertEqual([c.args[0] for c in
-                              fan.set_speed_from_command.call_args_list],
-                             [1., 0., 1., 0.])
+            fan.set_speed_from_command.assert_not_called()
 
-    def test_probe_failure_turns_off_fans_through_common_move(self):
+    def test_probe_failure_leaves_debris_fans_off(self):
         wrapper = self.wrapper
         model = self.printer.objects['fan'] = mock.Mock()
         side = self.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
@@ -461,6 +424,4 @@ class PRTouchTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'probe stopped'):
             wrapper.probing_move([175., 175., -3.], 5., gcmd)
         for fan in (model.fan, side.fan):
-            self.assertEqual([c.args[0] for c in
-                              fan.set_speed_from_command.call_args_list],
-                             [1., 0.])
+            fan.set_speed_from_command.assert_not_called()
