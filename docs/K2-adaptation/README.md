@@ -26,6 +26,8 @@ starting Klipper alone does not remove them.
 
 - [Motor control](motor-control.md): startup, parameters, faults and upstream
   controller compatibility.
+- [XY homing direction investigation](xy-homing-direction-investigation.md):
+  intermittent wrong motion, trials, and evidence to capture.
 - [Managed homing](homing.md): motor protection modes, coordinated abort and
   endstop cleanup.
 - [Z alignment](z-alignment.md): bottom alignment and monitored rise.

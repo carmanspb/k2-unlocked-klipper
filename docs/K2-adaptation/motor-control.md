@@ -92,6 +92,9 @@ alongside the existing step-direction and motor-protection logs after a
 failure. A conservative stale-stall rejection can block an otherwise valid
 home and needs printer qualification.
 
+See the [XY homing direction investigation](xy-homing-direction-investigation.md)
+for the intermittent wrong-motion history and unproven trials.
+
 ## Validation and remaining qualification
 
 Run `python3 -m unittest discover -s test/k2 -v` in the Klipper environment.
