@@ -113,6 +113,13 @@ class ZAlign:
         self.retry_tolerance = config.getint("retry_tolerance", 10, minval=0)
         self.rise_distance = config.getfloat("rise_distance", 340.0, above=0.0)
         self.rise_speed = config.getfloat("rise_speed", 50.0, above=0.0)
+        self.rise_slow_start_z = config.getfloat(
+            "rise_slow_start_z", 25.0, above=0.0)
+        self.rise_slow_speed = config.getfloat(
+            "rise_slow_speed", self.rise_speed * 0.5, above=0.0)
+        self.blow_bed = config.getboolean("blow_bed", False)
+        self.blow_bed_start_z = config.getfloat(
+            "blow_bed_start_z", 60.0, above=0.0)
         self.temp_rise_max_z_accel = config.getfloat(
             "temp_rise_max_z_accel", TEMP_RISE_MAX_Z_ACCEL, above=0.0
         )
@@ -120,7 +127,9 @@ class ZAlign:
         self.timeout = config.getfloat("timeout", 30.0, above=0.0)
         self.zmax = config.getfloat("zmax", 350.0, above=0.0)
         for name in ("fast_drop_speed", "settle_drop_speed", "mcu_rising_dist",
-                     "rise_distance", "rise_speed", "temp_rise_max_z_accel",
+                     "rise_distance", "rise_speed", "rise_slow_start_z",
+                     "rise_slow_speed", "blow_bed_start_z",
+                     "temp_rise_max_z_accel",
                      "safe_dist", "timeout", "zmax"):
             if not math.isfinite(getattr(self, name)):
                 raise config.error(
@@ -1123,17 +1132,59 @@ class ZAlign:
             pos[2] = reference_z
             self._toolhead.set_position(pos, homing_axes="z")
             self._record_bottom_anchor()
-            target = list(pos)
-            target[2] = target_z
-            hmove = HomingMove(self.printer, endstops, self._toolhead)
-            hmove.homing_move(
-                target, move_speed, triggered=monitored, check_triggered=False
-            )
-            if monitored and getattr(hmove, "triggered_endstops", ()):
-                raise self.printer.command_error(
-                    "Z prep safety stop: Z endstop triggered during fast rise"
-                    " (%s)" % (",".join(hmove.triggered_endstops),)
-                )
+            stage_positions = {target_z}
+            slow_enabled = (monitored and target_z < self.rise_slow_start_z
+                            < reference_z)
+            if slow_enabled:
+                stage_positions.add(self.rise_slow_start_z)
+            blow_start = self.blow_bed_start_z
+            blow_enabled = (monitored and self.blow_bed
+                            and target_z < blow_start < reference_z)
+            if blow_enabled:
+                stage_positions.add(blow_start)
+            stages = [
+                (stage_z,
+                 min(move_speed, self.rise_slow_speed)
+                 if slow_enabled and stage_z < self.rise_slow_start_z
+                 else move_speed)
+                for stage_z in sorted(stage_positions, reverse=True)
+            ]
+            side_fan = None
+            previous_speed = None
+            try:
+                for stage_z, stage_speed in stages:
+                    target = list(pos)
+                    target[2] = stage_z
+                    hmove = HomingMove(self.printer, endstops, self._toolhead)
+                    hmove.homing_move(
+                        target, stage_speed, triggered=monitored,
+                        check_triggered=False)
+                    if monitored and getattr(hmove, "triggered_endstops", ()):
+                        triggered = ",".join(hmove.triggered_endstops)
+                        raise self.printer.command_error(
+                            "Z prep safety stop: Z endstop triggered during"
+                            " rise (%s)" % (triggered,))
+                    if self._homing_session_aborted():
+                        raise self.printer.command_error(
+                            self._get_homing_abort_reason()
+                            or "Z prep blocking rise aborted with the"
+                            " homing session")
+                    pos = target
+                    if blow_enabled and stage_z == blow_start:
+                        fan_obj = self.printer.lookup_object(
+                            "fan_generic auxiliary_fan", None)
+                        if fan_obj is None:
+                            raise self.printer.command_error(
+                                "BLOW_BED requires fan_generic auxiliary_fan")
+                        side_fan = fan_obj.fan
+                        output_speed = side_fan.get_status(
+                            self.reactor.monotonic())["speed"]
+                        previous_speed = min(
+                            1.0, output_speed / side_fan.max_power)
+                        side_fan.set_speed_from_command(1.0)
+            finally:
+                if side_fan is not None:
+                    side_fan.set_speed_from_command(previous_speed)
             if self._homing_session_aborted():
                 raise self.printer.command_error(
                     self._get_homing_abort_reason()
