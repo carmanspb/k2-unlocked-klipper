@@ -211,8 +211,8 @@ class Printer:
         self.objects["pins"].get_pin_resolver.return_value.aliases = {}
         self.objects["mcu"] = mock.Mock()
         self.objects["mcu"].estimated_print_time.side_effect = lambda t: t
-        self.objects["mcu"].lookup_query_command.return_value.send.return_value = {
-            "status": 0}
+        query = self.objects["mcu"].lookup_query_command.return_value
+        query.send.return_value = {"status": 0}
         self.nozzle = self.objects["mcu nozzle_mcu"] = Nozzle(
             self, self.firmware)
         bus = self.objects["serial_485 serial485"] = mock.Mock()
