@@ -95,7 +95,6 @@ class ZAlign:
         self._tilt_bias = config.getfloat("tilt_bias", 0.0,
                                           minval=-MAX_TILT_BIAS,
                                           maxval=MAX_TILT_BIAS)
-        self._saved_tilt_bias = self._tilt_bias
         self.endstop_pin_z = config.getlist("endstop_pin_z", ("PA15", "PA8"))
         if len(self.endstop_pin_z) not in (1, 2):
             raise config.error("z_align requires one or two bottom switches")
@@ -416,8 +415,7 @@ class ZAlign:
             pending = configfile.get_status(self.reactor.monotonic())[
                 "save_config_pending_items"]
             staged_bias = (pending.get("z_align") or {}).get("tilt_bias")
-            if value == self._saved_tilt_bias and staged_bias is None:
-                self._tilt_bias = value
+            if value == self._tilt_bias and staged_bias is None:
                 return
             other_pending = any(
                 section != "z_align" or any(
@@ -430,7 +428,6 @@ class ZAlign:
                       "other calibration is pending")
                 return
             self.gcode.run_script_from_command("SAVE_CONFIG RESTART=0")
-            self._saved_tilt_bias = value
             _klog("learned Z-tilt bias %.6fmm", value)
         except Exception:
             _klog("unable to save learned Z-tilt bias",
