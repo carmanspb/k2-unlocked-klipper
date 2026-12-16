@@ -31,6 +31,9 @@ class BedInspection:
         self.require_clear()
         if self.active:
             raise self.printer.command_error("Bed inspection already active")
+        # The camera needs chamber illumination before the service starts
+        # watching. Leave it on so the user can control it afterward.
+        self.gcode.run_script_from_command("SET_PIN PIN=chamber_led VALUE=1")
         self.active = True
         self.rising = False
         try:

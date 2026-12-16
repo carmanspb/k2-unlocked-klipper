@@ -24,7 +24,14 @@ class BedInspectionTests(unittest.TestCase):
         return request
 
     def test_agent_events_bracket_rise_without_ready_handshake(self):
+        calls = []
+        self.printer.objects["gcode"].run_script_from_command.side_effect = (
+            lambda command: calls.append(command))
+        self.printer.objects["webhooks"].call_remote_method.side_effect = (
+            lambda method: calls.append(method))
         active = self.inspection.start_bed_rise()
+        self.assertEqual(calls[:2], ["SET_PIN PIN=chamber_led VALUE=1",
+                                     "print_watch.bed_rise_start"])
         self.inspection.begin_monitored_rise(active)
         self.assertTrue(self.inspection.rising)
         self.inspection.finish_monitored_rise(active)
