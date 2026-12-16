@@ -8,6 +8,7 @@ from unittest import mock
 from test_managed_homing import EventPrinter
 from test_thermal_supervision import config_for
 from extras.print_watch import load_config
+from extras.pause_resume import PauseResume
 
 
 class PrintWatchTests(unittest.TestCase):
@@ -125,6 +126,15 @@ class PrintWatchTests(unittest.TestCase):
         self.printer.reactor.callbacks.pop()(0.)
         self.printer.objects['gcode'].run_script_from_command\
             .assert_called_with('PAUSE')
+        self.assertEqual(
+            [call.args[0] for call in
+             self.printer.objects['gcode'].respond_raw.call_args_list],
+            ['// action:prompt_begin Print needs attention',
+             ('// action:prompt_text Something appears to have gone wrong'
+              ' with the print. Check it before continuing.'),
+             '// action:prompt_button Continue print|RESUME|primary',
+             '// action:prompt_button Cancel print|CANCEL_PRINT|error',
+             '// action:prompt_show'])
 
     def test_failure_ignored_outside_print_or_after_cancel(self):
         request = self.request()
@@ -185,6 +195,27 @@ class PrintWatchTests(unittest.TestCase):
         gcode.get_mutex.return_value = EndPrintOnLock()
         self.printer.reactor.callbacks.pop()(0.)
         gcode.run_script_from_command.assert_not_called()
+
+    def test_resume_and_cancel_close_failed_print_prompt(self):
+        pause = PauseResume(config_for(self.printer, 'pause_resume', {}))
+        self.printer.objects['pause_resume'] = pause
+        self.inspection.cmd_PRINT_WATCH_START(mock.Mock())
+        self.inspection._handle_failed(self.request())
+        self.printer.reactor.callbacks.pop()(0.)
+        self.assertTrue(self.inspection.failed_prompt_active)
+        pause.is_paused = True
+        pause.pause_command_sent = True
+        command = mock.Mock()
+        command.get_float.return_value = 50.
+        pause.cmd_RESUME(command)
+        self.assertFalse(self.inspection.failed_prompt_active)
+        self.assertFalse(self.inspection.pause_requested)
+        self.printer.objects['gcode'].respond_raw.assert_any_call(
+            '// action:prompt_end')
+
+        self.inspection._show_failed_prompt()
+        pause.cmd_CANCEL_PRINT(command)
+        self.assertFalse(self.inspection.failed_prompt_active)
 
 
 if __name__ == '__main__':

@@ -85,6 +85,7 @@ class PauseResume:
             % (velocity))
         self.send_resume_command()
         self.is_paused = False
+        self.printer.send_event("pause_resume:resumed")
     cmd_CLEAR_PAUSE_help = (
         "Clears the current paused state without resuming the print")
     def cmd_CLEAR_PAUSE(self, gcmd):
@@ -96,6 +97,7 @@ class PauseResume:
         else:
             gcmd.respond_info("action:cancel")
         self.cmd_CLEAR_PAUSE(gcmd)
+        self.printer.send_event("pause_resume:cancelled")
 
 def load_config(config):
     return PauseResume(config)

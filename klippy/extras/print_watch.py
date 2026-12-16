@@ -17,6 +17,7 @@ class PrintWatch:
         self.print_active = False
         self.pause_requested = False
         self.pause_delivered = False
+        self.failed_prompt_active = False
         self.gcode.register_command(
             "RETRY_BED_INSPECTION", self.cmd_RETRY_BED_INSPECTION)
         self.gcode.register_command(
@@ -33,6 +34,10 @@ class PrintWatch:
                       "error_printing", "reset"):
             self.printer.register_event_handler(
                 "print_stats:" + event, self.end_print)
+        self.printer.register_event_handler(
+            "pause_resume:resumed", self._handle_resumed)
+        self.printer.register_event_handler(
+            "pause_resume:cancelled", self._close_failed_prompt)
 
     def _notify(self, method):
         try:
@@ -56,6 +61,7 @@ class PrintWatch:
         self.end_print()
 
     def end_print(self, *_args):
+        self._close_failed_prompt()
         if not self.print_active:
             return
         self.print_active = False
@@ -100,9 +106,35 @@ class PrintWatch:
                     return
                 self.gcode.run_script_from_command("PAUSE")
                 self.pause_delivered = True
+                self._show_failed_prompt()
         except Exception:
             self.pause_requested = False
             logging.exception("print_watch: PAUSE failed")
+
+    def _show_failed_prompt(self):
+        if self.failed_prompt_active:
+            return
+        self.failed_prompt_active = True
+        for action in (
+            "prompt_begin Print needs attention",
+            "prompt_text Something appears to have gone wrong with the"
+            " print. Check it before continuing.",
+            "prompt_button Continue print|RESUME|primary",
+            "prompt_button Cancel print|CANCEL_PRINT|error",
+            "prompt_show",
+        ):
+            self.gcode.respond_raw("// action:" + action)
+
+    def _close_failed_prompt(self, *_args):
+        if not self.failed_prompt_active:
+            return
+        self.failed_prompt_active = False
+        self.gcode.respond_raw("// action:prompt_end")
+
+    def _handle_resumed(self):
+        self._close_failed_prompt()
+        self.pause_requested = False
+        self.pause_delivered = False
 
     def require_clear(self):
         if self.blocked:
@@ -183,6 +215,7 @@ class PrintWatch:
             "reason": self.reason,
             "print_active": self.print_active,
             "pause_requested": self.pause_requested,
+            "failed_prompt_active": self.failed_prompt_active,
         }
 
     def cmd_RETRY_BED_INSPECTION(self, gcmd):

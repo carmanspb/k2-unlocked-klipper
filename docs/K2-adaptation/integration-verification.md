@@ -85,7 +85,11 @@ For a failed print, the service sends `{}` to
 print window is active and the print is running. A reactor callback rechecks
 the print state under the G-code mutex, then runs the existing `PAUSE` command.
 That command gates virtual SD motion. An operator can
-resume or cancel normally. A later report can pause again after a resume.
+resume or cancel normally. After the pause, Klipper sends a standard Moonraker
+action prompt: "Something appears to have gone wrong with the print. Check it
+before continuing." The buttons run `RESUME` or `CANCEL_PRINT`; Klipper closes
+the prompt on resume, cancel, or print end. A later report can pause again
+after a resume.
 The bed and print states are available in `printer.objects.print_watch` and
 `/printer/print_watch/status`. Moonraker forwards the agent methods and custom
 Klipper webhooks without a Moonraker code change.
