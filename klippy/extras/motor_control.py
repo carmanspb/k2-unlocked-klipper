@@ -3025,9 +3025,9 @@ class MotorPinManager:
             )
             pin = self.ppins.setup_pin("digital_out", pin_cfg.pin_desc)
             # Klipper writes logical values; undo the [stepper_*] pin's "!".
-            inverted = self.ppins.parse_pin(pin_cfg.pin_desc, can_invert=True)[
-                "invert"
-            ]
+            pin_params = self.ppins.parse_pin(
+                pin_cfg.pin_desc, can_invert=True)
+            inverted = pin_params["invert"]
             # Start at physical zero, then apply the address straps only
             # during discovery. This matches the motor wake pin lifecycle.
             initial = inverted
@@ -3035,7 +3035,8 @@ class MotorPinManager:
             pin.setup_start_value(initial, initial)
             self.outputs[option] = pin
             self._inverted[option] = inverted
-            self._pin_names[option] = _shareable_pin_desc(pin_cfg.pin_desc)
+            self._pin_names[option] = (
+                pin_params["chip_name"], pin_params["pin"])
 
     def _read_pin_levels(self, options=None):
         # Both the stepper and this manager can write these shared MCU pins.
@@ -3044,11 +3045,14 @@ class MotorPinManager:
             if options is not None and option not in options:
                 continue
             pin = self.outputs[option]
-            query = self.mcu.lookup_query_command(
+            chip_name, pin_name = self._pin_names[option]
+            resolver = self.ppins.get_pin_resolver(chip_name)
+            pin_name = resolver.aliases.get(pin_name, pin_name)
+            query = pin.get_mcu().lookup_query_command(
                 "query_gpio_status oid=%c gpio_pin=%c",
                 "gpio_status oid=%c status=%c", oid=pin._oid)
             level = int(query.send(
-                [pin._oid, self._pin_names[option]])["status"])
+                [pin._oid, pin_name])["status"])
             if level not in (0, 1):
                 raise RuntimeError("invalid MCU GPIO level for %s: %s"
                                    % (option, level))

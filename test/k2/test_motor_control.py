@@ -200,9 +200,15 @@ class Printer:
         self.objects["stepper_enable"].get_status.return_value = {
             "steppers": {"stepper_x": False, "extruder": False}}
         self.objects["pins"] = mock.Mock()
-        self.objects["pins"].setup_pin.side_effect = lambda *a: mock.Mock()
+        self.objects["pins"].setup_pin.side_effect = (
+            lambda *a: mock.Mock(get_mcu=lambda: self.objects["mcu"]))
         self.objects["pins"].parse_pin.side_effect = (
-            lambda desc, **kw: {"invert": desc.startswith("!")})
+            lambda desc, **kw: {
+                "invert": desc.startswith("!"),
+                "chip_name": desc.lstrip("!").split(":")[0]
+                if ":" in desc else "mcu",
+                "pin": desc.lstrip("!").split(":")[-1]})
+        self.objects["pins"].get_pin_resolver.return_value.aliases = {}
         self.objects["mcu"] = mock.Mock()
         self.objects["mcu"].estimated_print_time.side_effect = lambda t: t
         self.objects["mcu"].lookup_query_command.return_value.send.return_value = {
@@ -493,6 +499,27 @@ class HostTests(unittest.TestCase):
         self.assertEqual([level for _option, level in levels],
                          [i % 2 for i in range(len(manager.dir_sequence))])
         self.assertEqual(query.send.call_count, len(manager.dir_sequence))
+
+    def test_discovery_queries_resolved_alias_without_chip_prefix(self):
+        manager = self.control.pin_manager
+        manager._pin_names["motor_x_dir"] = ("mcu", "X_DIR_ALIAS")
+        self.printer.objects["pins"].get_pin_resolver.return_value.aliases = {
+            "X_DIR_ALIAS": "PB7"}
+        manager._read_pin_levels(("motor_x_dir",))
+        query = self.printer.objects["mcu"].lookup_query_command.return_value
+        query.send.assert_called_once_with(
+            [manager.outputs["motor_x_dir"]._oid, "PB7"])
+
+    def test_discovery_queries_explicit_main_mcu_pin(self):
+        self.control.config_model.pins["motor_x_dir"] = motor.MotorPinConfig(
+            raw="!mcu:PB7", pin_desc="!mcu:PB7")
+        manager = motor.MotorPinManager(
+            self.printer, self.control.config_model)
+        self.assertEqual(manager._pin_names["motor_x_dir"], ("mcu", "PB7"))
+        manager._read_pin_levels(("motor_x_dir",))
+        query = self.printer.objects["mcu"].lookup_query_command.return_value
+        query.send.assert_called_once_with(
+            [manager.outputs["motor_x_dir"]._oid, "PB7"])
 
     def test_discovery_readback_failure_does_not_write_default_levels(self):
         manager = self.control.pin_manager
