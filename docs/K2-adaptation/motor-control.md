@@ -105,9 +105,13 @@ for this port. Qualify the exact Plus model/board, MCU command dictionaries,
 motor firmware, address straps, pin polarity and fault latency on hardware.
 Do not treat `motor_ready` as proof of model-wide hardware compatibility.
 
-Address discovery reads the MCU's physical STEP and DIR pin levels before
-strapping, then restores those measured levels after motor wake. It also logs
-the step compressor's tracked DIR levels for comparison. Discovery requires
+Shared STEP and DIR outputs start at physical zero. Address discovery reads
+the MCU's physical pin levels before strapping, then restores those measured
+levels after motor wake. It also logs the step compressor's tracked DIR levels
+for comparison. Discovery requires
 completed motion before reading the pins. The address straps remain held for
 0.7 seconds before the wake broadcast; each wake broadcast settles for 2.2
 seconds before controller queries.
+Each XY homing contact logs MCU pin levels and the host's cached DIR levels
+before the move, then logs them again with the queued direction commands and
+step counts at move completion. These snapshots do not measure motor rotation.

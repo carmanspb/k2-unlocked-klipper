@@ -3028,17 +3028,21 @@ class MotorPinManager:
             inverted = self.ppins.parse_pin(pin_cfg.pin_desc, can_invert=True)[
                 "invert"
             ]
-            initial = start_level ^ inverted
+            # Start at physical zero, then apply the address straps only
+            # during discovery. This matches the motor wake pin lifecycle.
+            initial = inverted
             pin.setup_max_duration(0.0)
             pin.setup_start_value(initial, initial)
             self.outputs[option] = pin
             self._inverted[option] = inverted
             self._pin_names[option] = _shareable_pin_desc(pin_cfg.pin_desc)
 
-    def _read_pin_levels(self):
+    def _read_pin_levels(self, options=None):
         # Both the stepper and this manager can write these shared MCU pins.
         levels = []
         for option, _level in self.dir_sequence:
+            if options is not None and option not in options:
+                continue
             pin = self.outputs[option]
             query = self.mcu.lookup_query_command(
                 "query_gpio_status oid=%c gpio_pin=%c",
@@ -4010,6 +4014,11 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                         or not state["driver_enabled"]):
                     raise RuntimeError(
                         "%s driver did not enable at startup" % axis)
+            try:
+                _klog("startup XY pin snapshot: %s", self._xy_pin_snapshot())
+            except Exception:
+                _klog("startup XY pin snapshot failed",
+                      level=logging.exception)
         except Exception:
             # The next attempt begins with serial discovery, which requires
             # disabled motors. Keep a transient query failure retryable.
@@ -4754,6 +4763,22 @@ class MotorControl(MotorControlDebugSurfaceMixin):
     def _set_homing_move_active(self, active: bool):
         self.is_homing = bool(active)
 
+    def _xy_pin_snapshot(self, steppers=None):
+        if steppers is None:
+            toolhead = self.printer.lookup_object("toolhead")
+            steppers = {s.get_name(): s for s in
+                        toolhead.get_kinematics().get_steppers()
+                        if s.get_name() in ("stepper_x", "stepper_y")}
+        options = ("motor_x_dir", "motor_x_step",
+                   "motor_y_dir", "motor_y_step")
+        try:
+            mcu_pins = dict(self.pin_manager._read_pin_levels(options))
+        except Exception as exc:
+            mcu_pins = {"query_error": str(exc)}
+        cached = {name: stepper.get_last_dir_level()
+                  for name, stepper in steppers.items()}
+        return {"mcu_pins": mcu_pins, "cached_dir_levels": cached}
+
     def _log_xy_homing_move(self, phase, hmove):
         if hmove is None:
             return
@@ -4766,8 +4791,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             steppers = {s.get_name(): s for s in
                         toolhead.get_kinematics().get_steppers()
                         if s.get_name() in ("stepper_x", "stepper_y")}
-            directions = {name: s.get_last_dir_level()
-                          for name, s in steppers.items()}
+            pin_snapshot = self._xy_pin_snapshot(steppers)
             enabled = self.printer.lookup_object("stepper_enable").get_status(
                 self.reactor.monotonic())["steppers"]
             driver_states = {}
@@ -4795,11 +4819,13 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                      for sp in hmove.stepper_positions
                      if sp.stepper_name in steppers}
             _klog("xy homing move %s endstops=%s enabled=%s "
-                  "cached_dir_levels=%s steps(start,halt,trigger)=%s "
+                  "mcu_pins=%s cached_dir_levels=%s "
+                  "steps(start,halt,trigger)=%s "
                   "triggered=%s driver_states=%s sent_directions=%s",
                   phase, axes,
                   {name: enabled.get(name) for name in steppers},
-                  directions, steps,
+                  pin_snapshot["mcu_pins"],
+                  pin_snapshot["cached_dir_levels"], steps,
                   getattr(hmove, "triggered_endstops", None),
                   driver_states, sent_directions)
         except Exception:

@@ -468,6 +468,22 @@ class HostTests(unittest.TestCase):
                 written = manager.outputs[option].set_digital.call_args.args[1]
                 self.assertEqual(written, level ^ manager._inverted[option])
 
+    def test_discovery_outputs_start_at_physical_zero(self):
+        manager = self.control.pin_manager
+        for option, _level in manager.dir_sequence:
+            pin = manager.outputs[option]
+            pin.setup_start_value.assert_called_once_with(
+                manager._inverted[option], manager._inverted[option])
+
+    def test_startup_logs_xy_mcu_and_cached_pin_state(self):
+        self.start()
+        with self.assertLogs(level="INFO") as captured:
+            self.control._startup_prepare_xy_drivers()
+        self.assertTrue(any("startup XY pin snapshot:" in line and
+                            "'mcu_pins':" in line and
+                            "'cached_dir_levels':" in line
+                            for line in captured.output))
+
     def test_discovery_queries_mcu_pin_levels_before_writing(self):
         manager = self.control.pin_manager
         query = self.printer.objects["mcu"].lookup_query_command.return_value
@@ -556,7 +572,12 @@ class HostTests(unittest.TestCase):
                 self.control._handle_homing_move_begin(hmove)
                 self.control._handle_homing_move_end(hmove)
         self.assertEqual(self.control._homing_move_depth, 0)
+        self.assertTrue(any("xy homing move begin" in line and
+                            "mcu_pins={'motor_y_dir': 0" in line
+                            for line in captured.output))
         self.assertIn("steps(start,halt,trigger)={'stepper_x': (0, 100, 98)}",
+                      captured.output[-1])
+        self.assertIn("mcu_pins={'motor_y_dir': 0",
                       captured.output[-1])
         self.assertIn("'driver_enabled': True", captured.output[-1])
         self.assertIn("set_next_step_dir oid=2 dir=1",
