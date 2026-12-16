@@ -4791,7 +4791,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             steppers = {s.get_name(): s for s in
                         toolhead.get_kinematics().get_steppers()
                         if s.get_name() in ("stepper_x", "stepper_y")}
-            pin_snapshot = self._xy_pin_snapshot(steppers)
+            directions = {name: s.get_last_dir_level()
+                          for name, s in steppers.items()}
             enabled = self.printer.lookup_object("stepper_enable").get_status(
                 self.reactor.monotonic())["steppers"]
             driver_states = {}
@@ -4799,9 +4800,10 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             if phase == "end":
                 try:
                     serial = self.printer.lookup_object("mcu")._serial
-                    sent_directions = [line for line in
-                                       serial.dump_debug().splitlines()
-                                       if "set_next_step_dir" in line][-16:]
+                    sent_directions = [
+                        (int(oid), int(level)) for oid, level in
+                        re.findall(r"set_next_step_dir oid=(\d+) dir=(\d+)",
+                                   serial.dump_debug())][-8:]
                 except Exception as exc:
                     sent_directions = ["send history unavailable: %s" % exc]
                 for axis in ("x", "y"):
@@ -4819,13 +4821,12 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                      for sp in hmove.stepper_positions
                      if sp.stepper_name in steppers}
             _klog("xy homing move %s endstops=%s enabled=%s "
-                  "mcu_pins=%s cached_dir_levels=%s "
+                  "cached_dir_levels=%s "
                   "steps(start,halt,trigger)=%s "
                   "triggered=%s driver_states=%s sent_directions=%s",
                   phase, axes,
                   {name: enabled.get(name) for name in steppers},
-                  pin_snapshot["mcu_pins"],
-                  pin_snapshot["cached_dir_levels"], steps,
+                  directions, steps,
                   getattr(hmove, "triggered_endstops", None),
                   driver_states, sent_directions)
         except Exception:
@@ -4917,6 +4918,13 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                 raise self.printer.command_error(
                     "%s motor still stalled before %s homing pass %d"
                     % (name.upper(), axis.upper(), pass_number))
+        if pass_number == 1:
+            try:
+                _klog("xy homing pin snapshot axis=%s pass=1: %s",
+                      axis, self._xy_pin_snapshot())
+            except Exception:
+                _klog("xy homing pin snapshot failed axis=%s pass=1",
+                      axis, level=logging.exception)
         self._xy_home_pass[axis] = pass_number
 
     def _handle_homing_move_begin(self, _hmove):

@@ -572,16 +572,13 @@ class HostTests(unittest.TestCase):
                 self.control._handle_homing_move_begin(hmove)
                 self.control._handle_homing_move_end(hmove)
         self.assertEqual(self.control._homing_move_depth, 0)
-        self.assertTrue(any("xy homing move begin" in line and
-                            "mcu_pins={'motor_y_dir': 0" in line
+        self.assertTrue(any("xy homing pin snapshot axis=y pass=1" in line
+                            and "'mcu_pins':" in line
                             for line in captured.output))
         self.assertIn("steps(start,halt,trigger)={'stepper_x': (0, 100, 98)}",
                       captured.output[-1])
-        self.assertIn("mcu_pins={'motor_y_dir': 0",
-                      captured.output[-1])
         self.assertIn("'driver_enabled': True", captured.output[-1])
-        self.assertIn("set_next_step_dir oid=2 dir=1",
-                      captured.output[-1])
+        self.assertIn("sent_directions=[(2, 1)]", captured.output[-1])
         self.assertNotIn("queue_step", captured.output[-1])
 
     def test_xy_homing_driver_query_failure_blocks_move(self):

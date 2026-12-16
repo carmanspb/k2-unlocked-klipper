@@ -15,6 +15,9 @@ class XYHomingGuardTest(unittest.TestCase):
         self.control._xy_home_pass = {}
         self.control._set_homing_move_active = mock.Mock()
         self.control._log_xy_homing_move = mock.Mock()
+        self.control._xy_pin_snapshot = mock.Mock(return_value={
+            "mcu_pins": {"motor_x_dir": 0, "motor_y_dir": 0},
+            "cached_dir_levels": {"stepper_x": 0, "stepper_y": 0}})
         self.control.reactor = mock.Mock()
         self.control.reactor.monotonic.return_value = 1.0
         self.enabled = {"stepper_x": True, "stepper_y": True}
@@ -86,6 +89,7 @@ class XYHomingGuardTest(unittest.TestCase):
             motor_control.FRAME_STATUS_STALL)
         self.control._handle_homing_move_begin(self.move("y"))
         self.assertEqual(self.control._xy_home_pass["y"], 2)
+        self.control._xy_pin_snapshot.assert_called_once_with()
 
     def test_y_stall_allowed_before_first_x_contact(self):
         self.protection["y"]["frame_status"] = (
