@@ -198,8 +198,9 @@ class Printer:
             self.steppers["x"], self.steppers["y"]]
         self.objects["toolhead"].get_kinematics().rails = [
             mock.Mock(), mock.Mock(), mock.Mock()]
-        self.objects["toolhead"].get_kinematics().rails[1].get_endstops.return_value = [
-            (self.xy_endstop, "stepper_y")]
+        self.objects["toolhead"].get_kinematics().rails[
+            1].get_endstops.return_value = [
+                (self.xy_endstop, "stepper_y")]
         self.objects["stepper_enable"] = mock.Mock()
         self.objects["stepper_enable"].set_motors_enable.side_effect = (
             lambda names, enabled: setattr(
@@ -373,8 +374,9 @@ class HostTests(unittest.TestCase):
         self.control.auto_retry = False
         self.control._handle_serial485_ready()
         for _ in range(20):
-            if self.control._startup_handler(
-                    self.printer.reactor.monotonic()) == self.printer.reactor.NEVER:
+            if (self.control._startup_handler(
+                    self.printer.reactor.monotonic())
+                    == self.printer.reactor.NEVER):
                 break
         self.assertFalse(self.control.is_ready)
         self.printer.xy_endstop.reset_steppers.assert_not_called()
@@ -386,8 +388,9 @@ class HostTests(unittest.TestCase):
             "cached_dir_levels": {"stepper_x": 0, "stepper_y": 0}})
         self.control._handle_serial485_ready()
         for _ in range(20):
-            if self.control._startup_handler(
-                    self.printer.reactor.monotonic()) == self.printer.reactor.NEVER:
+            if (self.control._startup_handler(
+                    self.printer.reactor.monotonic())
+                    == self.printer.reactor.NEVER):
                 break
         self.assertFalse(self.control.is_ready)
         self.assertIn("direction pins did not reset",
@@ -894,7 +897,8 @@ class StepperDirectionResetTests(unittest.TestCase):
     def test_endstop_rejects_failed_stepper_reset(self):
         endstop = mcu.MCU_endstop.__new__(mcu.MCU_endstop)
         endstop._dispatch = mock.Mock()
-        endstop._dispatch.stop.return_value = mcu.MCU_trsync.REASON_COMMS_TIMEOUT
+        endstop._dispatch.stop.return_value = (
+            mcu.MCU_trsync.REASON_COMMS_TIMEOUT)
         with self.assertRaisesRegex(mcu.error, "Unable to reset"):
             endstop.reset_steppers(123.0)
 
