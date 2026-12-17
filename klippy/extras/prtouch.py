@@ -218,7 +218,7 @@ class PRTouchEndstopWrapper:
         # A bottom switch or an earlier home supplies only a coarse Z frame.
         # Reject grossly misplaced contacts; this is not a Z calibration.
         self.home_contact_max_deviation = config.getfloat(
-            "home_contact_max_deviation", 3.0, above=0.0
+            "home_contact_max_deviation", 1.5, above=0.0
         )
         self.home_travel_speed = config.getfloat(
             "home_travel_speed", 200.0, above=0.0
