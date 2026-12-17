@@ -111,15 +111,27 @@ class PRTouchTests(unittest.TestCase):
             side_effect=lambda: events.append('query') or False)
         wrapper._check_operation = mock.Mock()
         original_pause = wrapper.reactor.pause
+        delays = []
 
         def pause(deadline):
             events.append('pause')
+            delays.append(deadline - wrapper.reactor.monotonic())
             return original_pause(deadline)
 
         wrapper.reactor.pause = pause
         wrapper._arm()
         self.assertTrue(wrapper._armed)
         self.assertEqual(events, ['pause', 'step', 'pres', 'pause', 'query'])
+        self.assertAlmostEqual(delays[-1], 0.134375)
+
+    def test_swap_query_uses_current_mcu_time(self):
+        wrapper = self.wrapper
+        wrapper.mcu_endstop.query_endstop.return_value = 0
+        wrapper._query_swap_triggered()
+        wrapper.step_mcu.estimated_print_time.assert_called_once_with(
+            wrapper.reactor.monotonic())
+        wrapper.mcu_endstop.query_endstop.assert_called_once_with(
+            wrapper.step_mcu.estimated_print_time.return_value)
 
     def test_arm_rejects_swap_still_asserted_after_settling(self):
         wrapper = self.wrapper

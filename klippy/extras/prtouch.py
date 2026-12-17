@@ -563,8 +563,10 @@ class PRTouchEndstopWrapper:
         }
 
     def _query_swap_triggered(self):
-        toolhead = self.printer.lookup_object("toolhead")
-        print_time = toolhead.get_last_move_time()
+        # Query at the main MCU's current time. The last planned toolhead
+        # move can be older than pressure arming while motion is idle.
+        print_time = self.step_mcu.estimated_print_time(
+            self.reactor.monotonic())
         return bool(self.mcu_endstop.query_endstop(print_time))
 
     def _wait_for_swap_release(self):
@@ -663,13 +665,15 @@ class PRTouchEndstopWrapper:
                 0x40,
             )
             self._check_operation()
-            # The firmware's swap line may still reflect the just-finished
-            # contact while pressure acquisition settles after rearming.
-            # Wait before checking, but never start probe motion until the
-            # swap line has been verified idle.
-            if self.pres_arm_settle:
+            # The pressure MCU suppresses contact detection for lmt_dead
+            # acquisition samples. Wait through that window before checking
+            # the swap line or allowing Klipper to start probe motion.
+            arm_settle = max(
+                self.pres_arm_settle,
+                (lmt_dead + 8) * self.pres_acq_tkms / 1000.0)
+            if arm_settle:
                 self.reactor.pause(
-                    self.reactor.monotonic() + self.pres_arm_settle)
+                    self.reactor.monotonic() + arm_settle)
             self._check_operation()
             if self._query_swap_triggered():
                 raise self.printer.command_error(
