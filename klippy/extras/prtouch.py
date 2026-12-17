@@ -76,7 +76,7 @@ class _ProbeFanCap:
         try:
             for name, fan in self.printer.lookup_objects("heater_fan"):
                 if not any(heater.startswith("extruder")
-                           for heater in getattr(fan, "heater_names", ())):
+                           for heater in fan.heater_names):
                     continue
                 if fan.fan_speed <= self.limit:
                     continue

@@ -155,9 +155,8 @@ class PRTouchTests(unittest.TestCase):
         reactor.monotonic.return_value = 10.0
         fan = mock.Mock(heater_names=['extruder'], fan_speed=1.0,
                         last_speed=1.0)
-        chamber = mock.Mock(spec=['fan_speed', 'last_speed'])
-        chamber.fan_speed = 1.0
-        chamber.last_speed = 1.0
+        chamber = mock.Mock(heater_names=['chamber_heater'], fan_speed=1.0,
+                            last_speed=1.0)
         printer = mock.Mock()
         printer.lookup_objects.return_value = [
             ('heater_fan heatbreak_fan', fan),
