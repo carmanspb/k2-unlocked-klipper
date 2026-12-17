@@ -20,6 +20,7 @@ class PRTouchTests(unittest.TestCase):
 
     def build(self, primary=False):
         self.printer = printer = EventPrinter()
+        printer.objects["pause_resume"].is_paused = False
         printer.config_error = RuntimeError
         parser = configparser.RawConfigParser()
         parser.read_dict({
@@ -303,6 +304,15 @@ class PRTouchTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'Home XYZ'):
             self.wrapper.cmd_HOME_Z_PRECISE(command)
         self.printer.gcode.run_script_from_command.assert_not_called()
+
+    def test_precise_home_refuses_pause_before_cleaning(self):
+        self.printer.objects["pause_resume"].is_paused = True
+        command = mock.Mock()
+        command.error.side_effect = lambda message: RuntimeError(message)
+        with self.assertRaisesRegex(RuntimeError, "paused"):
+            self.wrapper.cmd_HOME_Z_PRECISE(command)
+        self.wrapper.gcode.run_script_from_command.assert_not_called()
+        self.printer.objects["toolhead"].manual_move.assert_not_called()
 
     def test_precise_home_rejects_hot_nozzle_before_motion(self):
         self.printer.objects['k2_homing_sequence'] = mock.Mock(

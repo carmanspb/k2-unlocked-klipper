@@ -15,6 +15,7 @@ from extras.k2_homing_sequence import load_config
 class K2HomingTest(unittest.TestCase):
     def setUp(self):
         self.printer = printer = EventPrinter()
+        printer.objects["pause_resume"].is_paused = False
         self.homed = ""
         self.moves = []
         self.toolhead = printer.objects["toolhead"] = mock.Mock()
@@ -170,6 +171,25 @@ class K2HomingTest(unittest.TestCase):
         self.assertEqual(self.moves, [
             "Y", (None, 4., None), "X", (340., None, None),
             (175., 175., None)])
+
+    def test_pause_blocks_explicit_and_implicit_z_before_motion(self):
+        self.printer.objects["pause_resume"].is_paused = True
+        for homed, axes in (("xyz", "Z"), ("xyz", "XYZ"), ("xy", ""), ("", "")):
+            with self.subTest(homed=homed, axes=axes):
+                self.homed = homed
+                with self.assertRaisesRegex(RuntimeError, "paused"):
+                    self.home(axes)
+                self.assertEqual(self.moves, [])
+                self.z_align.start_prepare.assert_not_called()
+
+    def test_pause_allows_noop_home_and_xy_only(self):
+        self.printer.objects["pause_resume"].is_paused = True
+        self.homed = "xyz"
+        self.home()
+        self.assertEqual(self.moves, [])
+        self.home("XY")
+        self.assertIn("X", self.moves)
+        self.assertNotIn("Z", self.moves)
 
     def test_wipe_precedes_contact_home_with_known_z(self):
         self.homed = "xyz"
