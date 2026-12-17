@@ -14,6 +14,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "klippy"))
 from configfile import ConfigWrapper
+import mcu
 from extras import motor_control as motor
 from extras import serial_485
 
@@ -192,6 +193,13 @@ class Printer:
             self.steppers[axis] = stepper
         self.objects["toolhead"].get_kinematics().get_steppers.return_value = (
             list(self.steppers.values()))
+        self.xy_endstop = mock.Mock()
+        self.xy_endstop.get_steppers.return_value = [
+            self.steppers["x"], self.steppers["y"]]
+        self.objects["toolhead"].get_kinematics().rails = [
+            mock.Mock(), mock.Mock(), mock.Mock()]
+        self.objects["toolhead"].get_kinematics().rails[1].get_endstops.return_value = [
+            (self.xy_endstop, "stepper_y")]
         self.objects["stepper_enable"] = mock.Mock()
         self.objects["stepper_enable"].set_motors_enable.side_effect = (
             lambda names, enabled: setattr(
@@ -352,10 +360,38 @@ class HostTests(unittest.TestCase):
         enable.set_motors_enable.assert_called_once_with(
             ["stepper_x", "stepper_y"], True)
         toolhead.dwell.assert_called_once_with(0.250)
-        toolhead.wait_moves.assert_called_once_with()
+        self.assertEqual(toolhead.wait_moves.call_count, 2)
+        self.printer.xy_endstop.reset_steppers.assert_called_once_with(
+            toolhead.get_last_move_time.return_value)
         self.assertTrue(self.control.is_ready)
         self.assertIn("startup succeeded",
                       self.printer.gcode.respond_info.call_args.args[0])
+
+    def test_startup_rejects_endstop_without_both_corexy_motors(self):
+        self.printer.xy_endstop.get_steppers.return_value = [
+            self.printer.steppers["y"]]
+        self.control.auto_retry = False
+        self.control._handle_serial485_ready()
+        for _ in range(20):
+            if self.control._startup_handler(
+                    self.printer.reactor.monotonic()) == self.printer.reactor.NEVER:
+                break
+        self.assertFalse(self.control.is_ready)
+        self.printer.xy_endstop.reset_steppers.assert_not_called()
+
+    def test_startup_rejects_direction_pin_mismatch_after_reset(self):
+        self.control.auto_retry = False
+        self.control._xy_pin_snapshot = mock.Mock(return_value={
+            "mcu_pins": {"motor_x_dir": 1, "motor_y_dir": 0},
+            "cached_dir_levels": {"stepper_x": 0, "stepper_y": 0}})
+        self.control._handle_serial485_ready()
+        for _ in range(20):
+            if self.control._startup_handler(
+                    self.printer.reactor.monotonic()) == self.printer.reactor.NEVER:
+                break
+        self.assertFalse(self.control.is_ready)
+        self.assertIn("direction pins did not reset",
+                      self.control._startup_error)
 
     def test_homing_waits_for_asynchronous_startup(self):
         self.control._handle_serial485_ready()
@@ -844,6 +880,23 @@ class HostTests(unittest.TestCase):
         self.control.cmd_MOTOR_RETRY_STARTUP(gcmd)
         kin.clear_homing_state.assert_called_once_with("xyz")
         self.assertFalse(self.control.is_ready)
+
+
+class StepperDirectionResetTests(unittest.TestCase):
+    def test_endstop_resets_mcu_and_host_stepper_state_without_motion(self):
+        endstop = mcu.MCU_endstop.__new__(mcu.MCU_endstop)
+        endstop._dispatch = mock.Mock()
+        endstop._dispatch.stop.return_value = mcu.MCU_trsync.REASON_HOST_REQUEST
+        endstop.reset_steppers(123.0)
+        endstop._dispatch.start.assert_called_once_with(123.0)
+        endstop._dispatch.stop.assert_called_once_with()
+
+    def test_endstop_rejects_failed_stepper_reset(self):
+        endstop = mcu.MCU_endstop.__new__(mcu.MCU_endstop)
+        endstop._dispatch = mock.Mock()
+        endstop._dispatch.stop.return_value = mcu.MCU_trsync.REASON_COMMS_TIMEOUT
+        with self.assertRaisesRegex(mcu.error, "Unable to reset"):
+            endstop.reset_steppers(123.0)
 
 
 class NozzleConcurrencyTests(unittest.TestCase):

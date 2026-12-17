@@ -4011,6 +4011,22 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             stepper_enable.set_motors_enable(xy_steppers, True)
             toolhead.dwell(0.250)
             toolhead.wait_moves()
+            endstop = toolhead.get_kinematics().rails[1].get_endstops()[0][0]
+            steppers = {stepper.get_name()
+                        for stepper in endstop.get_steppers()}
+            if not set(xy_steppers) <= steppers:
+                raise RuntimeError("Y endstop does not cover both XY motors")
+            endstop.reset_steppers(toolhead.get_last_move_time())
+            toolhead.wait_moves()
+            snapshot = self._xy_pin_snapshot()
+            _klog("startup XY stepper state reset: %s", snapshot)
+            pins = snapshot["mcu_pins"]
+            cached = snapshot["cached_dir_levels"]
+            if any(pins.get("motor_%s_dir" % axis) != 0
+                   or cached.get("stepper_%s" % axis) != 0
+                   for axis in ("x", "y")):
+                raise RuntimeError(
+                    "XY direction pins did not reset with MCU steppers")
             for axis in ("x", "y"):
                 state = self.axes.target(axis).control_query(
                     timeout=MOTOR_COMMAND_TIMEOUT)
