@@ -17,7 +17,8 @@ from test_managed_homing import EventPrinter
 class PRTouchTests(unittest.TestCase):
     TOUCH_CLEAN = [
         'BOX_GO_TO_WASTEBIN', 'M109 S220', 'NOZZLE_CLEAN RETURN=0',
-        'M109 S140', 'NOZZLE_CLEAN RETURN=0 SCRUB=0', 'M104 S0']
+        'M109 S140', 'NOZZLE_CLEAN RETURN=0 SCRUB=0',
+        'M104 S0', 'M104 S0']
 
     def setUp(self):
         self.build()
@@ -280,7 +281,7 @@ class PRTouchTests(unittest.TestCase):
 
         toolhead.manual_move.assert_called_once_with(
             [None, None, 5.], self.wrapper.lift_speed)
-        self.assertEqual(toolhead.wait_moves.call_count, 2)
+        self.assertEqual(toolhead.wait_moves.call_count, 3)
         commands = [call.args[0] for call in
                     self.printer.gcode.run_script_from_command.call_args_list]
         self.assertEqual(commands, self.TOUCH_CLEAN)
@@ -386,6 +387,8 @@ class PRTouchTests(unittest.TestCase):
             'BED_MESH_CLEAR', 'HOME_IF_NEEDED AXIS=XYZ',
             *self.TOUCH_CLEAN[:-1], 'Z_TILT_ADJUST_BASE SAMPLES=3',
             'HOME_Z_PRECISE CLEAN=0', 'M104 S0'])
+        self.assertEqual(self.printer.objects['toolhead'].dwell.call_args,
+                         mock.call(2.0))
 
     def test_current_xy_requires_known_xyz_before_cleaning(self):
         self.printer.objects['toolhead'].get_status.return_value = {

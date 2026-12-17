@@ -58,6 +58,7 @@ The precision mode defaults to three accepted contacts. Shared `PREPARE_Z`
 clears the mesh, homes missing axes, moves the nozzle to the waste area,
 heats it to the last known material temperature (or the 220 C fallback),
 scrubs it, cools it to 140 C, and gives it a final scraper pass. It then
+turns the heater off and pauses over the waste area before contact. It then
 aligns the independent Z motors when present and calls
 `HOME_Z_PRECISE CLEAN=0`. The original nozzle target is restored even if
 preparation or probing fails. `CLEAN_TEMP` overrides the cleaning temperature

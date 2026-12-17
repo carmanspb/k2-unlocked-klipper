@@ -1112,6 +1112,11 @@ class PRTouchEndstopWrapper:
             # location. No second heating cycle is required.
             self.gcode.run_script_from_command(
                 "NOZZLE_CLEAN RETURN=0 SCRUB=0")
+            # Keep heater PWM off during load-cell contact measurements. Let
+            # the nozzle relax at the waste area after its scraper stroke.
+            self.gcode.run_script_from_command("M104 S0")
+            toolhead.dwell(2.0)
+            toolhead.wait_moves()
             if return_xy:
                 box.service_zone.manual_move(
                     [start[0], start[1], None, None],
