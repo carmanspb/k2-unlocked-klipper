@@ -107,7 +107,8 @@ class PRTouchTests(unittest.TestCase):
         events = []
         wrapper._run_checked = mock.Mock(
             side_effect=lambda source, *args: events.append(source))
-        wrapper._query_swap_triggered = mock.Mock(return_value=False)
+        wrapper._query_swap_triggered = mock.Mock(
+            side_effect=lambda: events.append('query') or False)
         wrapper._check_operation = mock.Mock()
         original_pause = wrapper.reactor.pause
 
@@ -118,7 +119,20 @@ class PRTouchTests(unittest.TestCase):
         wrapper.reactor.pause = pause
         wrapper._arm()
         self.assertTrue(wrapper._armed)
-        self.assertEqual(events, ['pause', 'step', 'pres', 'pause'])
+        self.assertEqual(events, ['pause', 'step', 'pres', 'pause', 'query'])
+
+    def test_arm_rejects_swap_still_asserted_after_settling(self):
+        wrapper = self.wrapper
+        wrapper._disarm = mock.Mock()
+        wrapper._run_checked = mock.Mock()
+        wrapper._check_operation = mock.Mock()
+        wrapper._query_swap_triggered = mock.Mock(return_value=True)
+
+        with self.assertRaisesRegex(RuntimeError, 'swap endstop asserted'):
+            wrapper._arm()
+
+        self.assertFalse(wrapper._armed)
+        wrapper._disarm.assert_called_with(swallow=True)
 
     def test_shutdown_rejects_protocol_commands(self):
         self.printer.shutdown = 'stopped'

@@ -662,6 +662,15 @@ class PRTouchEndstopWrapper:
                 "start_prtouch_pres",
                 0x40,
             )
+            self._check_operation()
+            # The firmware's swap line may still reflect the just-finished
+            # contact while pressure acquisition settles after rearming.
+            # Wait before checking, but never start probe motion until the
+            # swap line has been verified idle.
+            if self.pres_arm_settle:
+                self.reactor.pause(
+                    self.reactor.monotonic() + self.pres_arm_settle)
+            self._check_operation()
             if self._query_swap_triggered():
                 raise self.printer.command_error(
                     "prtouch: swap endstop asserted after arm — refusing probe"
@@ -669,17 +678,7 @@ class PRTouchEndstopWrapper:
         except Exception:
             self._disarm(swallow=True)
             raise
-        self._check_operation()
         self._armed = True
-        # Keep the first probe move clear of cross-MCU arm acknowledgments.
-        try:
-            if self.pres_arm_settle:
-                self.reactor.pause(
-                    self.reactor.monotonic() + self.pres_arm_settle)
-            self._check_operation()
-        except Exception:
-            self._disarm(swallow=True)
-            raise
 
     def home_start(
         self, print_time, sample_time, sample_count, rest_time, triggered=True
