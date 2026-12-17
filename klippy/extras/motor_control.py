@@ -3032,7 +3032,12 @@ class MotorPinManager:
             # during discovery. This matches the motor wake pin lifecycle.
             initial = inverted
             pin.setup_max_duration(0.0)
-            pin.setup_start_value(initial, initial)
+            # A config-only RESTART retains the MCU stepper's last direction.
+            # Its next change toggles DIR relative to that state, so restoring
+            # the shared GPIO to zero here can reverse the first movement.
+            pin.setup_start_value(
+                initial, initial,
+                restore_on_restart=not option.endswith("_dir"))
             self.outputs[option] = pin
             self._inverted[option] = inverted
             self._pin_names[option] = (

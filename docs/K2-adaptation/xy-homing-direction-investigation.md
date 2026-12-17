@@ -57,10 +57,36 @@ In one failed sequence, the host had queued direction commands for both XY
 steppers before the first Y steps. At the end of that move both drivers were
 reported on. Subsequent protection and driver-off observations occurred after
 contact or stall events, so those later states cannot establish the initial
-physical motor state. The available logs do not prove a firmware, pin, motor,
-or mechanical root cause.
+physical motor state. Those earlier logs did not show the DIR pin levels
+during motion.
 
-## Current investigation path
+## Captured direction mismatch and host fix
+
+Live GPIO sampling in [#101](https://github.com/carmanspb/k2-unlocked-klipper/pull/101)
+captured a wrong-direction first Y home. Klipper queued DIR level 1 for both
+CoreXY motors, and its direction cache reported 1/1. The MCU GPIO readback
+was 0/0 at 0.35 and 0.75 seconds into that stroke. A later Y stroke read
+1/1 and homed normally. The first sample at 0.12 seconds can precede motion
+and should not be used to classify a mismatch.
+
+The shared motor DIR pins were registered as digital outputs as well as
+stepper pins. On a config-only Klipper restart, the digital-output restart
+commands wrote the physical DIR pins to zero. The MCU retained its stepper
+configuration, including the last-direction state. The stepper firmware
+changes direction by toggling the physical pin relative to that retained
+state. Resetting the pin without resetting the stepper state can therefore
+reverse the next physical move even when Klipper sends the requested DIR
+command. A later homing stop resets the stepper state and pin together,
+which explains why a subsequent attempt can work.
+
+The host fix omits the digital-output restart write for shared motor DIR
+pins. Initial MCU configuration still starts those pins at zero. Motor wake
+still reads their physical levels, applies the address straps, and restores
+the measured levels. Ordinary digital outputs and motor STEP pins retain
+their restart behavior. This mechanism is supported by the captured mismatch
+and MCU command handling; K2 Plus and K2 Pro still need live qualification.
+
+## Qualification
 
 [XY preflight PR #94](https://github.com/carmanspb/k2-unlocked-klipper/pull/94)
 adds a check immediately before each XY homing contact. It logs both motor
@@ -69,12 +95,8 @@ off, a fault is active, or a stall is unexpectedly latched. It is a guard and
 diagnostic discriminator, not a demonstrated fix for reversed motion. It ran
 through the K2 Plus XY trials above; K2 Pro remains unqualified.
 
-For the next occurrence, retain the short log window spanning motor startup,
-the first Y contact, its retract, and the first X contact. Correlate the
-requested axis and direction, both steppers' scheduled direction and steps,
-controller/driver enable state, protection status **before** movement, and
-endstop results. Note whether motors were disabled or Klipper restarted just
-before the attempt. If available, video of the first movement gives the
-physical direction that host logs cannot supply. Stop after a wrong move;
-repeated homing against the frame can create a second fault and obscure the
-first one.
+After deploying the host fix, test the first Y home after a Klipper service
+restart and after G-code `RESTART`, with both XY motors disabled before each
+home. Compare the two live GPIO samples taken after motion starts with the
+requested direction. Stop after any wrong move; repeated homing against the
+frame can create a second fault and obscure the first one.
