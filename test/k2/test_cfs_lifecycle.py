@@ -35,6 +35,124 @@ class CFSLifecycleTests(unittest.TestCase):
         self.box = box.Box(ConfigWrapper(printer, parser, {}, 'box'))
         printer.objects['box'] = self.box
 
+    def test_rfid_disable_waits_for_ack_and_clears_pending(self):
+        self.box.store.set_setting("rfid_insert_reading_enabled", True)
+        self.box.rfid_pending.add(0)
+        driver = mock.Mock()
+        self.box.drivers = {1: driver}
+        driver.set_rfid_insert_reading.side_effect = [
+            None, SimpleNamespace(status=0)]
+        cmd = mock.Mock()
+        cmd.get_int.return_value = 0
+        self.box.cmd_rfid_insert(cmd)
+        self.assertEqual(driver.set_rfid_insert_reading.call_args_list,
+                         [mock.call(False, timeout=1.0)] * 2)
+        self.assertFalse(self.box.rfid_insert_reading_enabled)
+        self.assertFalse(self.box.rfid_pending)
+        cmd.respond_info.assert_called_once()
+
+    def test_rfid_policy_failure_restores_previous_setting(self):
+        ok = SimpleNamespace(status=0)
+        for failure in (None, SimpleNamespace(
+                status=box.box_protocol.STATUS_INVALID_PARAM)):
+            with self.subTest(failure=failure):
+                first, second = mock.Mock(), mock.Mock()
+                self.box.drivers = {1: first, 2: second}
+                first.set_rfid_insert_reading.return_value = ok
+                second.set_rfid_insert_reading.side_effect = (
+                    lambda enabled, timeout=None: failure if enabled else ok)
+                cmd = mock.Mock()
+                cmd.get_int.return_value = 1
+                with self.assertRaisesRegex(box.BoxError, "box 2"):
+                    self.box.cmd_rfid_insert(cmd)
+                self.assertFalse(self.box.rfid_insert_reading_enabled)
+                for driver in (first, second):
+                    driver.set_rfid_insert_reading.assert_called_with(
+                        False, timeout=1.0)
+                cmd.respond_info.assert_not_called()
+
+    def test_rfid_save_failure_reports_unconfirmed_rollback(self):
+        driver = mock.Mock()
+        self.box.drivers = {1: driver}
+        driver.set_rfid_insert_reading.side_effect = [
+            SimpleNamespace(status=0), None, None]
+        cmd = mock.Mock()
+        cmd.get_int.return_value = 1
+        with mock.patch.object(self.box.store, "save", side_effect=OSError):
+            with self.assertRaisesRegex(box.BoxError, "rollback unconfirmed"):
+                self.box.cmd_rfid_insert(cmd)
+        self.assertFalse(self.box.rfid_insert_reading_enabled)
+        cmd.respond_info.assert_not_called()
+
+    def test_rfid_setting_requires_a_controller(self):
+        cmd = mock.Mock()
+        cmd.get_int.return_value = 1
+        with self.assertRaisesRegex(box.BoxError, "No CFS"):
+            self.box.cmd_rfid_insert(cmd)
+        self.assertFalse(self.box.rfid_insert_reading_enabled)
+
+    def test_cached_percentage_cannot_identify_replacement_spool(self):
+        driver = mock.Mock()
+        self.box.drivers = {1: driver}
+        self.box.rfid_presence[1] = 8
+        driver.force_rfid_read.return_value = SimpleNamespace(status=0)
+        sample = SimpleNamespace(status=0, records={"D": "X" * 40},
+                                 fields={"D": {"mat_id": "101001"}})
+        driver.query_rfid_records.return_value = sample
+        driver.query_rfid_remaining.return_value = SimpleNamespace(
+            status=0, values={"D": 41})
+        # A CFS can retain the previous spool's record across a restart.
+        self.box._refresh_rfid_remaining()
+        self.assertNotIn(3, self.box.rfid_percent)
+        with mock.patch.object(self.box, "_apply_rfid_record",
+                               return_value=True):
+            self.box._force_rfid_results(1, driver, 8, "API refresh")
+        self.assertEqual(self.box.rfid_percent[3], 41)
+        driver.query_rfid_remaining.return_value.values["D"] = 40
+        self.box._refresh_rfid_remaining()
+        self.assertEqual(self.box.rfid_percent[3], 40)
+        self.box._reconcile_presence(1, 0)
+        self.box._reconcile_presence(1, 8)
+        driver.reset_mock()
+        self.box._refresh_rfid_remaining()
+        self.assertNotIn(3, self.box.rfid_percent)
+        driver.query_rfid_records.assert_not_called()
+        driver.force_rfid_read.assert_not_called()
+
+    def test_replacement_starts_unknown_without_losing_runout_source(self):
+        driver = mock.Mock()
+        self.box.drivers = {1: driver}
+        self.box.box_ids = {1: bytes(range(12))}
+        old = dict(material="PLA", color="#E9E9E5", name="Hyper PLA",
+                   brand="Creality", target_temp=220, spoolman_id=12)
+        self.box.set_profile(3, old)
+        self.box.set_profile(0, dict(material="ABS", color="#FFFFFF"))
+        self.box.unknown_rfid[3] = {"code": "old"}
+        self.box._reconcile_presence(1, 9)
+        self.box._reconcile_presence(1, 1)
+        self.assertEqual(self.box.profile(3)["color"], "#E9E9E5")
+        self.box._reconcile_presence(1, 9)
+        self.assertFalse(any(self.box.profile(3).values()))
+        self.assertNotIn(3, self.box.unknown_rfid)
+        self.assertEqual(self.box.profile(0)["material"], "ABS")
+        driver.query_rfid_records.assert_not_called()
+        self.box.set_profile(3, dict(material="PETG", color="#123456"))
+        self.box._reconcile_presence(1, 9)
+        self.assertEqual(self.box.profile(3)["material"], "PETG")
+
+    def test_insertion_without_tag_does_not_restore_old_color(self):
+        driver = mock.Mock()
+        self.box.drivers = {1: driver}
+        self.box.store.set_setting("rfid_insert_reading_enabled", True)
+        self.box.set_profile(3, dict(material="PLA", color="#FFFFFF"))
+        driver.query_rfid_records.return_value = SimpleNamespace(
+            status=0, records={"D": "none"}, fields={})
+        self.box._handle_slot_events(1, (0, 0, 0, 1))
+        self.assertIn(3, self.box.rfid_pending)
+        self.assertEqual(self.box._read_rfid_result(3), "none")
+        self.assertFalse(any(self.box.profile(3).values()))
+        self.assertNotIn(3, self.box.rfid_pending)
+
     def test_imported_slots_keep_default_materials(self):
         path = Path(self.box.store.path)
         path.write_text(
