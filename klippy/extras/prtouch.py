@@ -708,7 +708,7 @@ class PRTouchEndstopWrapper:
     def probe_prepare(self, hmove):
         self._arm()
 
-    def _report_probe_diagnostic(self):
+    def _report_probe_diagnostic(self, log_only=False):
         armed = self._armed
         ack = dict(self._last_ack or {})
         swap_triggered = None
@@ -817,7 +817,7 @@ class PRTouchEndstopWrapper:
             )
         tri_chxs = params.get("tri_chxs")
         tri_text = "n/a" if tri_chxs is None else "0x%02x" % tri_chxs
-        self.gcode.respond_info(
+        report = (
             "PRTouch probe diagnostic:\n"
             "armed=%s arm_ack=(err=%s expar0=%s expar1=%s) "
             "swap_triggered=%s buffer_frozen=%s tri_chxs=%s "
@@ -846,8 +846,18 @@ class PRTouchEndstopWrapper:
                 pressures,
             )
         )
+        if log_only:
+            logging.warning(report)
+        else:
+            self.gcode.respond_info(report)
 
     def probe_finish(self, hmove):
+        no_step_trigger = (
+            self._probing_move_active
+            and bool(getattr(hmove, "triggered_endstops", ()))
+            and any(sp.start_pos == sp.trig_pos
+                    for sp in getattr(hmove, "stepper_positions", ()))
+        )
         self._last_probe_no_trigger = (
             self._probing_move_active
             and self._last_home_wait_result == 0.0
@@ -857,7 +867,9 @@ class PRTouchEndstopWrapper:
         self._last_probe_cleanup_ok = False
         if self._armed:
             try:
-                if self._last_probe_no_trigger:
+                if no_step_trigger:
+                    self._report_probe_diagnostic(log_only=True)
+                elif self._last_probe_no_trigger:
                     self._report_probe_diagnostic()
             finally:
                 self._disarm(verify_release=True)

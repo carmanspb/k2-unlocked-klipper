@@ -133,6 +133,23 @@ class PRTouchTests(unittest.TestCase):
         wrapper.mcu_endstop.query_endstop.assert_called_once_with(
             wrapper.step_mcu.estimated_print_time.return_value)
 
+    def test_zero_step_probe_trigger_logs_pressure_diagnostic(self):
+        wrapper = self.wrapper
+        wrapper._armed = True
+        wrapper._probing_move_active = True
+        wrapper._last_home_wait_result = 1.0
+        wrapper._report_probe_diagnostic = mock.Mock()
+        wrapper._disarm = mock.Mock()
+        hmove = mock.Mock(
+            triggered_endstops=('probe',), force_stop_requested=False,
+            stepper_positions=[mock.Mock(start_pos=12, trig_pos=12)])
+
+        wrapper.probe_finish(hmove)
+
+        wrapper._report_probe_diagnostic.assert_called_once_with(
+            log_only=True)
+        wrapper._disarm.assert_called_once_with(verify_release=True)
+
     def test_arm_rejects_swap_still_asserted_after_settling(self):
         wrapper = self.wrapper
         wrapper._disarm = mock.Mock()
