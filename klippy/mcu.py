@@ -359,6 +359,14 @@ class MCU_endstop:
         self._dispatch.add_stepper(stepper)
     def get_steppers(self):
         return self._dispatch.get_steppers()
+    def reset_steppers(self, print_time):
+        # A host restart may retain the MCU's last-direction flags. Trigger
+        # the same stop path used at the end of homing to reset both the MCU
+        # flags and physical DIR pins before the next movement.
+        self._dispatch.start(print_time)
+        result = self._dispatch.stop()
+        if result != MCU_trsync.REASON_HOST_REQUEST:
+            raise error("Unable to reset MCU stepper direction state")
     def _build_config(self):
         # Setup config
         self._mcu.add_config_cmd("config_endstop oid=%d pin=%s pull_up=%d"

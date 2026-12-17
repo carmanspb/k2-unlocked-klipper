@@ -7,6 +7,12 @@ import logging
 import gcode
 
 
+def require_z_homing_allowed(printer, gcmd):
+    pause = printer.lookup_object("pause_resume", None)
+    if pause is not None and pause.is_paused:
+        raise gcmd.error("Cannot home Z while a print is paused")
+
+
 class K2Homing:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -54,6 +60,8 @@ class K2Homing:
             axes.insert(0, "y")
         if not axes:
             return
+        if "z" in axes:
+            require_z_homing_allowed(self.printer, gcmd)
         if "z" in axes and any(axis not in homed and axis not in axes
                                for axis in "xy"):
             raise gcmd.error("Home X and Y before Z, or use G28")

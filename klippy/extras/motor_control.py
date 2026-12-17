@@ -3233,6 +3233,9 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self._stall_last_event = {axis: 0.0 for axis in AXIS_TO_NUM_MAP}
         self._homing_move_depth = 0
         self._xy_home_pass = {}
+        self._xy_direction_sample = None
+        self._xy_direction_timer = self.reactor.register_timer(
+            self._sample_xy_homing_direction, self.reactor.NEVER)
         self._fault_cleanup_pending = False
         self._fault_cleanup_axes = set()
         self._fault_cleanup_homing_fault = False
@@ -4008,6 +4011,22 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             stepper_enable.set_motors_enable(xy_steppers, True)
             toolhead.dwell(0.250)
             toolhead.wait_moves()
+            endstop = toolhead.get_kinematics().rails[1].get_endstops()[0][0]
+            steppers = {stepper.get_name()
+                        for stepper in endstop.get_steppers()}
+            if not set(xy_steppers) <= steppers:
+                raise RuntimeError("Y endstop does not cover both XY motors")
+            endstop.reset_steppers(toolhead.get_last_move_time())
+            toolhead.wait_moves()
+            snapshot = self._xy_pin_snapshot()
+            _klog("startup XY stepper state reset: %s", snapshot)
+            pins = snapshot["mcu_pins"]
+            cached = snapshot["cached_dir_levels"]
+            if any(pins.get("motor_%s_dir" % axis) != 0
+                   or cached.get("stepper_%s" % axis) != 0
+                   for axis in ("x", "y")):
+                raise RuntimeError(
+                    "XY direction pins did not reset with MCU steppers")
             for axis in ("x", "y"):
                 state = self.axes.target(axis).control_query(
                     timeout=MOTOR_COMMAND_TIMEOUT)
@@ -4517,11 +4536,13 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self._startup_complete = False
         self._homing_move_depth = 0
         self.is_homing = False
+        self._xy_direction_sample = None
         self.temp_sensors.stop()
         for timer in (
             self._startup_timer,
             self._fault_cleanup_timer,
             self._protection_poll_timer,
+            self._xy_direction_timer,
         ):
             self.reactor.update_timer(timer, self.reactor.NEVER)
 
@@ -4783,6 +4804,27 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                   for name, stepper in steppers.items()}
         return {"mcu_pins": mcu_pins, "cached_dir_levels": cached}
 
+    def _sample_xy_homing_direction(self, eventtime):
+        sample = self._xy_direction_sample
+        if sample is None:
+            return self.reactor.NEVER
+        axis, pass_number, started, count = sample
+        try:
+            _klog("xy homing live pins axis=%s pass=%d sample=%d "
+                  "elapsed=%.3f: %s", axis, pass_number, count + 1,
+                  eventtime - started, self._xy_pin_snapshot())
+        except Exception:
+            _klog("xy homing live pin sample failed axis=%s pass=%d",
+                  axis, pass_number, level=logging.exception)
+        count += 1
+        if self._xy_direction_sample is not sample:
+            return self.reactor.NEVER
+        if count >= 3:
+            self._xy_direction_sample = None
+            return self.reactor.NEVER
+        self._xy_direction_sample = (axis, pass_number, started, count)
+        return started + (0.12, 0.35, 0.75)[count]
+
     def _log_xy_homing_move(self, phase, hmove):
         if hmove is None:
             return
@@ -4938,8 +4980,20 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self._homing_move_depth += 1
         self._set_homing_move_active(True)
         self._log_xy_homing_move("begin", _hmove)
+        axes = tuple(name.removeprefix("stepper_")
+                     for _endstop, name in _hmove.endstops
+                     if name in ("stepper_x", "stepper_y")) if _hmove else ()
+        if len(axes) == 1:
+            started = self.reactor.monotonic()
+            self._xy_direction_sample = (
+                axes[0], self._xy_home_pass.get(axes[0], 0), started, 0)
+            self.reactor.update_timer(
+                self._xy_direction_timer, started + 0.12)
 
     def _handle_homing_move_end(self, _hmove):
+        self._xy_direction_sample = None
+        self.reactor.update_timer(self._xy_direction_timer,
+                                  self.reactor.NEVER)
         self._log_xy_homing_move("end", _hmove)
         if self._homing_move_depth > 0:
             self._homing_move_depth -= 1
