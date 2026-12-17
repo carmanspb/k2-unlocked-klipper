@@ -36,6 +36,14 @@ move can start. Timeout, shutdown, cancellation or an asserted swap signal
 rejects arming. Release is checked after acquisition stops. Z stepper OIDs
 must belong to the swap-input MCU; ADC pins must belong to the pressure MCU.
 
+Nozzle-contact probing caps extruder heater fans at 60% and waits eight seconds
+for a running fan to slow before arming. It keeps the cap across closely spaced
+touches, then restores the configured fan speed five seconds after the last
+touch or immediately on an error. The cap and delays are configurable with
+`probe_heatbreak_fan_limit`, `probe_heatbreak_fan_settle`, and
+`probe_heatbreak_fan_hold` in `[prtouch]`. This addresses load-cell vibration;
+verify fan tachometer behavior and heatbreak cooling on each printer model.
+
 Upstream response subscriptions retain separate acknowledgment state for each
 source and OID. The wire protocol lacks a transaction ID, so delayed replies
 and controller-specific acknowledgment timing remain hardware qualification

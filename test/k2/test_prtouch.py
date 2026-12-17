@@ -150,6 +150,61 @@ class PRTouchTests(unittest.TestCase):
             log_only=True)
         wrapper._disarm.assert_called_once_with(verify_release=True)
 
+    def test_probe_fan_cap_waits_once_and_restores(self):
+        reactor = mock.Mock(NEVER=999999.0)
+        reactor.monotonic.return_value = 10.0
+        fan = mock.Mock(heater_names=['extruder'], fan_speed=1.0,
+                        last_speed=1.0)
+        chamber = mock.Mock(heater_names=['chamber_heater'], fan_speed=1.0,
+                            last_speed=1.0)
+        printer = mock.Mock()
+        printer.lookup_objects.return_value = [
+            ('heater_fan heatbreak_fan', fan),
+            ('heater_fan chamber_heater_fan', chamber)]
+        cap = prtouch._ProbeFanCap(printer, reactor, 0.6, 8.0, 5.0)
+
+        cap.acquire()
+        self.assertEqual(fan.fan_speed, 0.6)
+        self.assertEqual(chamber.fan_speed, 1.0)
+        fan.callback.assert_called_once_with(10.0)
+        reactor.pause.assert_called_once_with(18.0)
+        cap.release()
+        reactor.update_timer.assert_called_with(
+            reactor.register_timer.return_value, 15.0)
+        cap.acquire()
+        self.assertEqual(reactor.pause.call_count, 1)
+        cap.release(immediate=True)
+        self.assertEqual(fan.fan_speed, 1.0)
+        self.assertEqual(fan.callback.call_count, 2)
+
+    def test_probe_arm_failure_restores_heatbreak_fan(self):
+        wrapper = self.wrapper
+        wrapper._fan_cap = mock.Mock()
+        wrapper._arm = mock.Mock(side_effect=RuntimeError('arm failed'))
+
+        with self.assertRaisesRegex(RuntimeError, 'arm failed'):
+            wrapper.probe_prepare(None)
+
+        wrapper._fan_cap.acquire.assert_called_once()
+        wrapper._fan_cap.release.assert_called_once_with(immediate=True)
+
+    def test_probe_fan_cap_restores_when_settle_fails(self):
+        reactor = mock.Mock(NEVER=999999.0)
+        reactor.monotonic.return_value = 10.0
+        reactor.pause.side_effect = RuntimeError('settle stopped')
+        fan = mock.Mock(heater_names=['extruder'], fan_speed=1.0,
+                        last_speed=1.0)
+        printer = mock.Mock()
+        printer.lookup_objects.return_value = [
+            ('heater_fan heatbreak_fan', fan)]
+        cap = prtouch._ProbeFanCap(printer, reactor, 0.6, 8.0, 5.0)
+
+        with self.assertRaisesRegex(RuntimeError, 'settle stopped'):
+            cap.acquire()
+
+        self.assertEqual(fan.fan_speed, 1.0)
+        self.assertEqual(fan.callback.call_count, 2)
+
     def test_arm_rejects_swap_still_asserted_after_settling(self):
         wrapper = self.wrapper
         wrapper._disarm = mock.Mock()

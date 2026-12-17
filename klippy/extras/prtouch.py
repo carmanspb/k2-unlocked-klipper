@@ -51,6 +51,81 @@ def _decode_prtouch_frame(payload, signed_first):
     return values
 
 
+class _ProbeFanCap:
+    """Reduce extruder heater-fan vibration for nozzle contact probes."""
+
+    # Fan settle/hold behavior follows the K2 OpenKlipper probe fan handling:
+    # https://github.com/grant0013/K2-OpenKlipper/
+    # blob/main/klippy/extras/prtouch_open/fan_cap.py
+
+    def __init__(self, printer, reactor, limit, settle, hold):
+        self.printer = printer
+        self.reactor = reactor
+        self.limit = limit
+        self.settle = settle
+        self.hold = hold
+        self.saved = {}
+        self.timer = None
+
+    def acquire(self):
+        if self.saved:
+            self._schedule(self.reactor.NEVER)
+            return
+        now = self.reactor.monotonic()
+        slowed = []
+        try:
+            for name, fan in self.printer.lookup_objects("heater_fan"):
+                if not any(heater.startswith("extruder")
+                           for heater in fan.heater_names):
+                    continue
+                if fan.fan_speed <= self.limit:
+                    continue
+                self.saved[name] = (fan, fan.fan_speed)
+                fan.fan_speed = self.limit
+                if fan.last_speed > self.limit:
+                    fan.callback(now)
+                    slowed.append(name)
+            if slowed:
+                logging.info("prtouch: capped %s at %.0f%% for contact",
+                             ", ".join(slowed), 100.0 * self.limit)
+                if self.settle:
+                    self.reactor.pause(
+                        self.reactor.monotonic() + self.settle)
+            if self.saved:
+                self._schedule(self.reactor.NEVER)
+        except Exception:
+            self.release(immediate=True)
+            raise
+
+    def release(self, immediate=False):
+        if not self.saved:
+            return
+        when = (self.reactor.monotonic() if immediate else
+                self.reactor.monotonic() + self.hold)
+        if immediate:
+            if self.timer is not None:
+                self._schedule(self.reactor.NEVER)
+            self._restore(when)
+        else:
+            self._schedule(when)
+
+    def _schedule(self, when):
+        if self.timer is None:
+            self.timer = self.reactor.register_timer(self._restore, when)
+        else:
+            self.reactor.update_timer(self.timer, when)
+
+    def _restore(self, eventtime):
+        saved, self.saved = self.saved, {}
+        for name, (fan, speed) in saved.items():
+            fan.fan_speed = speed
+            try:
+                fan.callback(eventtime)
+            except Exception:
+                logging.exception("prtouch: restoring %s failed", name)
+        return self.reactor.NEVER
+
+
 def _best_subset(values, size):
     if len(values) < size:
         return None
@@ -208,6 +283,14 @@ class PRTouchEndstopWrapper:
         self.pres_arm_settle = config.getfloat(
             "pres_arm_settle", 0.050, minval=0.0
         )
+        fan_limit = config.getfloat(
+            "probe_heatbreak_fan_limit", 0.60, above=0.0, maxval=1.0)
+        fan_settle = config.getfloat(
+            "probe_heatbreak_fan_settle", 8.0, minval=0.0)
+        fan_hold = config.getfloat(
+            "probe_heatbreak_fan_hold", 5.0, minval=0.0)
+        self._fan_cap = _ProbeFanCap(
+            self.printer, self.reactor, fan_limit, fan_settle, fan_hold)
 
         # HOME_Z_PRECISE: multi-sample Z home (same probe / z_offset as G28 Z)
         self.home_xy = config.getfloatlist("home_xy", (175.0, 175.0), count=2)
@@ -706,7 +789,12 @@ class PRTouchEndstopWrapper:
         return result
 
     def probe_prepare(self, hmove):
-        self._arm()
+        self._fan_cap.acquire()
+        try:
+            self._arm()
+        except Exception:
+            self._fan_cap.release(immediate=True)
+            raise
 
     def _report_probe_diagnostic(self, log_only=False):
         armed = self._armed
@@ -865,15 +953,18 @@ class PRTouchEndstopWrapper:
             and not getattr(hmove, "force_stop_requested", False)
         )
         self._last_probe_cleanup_ok = False
-        if self._armed:
-            try:
-                if no_step_trigger:
-                    self._report_probe_diagnostic(log_only=True)
-                elif self._last_probe_no_trigger:
-                    self._report_probe_diagnostic()
-            finally:
-                self._disarm(verify_release=True)
-                self._last_probe_cleanup_ok = True
+        try:
+            if self._armed:
+                try:
+                    if no_step_trigger:
+                        self._report_probe_diagnostic(log_only=True)
+                    elif self._last_probe_no_trigger:
+                        self._report_probe_diagnostic()
+                finally:
+                    self._disarm(verify_release=True)
+                    self._last_probe_cleanup_ok = True
+        finally:
+            self._fan_cap.release()
 
     def multi_probe_begin(self, always_restore_toolhead=False):
         pass
@@ -881,6 +972,7 @@ class PRTouchEndstopWrapper:
     def multi_probe_end(self):
         if self._armed:
             self._disarm()
+        self._fan_cap.release()
 
     def _handle_homing_move_begin(self, hmove):
         if self in hmove.get_mcu_endstops():
@@ -895,6 +987,8 @@ class PRTouchEndstopWrapper:
             self.multi_probe_end()
         except Exception:
             logging.exception("prtouch: multi_probe_end after command error")
+        finally:
+            self._fan_cap.release(immediate=True)
 
     def probing_move(self, pos, speed, gcmd):
         toolhead = self.printer.lookup_object("toolhead")
