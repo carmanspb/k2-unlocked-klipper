@@ -13,6 +13,8 @@ class XYHomingGuardTest(unittest.TestCase):
         self.control.motor_params_init = True
         self.control._homing_move_depth = 0
         self.control._xy_home_pass = {}
+        self.control._xy_direction_sample = None
+        self.control._xy_direction_timer = mock.sentinel.xy_direction_timer
         self.control._set_homing_move_active = mock.Mock()
         self.control._log_xy_homing_move = mock.Mock()
         self.control._xy_pin_snapshot = mock.Mock(return_value={
