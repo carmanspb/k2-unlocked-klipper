@@ -14,7 +14,6 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "klippy"))
 from configfile import ConfigWrapper
-import mcu
 from extras import motor_control as motor
 from extras import serial_485
 
@@ -480,8 +479,7 @@ class HostTests(unittest.TestCase):
         for option, _level in manager.dir_sequence:
             pin = manager.outputs[option]
             pin.setup_start_value.assert_called_once_with(
-                manager._inverted[option], manager._inverted[option],
-                restore_on_restart=not option.endswith("_dir"))
+                manager._inverted[option], manager._inverted[option])
 
     def test_startup_logs_xy_mcu_and_cached_pin_state(self):
         self.start()
@@ -846,36 +844,6 @@ class HostTests(unittest.TestCase):
         self.control.cmd_MOTOR_RETRY_STARTUP(gcmd)
         kin.clear_homing_state.assert_called_once_with("xyz")
         self.assertFalse(self.control.is_ready)
-
-
-class SharedDirectionRestartTests(unittest.TestCase):
-    def test_shared_direction_is_not_reset_on_config_only_restart(self):
-        controller = mock.Mock()
-        controller.create_oid.return_value = 31
-        controller.seconds_to_clock.return_value = 0
-        pin = mcu.MCU_digital_out(
-            controller, {"pin": "PA1", "invert": 0})
-        pin.setup_max_duration(0.)
-        pin.setup_start_value(0, 0, restore_on_restart=False)
-        pin._build_config()
-        commands = controller.add_config_cmd.call_args_list
-        self.assertTrue(any("config_digital_out" in call.args[0]
-                            for call in commands))
-        self.assertFalse(any(call.kwargs.get("on_restart")
-                             for call in commands))
-
-    def test_ordinary_digital_output_still_resets_on_restart(self):
-        controller = mock.Mock()
-        controller.create_oid.return_value = 31
-        controller.seconds_to_clock.return_value = 0
-        pin = mcu.MCU_digital_out(
-            controller, {"pin": "PA1", "invert": 0})
-        pin.setup_max_duration(0.)
-        pin.setup_start_value(0, 0)
-        pin._build_config()
-        self.assertTrue(any("update_digital_out" in call.args[0]
-                            and call.kwargs.get("on_restart")
-                            for call in controller.add_config_cmd.call_args_list))
 
 
 class NozzleConcurrencyTests(unittest.TestCase):

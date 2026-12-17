@@ -418,7 +418,6 @@ class MCU_digital_out:
         self._pin = pin_params['pin']
         self._invert = pin_params['invert']
         self._start_value = self._shutdown_value = self._invert
-        self._restore_on_restart = True
         self._max_duration = 2.
         self._last_clock = 0
         self._set_cmd = None
@@ -426,11 +425,9 @@ class MCU_digital_out:
         return self._mcu
     def setup_max_duration(self, max_duration):
         self._max_duration = max_duration
-    def setup_start_value(self, start_value, shutdown_value,
-                          restore_on_restart=True):
+    def setup_start_value(self, start_value, shutdown_value):
         self._start_value = (not not start_value) ^ self._invert
         self._shutdown_value = (not not shutdown_value) ^ self._invert
-        self._restore_on_restart = restore_on_restart
     def _build_config(self):
         if self._max_duration and self._start_value != self._shutdown_value:
             raise pins.error("Pin with max duration must have start"
@@ -444,10 +441,9 @@ class MCU_digital_out:
             "config_digital_out oid=%d pin=%s value=%d default_value=%d"
             " max_duration=%d" % (self._oid, self._pin, self._start_value,
                                   self._shutdown_value, mdur_ticks))
-        if self._restore_on_restart:
-            self._mcu.add_config_cmd("update_digital_out oid=%d value=%d"
-                                     % (self._oid, self._start_value),
-                                     on_restart=True)
+        self._mcu.add_config_cmd("update_digital_out oid=%d value=%d"
+                                 % (self._oid, self._start_value),
+                                 on_restart=True)
         cmd_queue = self._mcu.alloc_command_queue()
         self._set_cmd = self._mcu.lookup_command(
             "queue_digital_out oid=%c clock=%u on_ticks=%u", cq=cmd_queue)
