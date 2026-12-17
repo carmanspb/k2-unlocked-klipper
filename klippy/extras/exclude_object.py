@@ -153,6 +153,8 @@ class ExcludeObject:
         self.max_position_excluded = max(self.max_position_excluded, newpos[3])
 
     def _move_into_excluded_region(self, newpos, speed):
+        # A long skip can outlast queued moves. Re-prime timing on resume.
+        self.toolhead.flush_step_generation()
         self.in_excluded_region = True
         self._ignore_move(newpos, speed)
 
