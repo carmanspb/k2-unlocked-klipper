@@ -1061,7 +1061,7 @@ class PRTouchEndstopWrapper:
         return float(temp)
 
     @contextmanager
-    def _nozzle_ready_for_touch(self, return_xy=False, clean_temp=None):
+    def _nozzle_ready_for_touch(self, preserve_xy=False, clean_temp=None):
         """Clean at the waste area, then hold a safe touch temperature."""
         toolhead = self.printer.lookup_object("toolhead")
         heater = self.printer.lookup_object("heaters").lookup_heater(
@@ -1117,11 +1117,13 @@ class PRTouchEndstopWrapper:
             self.gcode.run_script_from_command("M104 S0")
             toolhead.dwell(2.0)
             toolhead.wait_moves()
-            if return_xy:
-                box.service_zone.manual_move(
-                    [start[0], start[1], None, None],
-                    box.travel_velocity / 60.0)
-                toolhead.wait_moves()
+            # Subsequent probe moves use toolhead.manual_move directly. Exit
+            # the rear service area through its routed corridor first.
+            target_xy = start if preserve_xy else self.home_xy
+            box.service_zone.manual_move(
+                [target_xy[0], target_xy[1], None, None],
+                box.travel_velocity / 60.0)
+            toolhead.wait_moves()
             yield
         finally:
             self.gcode.run_script_from_command("M104 S%g" % saved_target)
@@ -1182,7 +1184,7 @@ class PRTouchEndstopWrapper:
             # as the bundled safe_z_home profile, do not.
         if clean:
             with self._nozzle_ready_for_touch(
-                    return_xy=current_xy, clean_temp=clean_temp):
+                    preserve_xy=current_xy, clean_temp=clean_temp):
                 return self._managed_home(gcmd, current_xy=current_xy)
         return self._managed_home(gcmd, current_xy=current_xy)
 
