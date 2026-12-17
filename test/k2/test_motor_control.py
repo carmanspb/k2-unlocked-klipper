@@ -608,6 +608,24 @@ class HostTests(unittest.TestCase):
         self.assertIn("sent_directions=[(2, 1)]", captured.output[-1])
         self.assertNotIn("queue_step", captured.output[-1])
 
+    def test_xy_homing_live_pin_samples_are_bounded_and_cancelled(self):
+        self.start()
+        hmove = SimpleNamespace(
+            endstops=[(None, "stepper_y")], stepper_positions=[],
+            triggered_endstops=())
+        with self.assertLogs(level="INFO") as captured:
+            self.control._handle_homing_move_begin(hmove)
+            sample = self.control._xy_direction_sample
+            self.assertIsNotNone(sample)
+            started = sample[2]
+            for offset in (0.12, 0.35, 0.75):
+                self.control._sample_xy_homing_direction(started + offset)
+            self.assertIsNone(self.control._xy_direction_sample)
+            self.control._handle_homing_move_end(hmove)
+            self.assertIsNone(self.control._xy_direction_sample)
+        self.assertEqual(sum("xy homing live pins" in line
+                             for line in captured.output), 3)
+
     def test_xy_homing_driver_query_failure_blocks_move(self):
         self.start()
         hmove = SimpleNamespace(
