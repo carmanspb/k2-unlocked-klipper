@@ -20,6 +20,7 @@ class PRTouchTests(unittest.TestCase):
 
     def build(self, primary=False):
         self.printer = printer = EventPrinter()
+        printer.objects["pause_resume"].is_paused = False
         printer.config_error = RuntimeError
         parser = configparser.RawConfigParser()
         parser.read_dict({
@@ -366,11 +367,27 @@ class PRTouchTests(unittest.TestCase):
     def test_precise_home_rejects_repeatable_false_contact(self):
         wrapper = self.wrapper
         wrapper._probe_one = mock.Mock(side_effect=[
-            [0., 0., 4.6], [0., 0., 4.6]])
+            [0., 0., 2.0], [0., 0., 2.0]])
         wrapper._retract_home_sample = mock.Mock()
-        with self.assertRaisesRegex(RuntimeError, 'outside 3.0mm'):
+        with self.assertRaisesRegex(RuntimeError, 'outside 1.5mm'):
             wrapper._multi_sample_probe_z(expected_z=0.)
         self.assertEqual(wrapper._probe_one.call_count, 2)
+
+    def test_precise_home_accepts_contact_at_deviation_limit(self):
+        wrapper = self.wrapper
+        wrapper._probe_one = mock.Mock(return_value=[0., 0., 1.5])
+        wrapper._retract_home_sample = mock.Mock()
+        result, _, _ = wrapper._multi_sample_probe_z(expected_z=0.)
+        self.assertEqual(result, 1.5)
+
+    def test_precise_home_refuses_pause_before_cleaning(self):
+        self.printer.objects["pause_resume"].is_paused = True
+        command = mock.Mock()
+        command.error.side_effect = lambda message: RuntimeError(message)
+        with self.assertRaisesRegex(RuntimeError, "paused"):
+            self.wrapper.cmd_HOME_Z_PRECISE(command)
+        self.wrapper.gcode.run_script_from_command.assert_not_called()
+        self.printer.objects["toolhead"].manual_move.assert_not_called()
 
     def test_precise_home_approaches_without_blowing(self):
         wrapper = self.wrapper
