@@ -13,6 +13,7 @@ import random
 from statistics import median
 
 from . import probe, manual_probe
+from .k2_homing_sequence import require_z_homing_allowed
 
 _POST_HOME_LIFT = 3.0
 _PRE_TOUCH_SLOW_START = 15.0
@@ -1051,6 +1052,7 @@ class PRTouchEndstopWrapper:
         return float(temp)
 
     def cmd_HOME_Z_PRECISE(self, gcmd):
+        require_z_homing_allowed(self.printer, gcmd)
         current_xy = bool(gcmd.get_int("CURRENT_XY", 0, minval=0, maxval=1))
         clean = bool(gcmd.get_int("CLEAN", 1, minval=0, maxval=1))
         sequence = self.printer.lookup_object("k2_homing_sequence", None)
