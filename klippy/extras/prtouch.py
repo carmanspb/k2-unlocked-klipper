@@ -154,6 +154,11 @@ class PRTouchEndstopWrapper:
         # Always consume PrinterProbe knobs so they stay valid when
         # register_as_probe is false (otherwise Klipper errors unused options).
         self.sample_count = config.getint("samples", 1, minval=1)
+        self.touch_temperature = config.getfloat(
+            "touch_temperature", 140.0, above=0.0, maxval=150.0)
+        self.clean_fallback_temperature = config.getfloat(
+            "clean_fallback_temperature", 220.0,
+            minval=self.touch_temperature)
         self.samples_result = config.getchoice(
             "samples_result", ["median", "average"], "average"
         )
@@ -357,6 +362,10 @@ class PRTouchEndstopWrapper:
             "HOME_Z_PRECISE",
             self.cmd_HOME_Z_PRECISE,
             desc=self.cmd_HOME_Z_PRECISE_help,
+        )
+        self.gcode.register_command(
+            "PREPARE_Z", self.cmd_PREPARE_Z,
+            desc="Clean the nozzle, align Z when available, and set precise Z",
         )
         self.gcode.register_command(
             "PRTOUCH_SCRUB",
@@ -1039,8 +1048,8 @@ class PRTouchEndstopWrapper:
         return True
 
     cmd_HOME_Z_PRECISE_help = (
-        "Home missing axes, clean once, and set multi-sample nozzle Z. "
-        "CLEAN=0 skips the wipe when the caller already cleaned. "
+        "Home missing axes, clean at the waste area, and set precise Z. "
+        "CLEAN=0 reuses an already prepared nozzle. "
         "CURRENT_XY=1 sets contact zero at the current X/Y position. "
         "Optional PRINT_TEMP applies thermal_expansion compensation."
     )
@@ -1051,10 +1060,103 @@ class PRTouchEndstopWrapper:
         temp, _target = heater.get_temp(self.reactor.monotonic())
         return float(temp)
 
+    @contextmanager
+    def _nozzle_ready_for_touch(self, return_xy=False, clean_temp=None):
+        """Clean at the waste area, then hold a safe touch temperature."""
+        toolhead = self.printer.lookup_object("toolhead")
+        heater = self.printer.lookup_object("heaters").lookup_heater(
+            "extruder")
+        _temperature, saved_target = heater.get_temp(
+            self.reactor.monotonic())
+        sequence = self.printer.lookup_object("k2_homing_sequence", None)
+        clearance = sequence.clearance if sequence is not None else 5.0
+        if (sequence is not None
+                and self.touch_temperature > sequence.probe_max_temperature):
+            raise self.printer.command_error(
+                "Touch temperature exceeds the Z probe limit")
+        start = toolhead.get_position()[:2]
+        if toolhead.get_position()[2] < clearance:
+            toolhead.manual_move([None, None, clearance], self.lift_speed)
+            toolhead.wait_moves()
+        box = self.printer.lookup_object("box", None)
+        if box is None:
+            raise self.printer.command_error(
+                "Precise Z cleaning requires the nozzle service area")
+        detected, sensor_error = box.get_filament_sensor_state()
+        previous = box.hotend_filament()
+        if clean_temp is None:
+            clean_temp = (previous.get("temperature") if previous else None)
+        if clean_temp is None:
+            clean_temp = self.clean_fallback_temperature
+        clean_temp = float(clean_temp)
+        touch_temp = self.touch_temperature
+        if clean_temp < touch_temp:
+            clean_temp = touch_temp
+        if not math.isfinite(clean_temp):
+            raise self.printer.command_error(
+                "Invalid nozzle cleaning temperature")
+        logging.info(
+            "prtouch: cleaning for precise Z at %.0f C "
+            "(filament_detected=%s sensor_error=%s)",
+            clean_temp, detected, sensor_error)
+        try:
+            # Finish the move before heating: the nozzle must not ooze over
+            # the print bed while it approaches the cleaning temperature.
+            self.gcode.run_script_from_command("BOX_GO_TO_WASTEBIN")
+            toolhead.wait_moves()
+            self.gcode.run_script_from_command("M109 S%g" % clean_temp)
+            self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=0")
+            if clean_temp > touch_temp:
+                self.gcode.run_script_from_command("M109 S%g" % touch_temp)
+            # Remove anything deposited while cooling, at the same service
+            # location. No second heating cycle is required.
+            self.gcode.run_script_from_command(
+                "NOZZLE_CLEAN RETURN=0 SCRUB=0")
+            if return_xy:
+                box.service_zone.manual_move(
+                    [start[0], start[1], None, None],
+                    box.travel_velocity / 60.0)
+                toolhead.wait_moves()
+            yield
+        finally:
+            self.gcode.run_script_from_command("M104 S%g" % saved_target)
+
+    def cmd_PREPARE_Z(self, gcmd):
+        require_z_homing_allowed(self.printer, gcmd)
+        tilt_available = self.printer.lookup_object("z_tilt", None) is not None
+        tilt = gcmd.get_int("TILT", int(tilt_available), minval=0, maxval=1)
+        if tilt and not tilt_available:
+            raise gcmd.error("TILT=1 requires Z tilt support")
+        clean_temp = gcmd.get_float("CLEAN_TEMP", None,
+                                    minval=self.touch_temperature)
+        sequence = self.printer.lookup_object("k2_homing_sequence", None)
+        if sequence is not None:
+            heater = self.printer.lookup_object("heaters").lookup_heater(
+                "extruder")
+            temperature, target = heater.get_temp(self.reactor.monotonic())
+            if max(temperature, target) > sequence.probe_max_temperature:
+                raise gcmd.error("Cool the nozzle before preparing Z")
+        self.gcode.run_script_from_command("BED_MESH_CLEAR")
+        self.gcode.run_script_from_command("HOME_IF_NEEDED AXIS=XYZ")
+        with self._nozzle_ready_for_touch(clean_temp=clean_temp):
+            if tilt:
+                params = gcmd.get_command_parameters()
+                args = ["%s=%s" % (key, value)
+                        for key, value in params.items()
+                        if key not in ("TILT", "CLEAN_TEMP")]
+                if "SAMPLES" not in params:
+                    args.append("SAMPLES=3")
+                self.gcode.run_script_from_command(
+                    "Z_TILT_ADJUST_BASE " + " ".join(args))
+            self.gcode.run_script_from_command("HOME_Z_PRECISE CLEAN=0")
+
     def cmd_HOME_Z_PRECISE(self, gcmd):
         require_z_homing_allowed(self.printer, gcmd)
         current_xy = bool(gcmd.get_int("CURRENT_XY", 0, minval=0, maxval=1))
         clean = bool(gcmd.get_int("CLEAN", 1, minval=0, maxval=1))
+        clean_temp = (gcmd.get_float("CLEAN_TEMP", None,
+                                     minval=self.touch_temperature)
+                      if clean else None)
         sequence = self.printer.lookup_object("k2_homing_sequence", None)
         if sequence is not None:
             heater = self.printer.lookup_object("heaters").lookup_heater(
@@ -1073,15 +1175,10 @@ class PRTouchEndstopWrapper:
                     "G28 " + " ".join(axis.upper() for axis in missing))
             # The K2 sequence wipes during G28 Z. Other homing paths, such
             # as the bundled safe_z_home profile, do not.
-        if clean and (current_xy or "z" in homed or sequence is None):
-            # The wipe travels through the service zone. A prior contact
-            # home may have left the nozzle on the bed.
-            clearance = (sequence.clearance if sequence is not None else 5.0)
-            if toolhead.get_position()[2] < clearance:
-                toolhead.manual_move(
-                    [None, None, clearance], self.lift_speed)
-                toolhead.wait_moves()
-            self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=1")
+        if clean:
+            with self._nozzle_ready_for_touch(
+                    return_xy=current_xy, clean_temp=clean_temp):
+                return self._managed_home(gcmd, current_xy=current_xy)
         return self._managed_home(gcmd, current_xy=current_xy)
 
     def _managed_home(self, gcmd, current_xy=False):
