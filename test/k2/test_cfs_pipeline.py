@@ -119,6 +119,31 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertTrue(self.box.snapshot.tracking)
         self.assertEqual(self.box.snapshot.loaded_slot, 0)
 
+    def test_cool_print_wipe_requires_verified_matching_cfs_filament(self):
+        engine = self.box.change_engine
+        self.printer.objects['print_stats'].print_start_time = 1.
+        self.printer.objects['virtual_sdcard'].is_cmd_from_sd = lambda: True
+        engine.parsed_epoch = 1.
+        engine.single_print_tool = 2
+        engine.mapping_filename = 'test.gcode'
+        engine.tool_map = {2: 0}
+        self.controller.path_present = True
+        self.controller.sensor = True
+        self.controller.tracking = True
+        self.box.filament_identity = mock.Mock(return_value=('PLA', '#FF0000'))
+        self.box.set_hotend_filament(0, 220)
+
+        self.assertTrue(engine.can_wipe_loaded_print_filament())
+
+        self.box.filament_identity.return_value = ('PETG', '#FF0000')
+        self.assertFalse(engine.can_wipe_loaded_print_filament())
+        self.box.filament_identity.return_value = ('PLA', '#FF0000')
+        self.controller.sensor = False
+        self.assertFalse(engine.can_wipe_loaded_print_filament())
+        self.controller.sensor = True
+        engine._clear_parsed_data()
+        self.assertFalse(engine.can_wipe_loaded_print_filament())
+
     def test_buffer_failure_prevents_tracking_and_final_nudge(self):
         self.controller.stage6_status = protocol.STATUS_BUFFER_NOT_FULL
         with self.assertRaises(box.BoxError):

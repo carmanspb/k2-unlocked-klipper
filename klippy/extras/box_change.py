@@ -333,6 +333,7 @@ class BoxChangeEngine:
         self.matrix = None
         self.temp_print = None
         self.temp_initial_layer = None
+        self.single_print_tool = None
         self.filament_max_volumetric_speed = None
         self.parsed_epoch = None
         self.prepared_epoch = None
@@ -1018,6 +1019,8 @@ class BoxChangeEngine:
         self.matrix = metadata["matrix"]
         self.temp_print = metadata["temp_print"]
         self.temp_initial_layer = metadata["temp_initial_layer"]
+        if len(metadata["tools"]) == 1:
+            self.single_print_tool = metadata["tools"][0]["tool"]
         self.filament_max_volumetric_speed = metadata[
             "filament_max_volumetric_speed"
         ]
@@ -2572,10 +2575,32 @@ class BoxChangeEngine:
         epoch = self._print_epoch()
         return epoch is not None and self.parsed_epoch == epoch
 
+    def can_wipe_loaded_print_filament(self):
+        if (not self._is_print_file_command()
+                or not self._parsed_is_current()
+                or self.single_print_tool is None
+                or self.mapping_filename is None):
+            return False
+        slot = self.tool_map.get(self.single_print_tool)
+        if not self.box.is_physical_slot(slot):
+            return False
+        previous = self.box.hotend_filament()
+        if (not previous or previous["slot"] != slot
+                or self.box.hotend_feed_pending(slot)):
+            return False
+        recorded = previous["material"], previous["color"]
+        if not all(recorded) or self.box.filament_identity(slot) != recorded:
+            return False
+        live = self.box.read_live_state(include_topology=False, strict=False)
+        return (live.data_ready and not live.conflict
+                and live.filament_detected is True
+                and self._target_ready(slot, live))
+
     def _clear_parsed_data(self):
         self.matrix = None
         self.temp_print = None
         self.temp_initial_layer = None
+        self.single_print_tool = None
         self.filament_max_volumetric_speed = None
         self.parsed_epoch = None
 

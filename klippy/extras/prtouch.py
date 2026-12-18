@@ -1144,7 +1144,7 @@ class PRTouchEndstopWrapper:
 
     @contextmanager
     def _nozzle_ready_for_touch(self, preserve_xy=False, clean_temp=None):
-        """Clean at the waste area, then hold a safe touch temperature."""
+        """Clean at the waste area and prepare for contact probing."""
         toolhead = self.printer.lookup_object("toolhead")
         heater = self.printer.lookup_object("heaters").lookup_heater(
             "extruder")
@@ -1190,10 +1190,9 @@ class PRTouchEndstopWrapper:
             self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=0")
             if clean_temp > touch_temp:
                 self.gcode.run_script_from_command("M109 S%g" % touch_temp)
-            # Remove anything deposited while cooling, at the same service
-            # location. No second heating cycle is required.
-            self.gcode.run_script_from_command(
-                "NOZZLE_CLEAN RETURN=0 SCRUB=0")
+                # Remove anything deposited while cooling.
+                self.gcode.run_script_from_command(
+                    "NOZZLE_CLEAN RETURN=0 SCRUB=0")
             # Keep heater PWM off during load-cell contact measurements. Let
             # the nozzle relax at the waste area after its scraper stroke.
             self.gcode.run_script_from_command("M104 S0")
@@ -1227,6 +1226,11 @@ class PRTouchEndstopWrapper:
                 raise gcmd.error("Cool the nozzle before preparing Z")
         self.gcode.run_script_from_command("BED_MESH_CLEAR")
         self.gcode.run_script_from_command("HOME_IF_NEEDED AXIS=XYZ")
+        if clean_temp is None:
+            box = self.printer.lookup_object("box", None)
+            if (box is not None
+                    and box.change_engine.can_wipe_loaded_print_filament()):
+                clean_temp = self.touch_temperature
         with self._nozzle_ready_for_touch(clean_temp=clean_temp):
             if tilt:
                 params = gcmd.get_command_parameters()
