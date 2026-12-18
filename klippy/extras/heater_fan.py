@@ -7,7 +7,7 @@ from . import fan
 
 PIN_MIN_TIME = 0.100
 
-class PrinterHeaterFan:
+class PrinterHeaterFan(fan.AutomaticFanSpeedControl):
     def __init__(self, config):
         self.printer = config.get_printer()
         self.printer.load_object(config, 'heaters')
@@ -18,6 +18,7 @@ class PrinterHeaterFan:
         self.fan = fan.Fan(config, default_shutdown_speed=1.)
         self.fan_speed = config.getfloat("fan_speed", 1., minval=0., maxval=1.)
         self.last_speed = 0.
+        self.register_speed_command(config)
     def handle_ready(self):
         pheaters = self.printer.lookup_object('heaters')
         self.heaters = [pheaters.lookup_heater(n) for n in self.heater_names]

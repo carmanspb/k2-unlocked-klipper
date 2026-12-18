@@ -36,6 +36,14 @@ move can start. Timeout, shutdown, cancellation or an asserted swap signal
 rejects arming. Release is checked after acquisition stops. Z stepper OIDs
 must belong to the swap-input MCU; ADC pins must belong to the pressure MCU.
 
+Nozzle-contact probing sets the K2 heatbreak fan to 60% and waits four seconds
+for it to slow before arming. The speed stays reduced for the probe session and
+is restored when the session ends or fails. The extruder motor fan remains at
+its normal speed. `probe_heatbreak_fan_limit` and
+`probe_heatbreak_fan_settle` in `[prtouch]` configure this behavior. The
+partial-power tachometer reading is unreliable; verify actual heatbreak fan
+rotation and cooling on each printer model.
+
 Upstream response subscriptions retain separate acknowledgment state for each
 source and OID. The wire protocol lacks a transaction ID, so delayed replies
 and controller-specific acknowledgment timing remain hardware qualification

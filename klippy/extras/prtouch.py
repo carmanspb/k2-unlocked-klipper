@@ -208,6 +208,12 @@ class PRTouchEndstopWrapper:
         self.pres_arm_settle = config.getfloat(
             "pres_arm_settle", 0.050, minval=0.0
         )
+        self.probe_heatbreak_fan_limit = config.getfloat(
+            "probe_heatbreak_fan_limit", 0.60, above=0.0, maxval=1.0)
+        self.probe_heatbreak_fan_settle = config.getfloat(
+            "probe_heatbreak_fan_settle", 4.0, minval=0.0)
+        self._saved_heatbreak_fan = None
+        self._probe_fan_scope_depth = 0
 
         # HOME_Z_PRECISE: multi-sample Z home (same probe / z_offset as G28 Z)
         self.home_xy = config.getfloatlist("home_xy", (175.0, 175.0), count=2)
@@ -705,8 +711,54 @@ class PRTouchEndstopWrapper:
         self._last_home_wait_result = result
         return result
 
+    def _prepare_heatbreak_fan(self):
+        if self._saved_heatbreak_fan is not None:
+            return
+        fan = self.printer.lookup_object("heater_fan heatbreak_fan", None)
+        limit = self.probe_heatbreak_fan_limit
+        if fan is None or fan.fan_speed <= limit:
+            return
+        self._saved_heatbreak_fan = (fan, fan.fan_speed)
+        try:
+            fan.fan_speed = limit
+            if fan.last_speed > limit:
+                fan.callback(self.reactor.monotonic())
+                self.reactor.pause(
+                    self.reactor.monotonic()
+                    + self.probe_heatbreak_fan_settle)
+        except Exception:
+            self._restore_heatbreak_fan()
+            raise
+
+    def _restore_heatbreak_fan(self):
+        saved, self._saved_heatbreak_fan = self._saved_heatbreak_fan, None
+        if saved is None:
+            return
+        fan, previous_speed = saved
+        if fan.fan_speed == self.probe_heatbreak_fan_limit:
+            fan.fan_speed = previous_speed
+            try:
+                fan.callback(self.reactor.monotonic())
+            except Exception:
+                logging.exception("prtouch: restoring heatbreak fan failed")
+
+    @contextmanager
+    def _probe_fan_scope(self):
+        self._probe_fan_scope_depth += 1
+        try:
+            yield
+        finally:
+            self._probe_fan_scope_depth -= 1
+            if not self._probe_fan_scope_depth:
+                self._restore_heatbreak_fan()
+
     def probe_prepare(self, hmove):
-        self._arm()
+        self._prepare_heatbreak_fan()
+        try:
+            self._arm()
+        except Exception:
+            self._restore_heatbreak_fan()
+            raise
 
     def _report_probe_diagnostic(self, log_only=False):
         armed = self._armed
@@ -865,22 +917,30 @@ class PRTouchEndstopWrapper:
             and not getattr(hmove, "force_stop_requested", False)
         )
         self._last_probe_cleanup_ok = False
-        if self._armed:
-            try:
-                if no_step_trigger:
-                    self._report_probe_diagnostic(log_only=True)
-                elif self._last_probe_no_trigger:
-                    self._report_probe_diagnostic()
-            finally:
-                self._disarm(verify_release=True)
-                self._last_probe_cleanup_ok = True
+        try:
+            if self._armed:
+                try:
+                    if no_step_trigger:
+                        self._report_probe_diagnostic(log_only=True)
+                    elif self._last_probe_no_trigger:
+                        self._report_probe_diagnostic()
+                finally:
+                    self._disarm(verify_release=True)
+                    self._last_probe_cleanup_ok = True
+        except Exception:
+            self._restore_heatbreak_fan()
+            raise
 
     def multi_probe_begin(self, always_restore_toolhead=False):
         pass
 
     def multi_probe_end(self):
-        if self._armed:
-            self._disarm()
+        try:
+            if self._armed:
+                self._disarm()
+        finally:
+            if not self._probe_fan_scope_depth:
+                self._restore_heatbreak_fan()
 
     def _handle_homing_move_begin(self, hmove):
         if self in hmove.get_mcu_endstops():
@@ -971,6 +1031,10 @@ class PRTouchEndstopWrapper:
         return epos[:3]
 
     def _multi_sample_probe_z(self, gcmd=None, expected_z=None):
+        with self._probe_fan_scope():
+            return self._collect_probe_z_samples(gcmd, expected_z)
+
+    def _collect_probe_z_samples(self, gcmd=None, expected_z=None):
         samples = self.home_samples
         max_samples = max(self.home_max_samples, samples)
         max_noisy = self.home_max_noisy

@@ -150,6 +150,68 @@ class PRTouchTests(unittest.TestCase):
             log_only=True)
         wrapper._disarm.assert_called_once_with(verify_release=True)
 
+    def test_probe_session_slows_only_heatbreak_fan_and_restores(self):
+        wrapper = self.wrapper
+        self.assertEqual(wrapper.probe_heatbreak_fan_settle, 4.0)
+        fan = self.printer.objects['heater_fan heatbreak_fan'] = mock.Mock(
+            fan_speed=1.0, last_speed=1.0)
+        motor = self.printer.objects['controller_fan extruder_motor_fan'] = (
+            mock.Mock(fan_speed=1.0, last_speed=1.0))
+        wrapper.reactor.pause = mock.Mock()
+
+        wrapper._prepare_heatbreak_fan()
+        wrapper._prepare_heatbreak_fan()
+        self.assertEqual((fan.fan_speed, motor.fan_speed), (0.6, 1.0))
+        fan.callback.assert_called_once()
+        wrapper.reactor.pause.assert_called_once()
+        motor.callback.assert_not_called()
+        wrapper.multi_probe_end()
+        self.assertEqual((fan.fan_speed, motor.fan_speed), (1.0, 1.0))
+        self.assertEqual(fan.callback.call_count, 2)
+
+    def test_precise_home_keeps_heatbreak_fan_slow_across_touches(self):
+        wrapper = self.wrapper
+        fan = self.printer.objects['heater_fan heatbreak_fan'] = mock.Mock(
+            fan_speed=1.0, last_speed=1.0)
+        wrapper.reactor.pause = mock.Mock()
+
+        with wrapper._probe_fan_scope():
+            wrapper._prepare_heatbreak_fan()
+            wrapper.multi_probe_end()
+            wrapper._prepare_heatbreak_fan()
+            wrapper.multi_probe_end()
+            self.assertEqual(fan.fan_speed, 0.6)
+            wrapper.reactor.pause.assert_called_once()
+
+        self.assertEqual(fan.fan_speed, 1.0)
+        self.assertEqual(fan.callback.call_count, 2)
+
+    def test_probe_arm_failure_restores_heatbreak_fan(self):
+        wrapper = self.wrapper
+        fan = self.printer.objects['heater_fan heatbreak_fan'] = mock.Mock(
+            fan_speed=1.0, last_speed=1.0)
+        wrapper.reactor.pause = mock.Mock()
+        wrapper._arm = mock.Mock(side_effect=RuntimeError('arm failed'))
+
+        with self.assertRaisesRegex(RuntimeError, 'arm failed'):
+            wrapper.probe_prepare(None)
+
+        self.assertEqual(fan.fan_speed, 1.0)
+        self.assertIsNone(wrapper._saved_heatbreak_fan)
+
+    def test_probe_fan_restores_when_settle_fails(self):
+        wrapper = self.wrapper
+        fan = self.printer.objects['heater_fan heatbreak_fan'] = mock.Mock(
+            fan_speed=1.0, last_speed=1.0)
+        wrapper.reactor.pause = mock.Mock(
+            side_effect=RuntimeError('settle stopped'))
+
+        with self.assertRaisesRegex(RuntimeError, 'settle stopped'):
+            wrapper._prepare_heatbreak_fan()
+
+        self.assertEqual(fan.fan_speed, 1.0)
+        self.assertEqual(fan.callback.call_count, 2)
+
     def test_arm_rejects_swap_still_asserted_after_settling(self):
         wrapper = self.wrapper
         wrapper._disarm = mock.Mock()

@@ -7,7 +7,7 @@ from . import fan
 
 PIN_MIN_TIME = 0.100
 
-class ControllerFan:
+class ControllerFan(fan.AutomaticFanSpeedControl):
     def __init__(self, config):
         self.printer = config.get_printer()
         self.printer.register_event_handler("klippy:ready", self.handle_ready)
@@ -26,6 +26,7 @@ class ControllerFan:
         self.heater_names = config.getlist("heater", ("extruder",))
         self.last_on = self.idle_timeout
         self.last_speed = 0.
+        self.register_speed_command(config)
     def handle_connect(self):
         # Heater lookup
         pheaters = self.printer.lookup_object('heaters')
