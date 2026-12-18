@@ -826,7 +826,9 @@ class BoxChangeEngine:
             )
             return
         if live.filament_detected is None:
-            raise gcmd.error("[BOX]: Printhead filament sensor state is unavailable")
+            raise gcmd.error(
+                "[BOX]: Printhead filament sensor state is unavailable"
+            )
         self._op_start(
             "unload",
             live.loaded_slot,

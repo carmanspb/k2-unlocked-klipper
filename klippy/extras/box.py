@@ -5193,7 +5193,9 @@ class Box:
                 if not self.is_physical_slot(live.loaded_slot):
                     raise BoxError("CFS loaded-slot state is unavailable")
                 if live.filament_detected is None:
-                    raise BoxError("Printhead filament sensor state is unavailable")
+                    raise BoxError(
+                        "Printhead filament sensor state is unavailable"
+                    )
                 slot = live.loaded_slot
                 driver, address, local = self._driver_for_slot(slot)
                 if self.snapped_slot(live) == slot:
