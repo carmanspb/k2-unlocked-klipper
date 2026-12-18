@@ -370,6 +370,41 @@ class CFSPipelineTests(unittest.TestCase):
         self.box._watch_loaded_box_offline(box.BoxSnapshot(loaded_slot=None))
         self.box.pause_print.assert_called_once()
 
+    def test_loaded_unload_parks_before_wait_and_shapes_after_cut(self):
+        from extras.box_change import ChangeRequest
+
+        engine = self.box.change_engine
+        request = ChangeRequest(target=None, source=0, flush=False,
+                                print_context=False)
+        live = box.BoxSnapshot(loaded_slot=0, filament_detected=True)
+        motion = mock.Mock()
+        engine._remember_hotend_filament = mock.Mock()
+        engine._clear_active_spool = mock.Mock()
+        engine._purge_temperature = mock.Mock(return_value=220)
+        engine._enter_service = mock.Mock()
+        engine._start_heat = motion.heat
+        engine._wait_for_heat = motion.wait
+        engine._move_to_wastebin = motion.park
+        engine._cutter_ready = lambda: True
+        engine._cut_filament = motion.cut
+        engine._relative_extrude = motion.extrude
+        self.box.tail_loaded = lambda snapshot: False
+        self.box.filament_detected = lambda: True
+        self.box.retract_for_cut = motion.retract
+        self.box.physical_unload = motion.rewind
+        generation = self.box.fault_generation
+
+        engine._unload_physical(None, request, live, generation)
+
+        self.assertEqual([call[0] for call in motion.mock_calls], [
+            'heat', 'park', 'wait', 'retract', 'cut', 'park',
+            'extrude', 'extrude', 'rewind',
+        ])
+        self.assertEqual(
+            [call.args[1] for call in motion.extrude.call_args_list],
+            [2.0, -2.0],
+        )
+
     def test_unload_retry_requires_independent_release_checkpoint(self):
         from extras.box_change import ChangeRequest
         engine = self.box.change_engine
