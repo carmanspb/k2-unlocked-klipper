@@ -12,6 +12,24 @@ from extras.motion_limits import saved_motion
 from test_managed_homing import EventPrinter
 
 
+class NozzleCleanCommandTests(unittest.TestCase):
+    def test_scraper_only_pass_skips_pad(self):
+        from extras.box import Box
+
+        box = Box.__new__(Box)
+        box.printer = mock.Mock()
+        box.printer.lookup_object.return_value.get_position.return_value = (
+            10., 20., 5., 0.)
+        box.nozzle_clean = mock.Mock()
+        command = mock.Mock()
+        command.get_int.side_effect = (
+            lambda key, default=0, **_kw: 0 if key == 'SCRUB' else default)
+
+        box.cmd_nozzle_clean(command)
+
+        box.nozzle_clean.assert_called_once_with(scrub_pad=False)
+
+
 class ServiceMotionTests(unittest.TestCase):
     def setUp(self):
         self.printer = EventPrinter()

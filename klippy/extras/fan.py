@@ -101,6 +101,27 @@ class FanTachometer:
             rpm = None
         return {'rpm': rpm}
 
+
+class AutomaticFanSpeedControl:
+    """G-code speed setting shared by heater and controller fans."""
+
+    def register_speed_command(self, config):
+        self.configured_fan_speed = self.fan_speed
+        name = config.get_name().split(' ', 1)[1]
+        gcode = config.get_printer().lookup_object('gcode')
+        gcode.register_mux_command(
+            'SET_AUTOMATIC_FAN_SPEED', 'FAN', name,
+            self.cmd_SET_AUTOMATIC_FAN_SPEED,
+            desc='Set the running speed of an automatic fan')
+
+    def cmd_SET_AUTOMATIC_FAN_SPEED(self, gcmd):
+        reset = gcmd.get_int('RESET', 0, minval=0, maxval=1)
+        if reset:
+            self.fan_speed = self.configured_fan_speed
+        else:
+            self.fan_speed = gcmd.get_float('SPEED', minval=0., maxval=1.)
+        self.callback(self.printer.get_reactor().monotonic())
+
 class PrinterFan:
     def __init__(self, config):
         self.fan = Fan(config)

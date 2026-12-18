@@ -36,6 +36,14 @@ move can start. Timeout, shutdown, cancellation or an asserted swap signal
 rejects arming. Release is checked after acquisition stops. Z stepper OIDs
 must belong to the swap-input MCU; ADC pins must belong to the pressure MCU.
 
+Nozzle-contact probing sets the K2 heatbreak fan to 60% and waits four seconds
+for it to slow before arming. The speed stays reduced for the probe session and
+is restored when the session ends or fails. The extruder motor fan remains at
+its normal speed. `probe_heatbreak_fan_limit` and
+`probe_heatbreak_fan_settle` in `[prtouch]` configure this behavior. The
+partial-power tachometer reading is unreliable; verify actual heatbreak fan
+rotation and cooling on each printer model.
+
 Upstream response subscriptions retain separate acknowledgment state for each
 source and OID. The wire protocol lacks a transaction ID, so delayed replies
 and controller-specific acknowledgment timing remain hardware qualification
@@ -45,8 +53,9 @@ travel distance; they do not turn arbitrary errors into retries.
 ## Direct operations
 
 `HOME_Z_PRECISE` performs bounded multi-sample contact homing in a managed
-homing session. It homes missing axes and cleans once by default. `CLEAN=0`
-lets a caller that already cleaned the nozzle avoid a second wipe. By default
+homing session. It homes missing axes and prepares the nozzle for contact by
+default. `CLEAN=0` lets a caller that already prepared it avoid another heat
+and cleaning cycle. By default
 it travels to configured `home_xy` and uses the
 profile's `z_offset`. `CURRENT_XY=1` instead stays at the current X/Y and sets
 nozzle contact to Z zero; it requires known XYZ. `PRINT_TEMP` optionally applies
@@ -54,8 +63,16 @@ configured thermal-expansion compensation. The K2 `G28 Z` sequence still uses
 the probe for a single-contact home.
 
 The precision mode defaults to three accepted contacts. Shared `PREPARE_Z`
-clears the mesh, homes missing axes, cleans once, aligns the independent Z
-motors when present, and calls `HOME_Z_PRECISE CLEAN=0`. `START_PRINT` and
+clears the mesh, homes missing axes, moves the nozzle to the waste area,
+heats it to the last known material temperature (or the 220 C fallback),
+scrubs it, cools it to 140 C, and gives it a final scraper pass. It then
+turns the heater off and pauses over the waste area before contact. It then
+aligns the independent Z motors when present and calls
+`HOME_Z_PRECISE CLEAN=0`. The original nozzle target is restored even if
+preparation or probing fails. `CLEAN_TEMP` overrides the cleaning temperature
+for a standalone command or `PREPARE_Z`. No filament is extruded, and a clear
+filament sensor does not skip cleaning because residue may remain on the tip.
+`START_PRINT` and
 the K2 Plus `Z_TILT_ADJUST` use this same path. K2 Plus uses monitored bottom
 alignment before its fast contact home; K2 Pro takes an initial contact to
 establish safe Z travel. Failure invalidates homing state and runs coordinated
@@ -85,11 +102,9 @@ pressure thresholds, both start acknowledgments, endstop termination, release,
 loss of either controller, cancellation during arming, repeatability, thermal
 compensation and scrub behavior. Check the exact profile's existing primary
 probe and mixed workflow after enabling the secondary driver.
-No live contact probing, cleaning, deployment or flashing was performed.
-
 ## Cartographer reference command
 
-Cartographer commissioning calls `HOME_Z_PRECISE CURRENT_XY=1 CLEAN=0` after
+Cartographer commissioning calls `HOME_Z_PRECISE CURRENT_XY=1 CLEAN=1` after
 its own `G28` and move to the reference point. This uses the same bounded
 sampling and managed cancellation as center homing, without travel to `home_xy`.
 `PRTOUCH_HOME` and `PRTOUCH_HOME_Z` were removed; migrate callers to

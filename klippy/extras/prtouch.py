@@ -154,6 +154,11 @@ class PRTouchEndstopWrapper:
         # Always consume PrinterProbe knobs so they stay valid when
         # register_as_probe is false (otherwise Klipper errors unused options).
         self.sample_count = config.getint("samples", 1, minval=1)
+        self.touch_temperature = config.getfloat(
+            "touch_temperature", 140.0, above=0.0, maxval=150.0)
+        self.clean_fallback_temperature = config.getfloat(
+            "clean_fallback_temperature", 220.0,
+            minval=self.touch_temperature)
         self.samples_result = config.getchoice(
             "samples_result", ["median", "average"], "average"
         )
@@ -203,6 +208,12 @@ class PRTouchEndstopWrapper:
         self.pres_arm_settle = config.getfloat(
             "pres_arm_settle", 0.050, minval=0.0
         )
+        self.probe_heatbreak_fan_limit = config.getfloat(
+            "probe_heatbreak_fan_limit", 0.60, above=0.0, maxval=1.0)
+        self.probe_heatbreak_fan_settle = config.getfloat(
+            "probe_heatbreak_fan_settle", 4.0, minval=0.0)
+        self._saved_heatbreak_fan = None
+        self._probe_fan_scope_depth = 0
 
         # HOME_Z_PRECISE: multi-sample Z home (same probe / z_offset as G28 Z)
         self.home_xy = config.getfloatlist("home_xy", (175.0, 175.0), count=2)
@@ -357,6 +368,10 @@ class PRTouchEndstopWrapper:
             "HOME_Z_PRECISE",
             self.cmd_HOME_Z_PRECISE,
             desc=self.cmd_HOME_Z_PRECISE_help,
+        )
+        self.gcode.register_command(
+            "PREPARE_Z", self.cmd_PREPARE_Z,
+            desc="Clean the nozzle, align Z when available, and set precise Z",
         )
         self.gcode.register_command(
             "PRTOUCH_SCRUB",
@@ -554,8 +569,10 @@ class PRTouchEndstopWrapper:
         }
 
     def _query_swap_triggered(self):
-        toolhead = self.printer.lookup_object("toolhead")
-        print_time = toolhead.get_last_move_time()
+        # Query at the main MCU's current time. The last planned toolhead
+        # move can be older than pressure arming while motion is idle.
+        print_time = self.step_mcu.estimated_print_time(
+            self.reactor.monotonic())
         return bool(self.mcu_endstop.query_endstop(print_time))
 
     def _wait_for_swap_release(self):
@@ -653,6 +670,17 @@ class PRTouchEndstopWrapper:
                 "start_prtouch_pres",
                 0x40,
             )
+            self._check_operation()
+            # The pressure MCU suppresses contact detection for lmt_dead
+            # acquisition samples. Wait through that window before checking
+            # the swap line or allowing Klipper to start probe motion.
+            arm_settle = max(
+                self.pres_arm_settle,
+                (lmt_dead + 8) * self.pres_acq_tkms / 1000.0)
+            if arm_settle:
+                self.reactor.pause(
+                    self.reactor.monotonic() + arm_settle)
+            self._check_operation()
             if self._query_swap_triggered():
                 raise self.printer.command_error(
                     "prtouch: swap endstop asserted after arm — refusing probe"
@@ -660,17 +688,7 @@ class PRTouchEndstopWrapper:
         except Exception:
             self._disarm(swallow=True)
             raise
-        self._check_operation()
         self._armed = True
-        # Keep the first probe move clear of cross-MCU arm acknowledgments.
-        try:
-            if self.pres_arm_settle:
-                self.reactor.pause(
-                    self.reactor.monotonic() + self.pres_arm_settle)
-            self._check_operation()
-        except Exception:
-            self._disarm(swallow=True)
-            raise
 
     def home_start(
         self, print_time, sample_time, sample_count, rest_time, triggered=True
@@ -693,10 +711,56 @@ class PRTouchEndstopWrapper:
         self._last_home_wait_result = result
         return result
 
-    def probe_prepare(self, hmove):
-        self._arm()
+    def _prepare_heatbreak_fan(self):
+        if self._saved_heatbreak_fan is not None:
+            return
+        fan = self.printer.lookup_object("heater_fan heatbreak_fan", None)
+        limit = self.probe_heatbreak_fan_limit
+        if fan is None or fan.fan_speed <= limit:
+            return
+        self._saved_heatbreak_fan = (fan, fan.fan_speed)
+        try:
+            fan.fan_speed = limit
+            if fan.last_speed > limit:
+                fan.callback(self.reactor.monotonic())
+                self.reactor.pause(
+                    self.reactor.monotonic()
+                    + self.probe_heatbreak_fan_settle)
+        except Exception:
+            self._restore_heatbreak_fan()
+            raise
 
-    def _report_probe_diagnostic(self):
+    def _restore_heatbreak_fan(self):
+        saved, self._saved_heatbreak_fan = self._saved_heatbreak_fan, None
+        if saved is None:
+            return
+        fan, previous_speed = saved
+        if fan.fan_speed == self.probe_heatbreak_fan_limit:
+            fan.fan_speed = previous_speed
+            try:
+                fan.callback(self.reactor.monotonic())
+            except Exception:
+                logging.exception("prtouch: restoring heatbreak fan failed")
+
+    @contextmanager
+    def _probe_fan_scope(self):
+        self._probe_fan_scope_depth += 1
+        try:
+            yield
+        finally:
+            self._probe_fan_scope_depth -= 1
+            if not self._probe_fan_scope_depth:
+                self._restore_heatbreak_fan()
+
+    def probe_prepare(self, hmove):
+        self._prepare_heatbreak_fan()
+        try:
+            self._arm()
+        except Exception:
+            self._restore_heatbreak_fan()
+            raise
+
+    def _report_probe_diagnostic(self, log_only=False):
         armed = self._armed
         ack = dict(self._last_ack or {})
         swap_triggered = None
@@ -805,7 +869,7 @@ class PRTouchEndstopWrapper:
             )
         tri_chxs = params.get("tri_chxs")
         tri_text = "n/a" if tri_chxs is None else "0x%02x" % tri_chxs
-        self.gcode.respond_info(
+        report = (
             "PRTouch probe diagnostic:\n"
             "armed=%s arm_ack=(err=%s expar0=%s expar1=%s) "
             "swap_triggered=%s buffer_frozen=%s tri_chxs=%s "
@@ -834,8 +898,18 @@ class PRTouchEndstopWrapper:
                 pressures,
             )
         )
+        if log_only:
+            logging.warning(report)
+        else:
+            self.gcode.respond_info(report)
 
     def probe_finish(self, hmove):
+        no_step_trigger = (
+            self._probing_move_active
+            and bool(getattr(hmove, "triggered_endstops", ()))
+            and any(sp.start_pos == sp.trig_pos
+                    for sp in getattr(hmove, "stepper_positions", ()))
+        )
         self._last_probe_no_trigger = (
             self._probing_move_active
             and self._last_home_wait_result == 0.0
@@ -843,20 +917,30 @@ class PRTouchEndstopWrapper:
             and not getattr(hmove, "force_stop_requested", False)
         )
         self._last_probe_cleanup_ok = False
-        if self._armed:
-            try:
-                if self._last_probe_no_trigger:
-                    self._report_probe_diagnostic()
-            finally:
-                self._disarm(verify_release=True)
-                self._last_probe_cleanup_ok = True
+        try:
+            if self._armed:
+                try:
+                    if no_step_trigger:
+                        self._report_probe_diagnostic(log_only=True)
+                    elif self._last_probe_no_trigger:
+                        self._report_probe_diagnostic()
+                finally:
+                    self._disarm(verify_release=True)
+                    self._last_probe_cleanup_ok = True
+        except Exception:
+            self._restore_heatbreak_fan()
+            raise
 
     def multi_probe_begin(self, always_restore_toolhead=False):
         pass
 
     def multi_probe_end(self):
-        if self._armed:
-            self._disarm()
+        try:
+            if self._armed:
+                self._disarm()
+        finally:
+            if not self._probe_fan_scope_depth:
+                self._restore_heatbreak_fan()
 
     def _handle_homing_move_begin(self, hmove):
         if self in hmove.get_mcu_endstops():
@@ -940,13 +1024,20 @@ class PRTouchEndstopWrapper:
         speed = gcmd.get_float("PROBE_SPEED", self.speed, above=0.0)
         pos = toolhead.get_position()
         pos[2] = self.z_position
-        epos = self.probing_move(pos, speed, gcmd)
+        try:
+            epos = self.probing_move(pos, speed, gcmd)
+        finally:
+            self.multi_probe_end()
         self.gcode.respond_info(
             "probe at %.3f,%.3f is z=%.6f" % (epos[0], epos[1], epos[2])
         )
         return epos[:3]
 
     def _multi_sample_probe_z(self, gcmd=None, expected_z=None):
+        with self._probe_fan_scope():
+            return self._collect_probe_z_samples(gcmd, expected_z)
+
+    def _collect_probe_z_samples(self, gcmd=None, expected_z=None):
         samples = self.home_samples
         max_samples = max(self.home_max_samples, samples)
         max_noisy = self.home_max_noisy
@@ -1039,8 +1130,8 @@ class PRTouchEndstopWrapper:
         return True
 
     cmd_HOME_Z_PRECISE_help = (
-        "Home missing axes, clean once, and set multi-sample nozzle Z. "
-        "CLEAN=0 skips the wipe when the caller already cleaned. "
+        "Home missing axes, clean at the waste area, and set precise Z. "
+        "CLEAN=0 reuses an already prepared nozzle. "
         "CURRENT_XY=1 sets contact zero at the current X/Y position. "
         "Optional PRINT_TEMP applies thermal_expansion compensation."
     )
@@ -1051,10 +1142,110 @@ class PRTouchEndstopWrapper:
         temp, _target = heater.get_temp(self.reactor.monotonic())
         return float(temp)
 
+    @contextmanager
+    def _nozzle_ready_for_touch(self, preserve_xy=False, clean_temp=None):
+        """Clean at the waste area, then hold a safe touch temperature."""
+        toolhead = self.printer.lookup_object("toolhead")
+        heater = self.printer.lookup_object("heaters").lookup_heater(
+            "extruder")
+        _temperature, saved_target = heater.get_temp(
+            self.reactor.monotonic())
+        sequence = self.printer.lookup_object("k2_homing_sequence", None)
+        clearance = sequence.clearance if sequence is not None else 5.0
+        if (sequence is not None
+                and self.touch_temperature > sequence.probe_max_temperature):
+            raise self.printer.command_error(
+                "Touch temperature exceeds the Z probe limit")
+        start = toolhead.get_position()[:2]
+        if toolhead.get_position()[2] < clearance:
+            toolhead.manual_move([None, None, clearance], self.lift_speed)
+            toolhead.wait_moves()
+        box = self.printer.lookup_object("box", None)
+        if box is None:
+            raise self.printer.command_error(
+                "Precise Z cleaning requires the nozzle service area")
+        detected, sensor_error = box.get_filament_sensor_state()
+        previous = box.hotend_filament()
+        if clean_temp is None:
+            clean_temp = (previous.get("temperature") if previous else None)
+        if clean_temp is None:
+            clean_temp = self.clean_fallback_temperature
+        clean_temp = float(clean_temp)
+        touch_temp = self.touch_temperature
+        if clean_temp < touch_temp:
+            clean_temp = touch_temp
+        if not math.isfinite(clean_temp):
+            raise self.printer.command_error(
+                "Invalid nozzle cleaning temperature")
+        logging.info(
+            "prtouch: cleaning for precise Z at %.0f C "
+            "(filament_detected=%s sensor_error=%s)",
+            clean_temp, detected, sensor_error)
+        try:
+            # Finish the move before heating: the nozzle must not ooze over
+            # the print bed while it approaches the cleaning temperature.
+            self.gcode.run_script_from_command("BOX_GO_TO_WASTEBIN")
+            toolhead.wait_moves()
+            self.gcode.run_script_from_command("M109 S%g" % clean_temp)
+            self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=0")
+            if clean_temp > touch_temp:
+                self.gcode.run_script_from_command("M109 S%g" % touch_temp)
+            # Remove anything deposited while cooling, at the same service
+            # location. No second heating cycle is required.
+            self.gcode.run_script_from_command(
+                "NOZZLE_CLEAN RETURN=0 SCRUB=0")
+            # Keep heater PWM off during load-cell contact measurements. Let
+            # the nozzle relax at the waste area after its scraper stroke.
+            self.gcode.run_script_from_command("M104 S0")
+            toolhead.dwell(2.0)
+            toolhead.wait_moves()
+            # Subsequent probe moves use toolhead.manual_move directly. Exit
+            # the rear service area through its routed corridor first.
+            target_xy = start if preserve_xy else self.home_xy
+            box.service_zone.manual_move(
+                [target_xy[0], target_xy[1], None, None],
+                box.travel_velocity / 60.0)
+            toolhead.wait_moves()
+            yield
+        finally:
+            self.gcode.run_script_from_command("M104 S%g" % saved_target)
+
+    def cmd_PREPARE_Z(self, gcmd):
+        require_z_homing_allowed(self.printer, gcmd)
+        tilt_available = self.printer.lookup_object("z_tilt", None) is not None
+        tilt = gcmd.get_int("TILT", int(tilt_available), minval=0, maxval=1)
+        if tilt and not tilt_available:
+            raise gcmd.error("TILT=1 requires Z tilt support")
+        clean_temp = gcmd.get_float("CLEAN_TEMP", None,
+                                    minval=self.touch_temperature)
+        sequence = self.printer.lookup_object("k2_homing_sequence", None)
+        if sequence is not None:
+            heater = self.printer.lookup_object("heaters").lookup_heater(
+                "extruder")
+            temperature, target = heater.get_temp(self.reactor.monotonic())
+            if max(temperature, target) > sequence.probe_max_temperature:
+                raise gcmd.error("Cool the nozzle before preparing Z")
+        self.gcode.run_script_from_command("BED_MESH_CLEAR")
+        self.gcode.run_script_from_command("HOME_IF_NEEDED AXIS=XYZ")
+        with self._nozzle_ready_for_touch(clean_temp=clean_temp):
+            if tilt:
+                params = gcmd.get_command_parameters()
+                args = ["%s=%s" % (key, value)
+                        for key, value in params.items()
+                        if key not in ("TILT", "CLEAN_TEMP")]
+                if "SAMPLES" not in params:
+                    args.append("SAMPLES=3")
+                self.gcode.run_script_from_command(
+                    "Z_TILT_ADJUST_BASE " + " ".join(args))
+            self.gcode.run_script_from_command("HOME_Z_PRECISE CLEAN=0")
+
     def cmd_HOME_Z_PRECISE(self, gcmd):
         require_z_homing_allowed(self.printer, gcmd)
         current_xy = bool(gcmd.get_int("CURRENT_XY", 0, minval=0, maxval=1))
         clean = bool(gcmd.get_int("CLEAN", 1, minval=0, maxval=1))
+        clean_temp = (gcmd.get_float("CLEAN_TEMP", None,
+                                     minval=self.touch_temperature)
+                      if clean else None)
         sequence = self.printer.lookup_object("k2_homing_sequence", None)
         if sequence is not None:
             heater = self.printer.lookup_object("heaters").lookup_heater(
@@ -1073,15 +1264,10 @@ class PRTouchEndstopWrapper:
                     "G28 " + " ".join(axis.upper() for axis in missing))
             # The K2 sequence wipes during G28 Z. Other homing paths, such
             # as the bundled safe_z_home profile, do not.
-        if clean and (current_xy or "z" in homed or sequence is None):
-            # The wipe travels through the service zone. A prior contact
-            # home may have left the nozzle on the bed.
-            clearance = (sequence.clearance if sequence is not None else 5.0)
-            if toolhead.get_position()[2] < clearance:
-                toolhead.manual_move(
-                    [None, None, clearance], self.lift_speed)
-                toolhead.wait_moves()
-            self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=1")
+        if clean:
+            with self._nozzle_ready_for_touch(
+                    preserve_xy=current_xy, clean_temp=clean_temp):
+                return self._managed_home(gcmd, current_xy=current_xy)
         return self._managed_home(gcmd, current_xy=current_xy)
 
     def _managed_home(self, gcmd, current_xy=False):
@@ -1280,6 +1466,10 @@ class PRTouchEndstopWrapper:
     )
 
     def cmd_PRTOUCH_SCRUB(self, gcmd):
+        with self._probe_fan_scope():
+            return self._cmd_PRTOUCH_SCRUB(gcmd)
+
+    def _cmd_PRTOUCH_SCRUB(self, gcmd):
         if self._extended_zone is None:
             raise gcmd.error("PRTOUCH_SCRUB requires [extended_zone_transform]")
         self.gcode.run_script_from_command("HOME_IF_NEEDED AXIS=XYZ")

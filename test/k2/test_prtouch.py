@@ -15,6 +15,11 @@ from test_managed_homing import EventPrinter
 
 
 class PRTouchTests(unittest.TestCase):
+    TOUCH_CLEAN = [
+        'BOX_GO_TO_WASTEBIN', 'M109 S220', 'NOZZLE_CLEAN RETURN=0',
+        'M109 S140', 'NOZZLE_CLEAN RETURN=0 SCRUB=0',
+        'M104 S0', 'M104 S0']
+
     def setUp(self):
         self.build()
 
@@ -41,6 +46,13 @@ class PRTouchTests(unittest.TestCase):
         self.main.get_constant_float.return_value = 1000000.
         self.nozzle.get_constant_float.return_value = 1000000.
         printer.objects["toolhead"].get_position.return_value = [1., 2., 3., 0.]
+        self.heater = printer.objects['heaters'] = mock.Mock()
+        self.heater.lookup_heater.return_value.get_temp.return_value = (
+            25., 0.)
+        self.box = printer.objects['box'] = mock.Mock()
+        self.box.hotend_filament.return_value = None
+        self.box.get_filament_sensor_state.return_value = (None, None)
+        self.box.travel_velocity = 1800.
         self.wrapper = prtouch.load_config(self.config)
 
     def test_upstream_ack_subscriptions_and_configuration(self):
@@ -60,6 +72,7 @@ class PRTouchTests(unittest.TestCase):
         names = [call.args[0] for call in
                  self.printer.gcode.register_command.call_args_list]
         self.assertIn('HOME_Z_PRECISE', names)
+        self.assertIn('PREPARE_Z', names)
         self.assertNotIn('PRTOUCH_HOME', names)
         self.assertNotIn('PRTOUCH_HOME_Z', names)
 
@@ -94,18 +107,160 @@ class PRTouchTests(unittest.TestCase):
         events = []
         wrapper._run_checked = mock.Mock(
             side_effect=lambda source, *args: events.append(source))
-        wrapper._query_swap_triggered = mock.Mock(return_value=False)
+        wrapper._query_swap_triggered = mock.Mock(
+            side_effect=lambda: events.append('query') or False)
         wrapper._check_operation = mock.Mock()
         original_pause = wrapper.reactor.pause
+        delays = []
 
         def pause(deadline):
             events.append('pause')
+            delays.append(deadline - wrapper.reactor.monotonic())
             return original_pause(deadline)
 
         wrapper.reactor.pause = pause
         wrapper._arm()
         self.assertTrue(wrapper._armed)
-        self.assertEqual(events, ['pause', 'step', 'pres', 'pause'])
+        self.assertEqual(events, ['pause', 'step', 'pres', 'pause', 'query'])
+        self.assertAlmostEqual(delays[-1], 0.134375)
+
+    def test_swap_query_uses_current_mcu_time(self):
+        wrapper = self.wrapper
+        wrapper.mcu_endstop.query_endstop.return_value = 0
+        wrapper._query_swap_triggered()
+        wrapper.step_mcu.estimated_print_time.assert_called_once_with(
+            wrapper.reactor.monotonic())
+        wrapper.mcu_endstop.query_endstop.assert_called_once_with(
+            wrapper.step_mcu.estimated_print_time.return_value)
+
+    def test_zero_step_probe_trigger_logs_pressure_diagnostic(self):
+        wrapper = self.wrapper
+        wrapper._armed = True
+        wrapper._probing_move_active = True
+        wrapper._last_home_wait_result = 1.0
+        wrapper._report_probe_diagnostic = mock.Mock()
+        wrapper._disarm = mock.Mock()
+        hmove = mock.Mock(
+            triggered_endstops=('probe',), force_stop_requested=False,
+            stepper_positions=[mock.Mock(start_pos=12, trig_pos=12)])
+
+        wrapper.probe_finish(hmove)
+
+        wrapper._report_probe_diagnostic.assert_called_once_with(
+            log_only=True)
+        wrapper._disarm.assert_called_once_with(verify_release=True)
+
+    def test_probe_session_slows_only_heatbreak_fan_and_restores(self):
+        wrapper = self.wrapper
+        self.assertEqual(wrapper.probe_heatbreak_fan_settle, 4.0)
+        fan = self.printer.objects['heater_fan heatbreak_fan'] = mock.Mock(
+            fan_speed=1.0, last_speed=1.0)
+        motor = self.printer.objects['controller_fan extruder_motor_fan'] = (
+            mock.Mock(fan_speed=1.0, last_speed=1.0))
+        wrapper.reactor.pause = mock.Mock()
+
+        wrapper._prepare_heatbreak_fan()
+        wrapper._prepare_heatbreak_fan()
+        self.assertEqual((fan.fan_speed, motor.fan_speed), (0.6, 1.0))
+        fan.callback.assert_called_once()
+        wrapper.reactor.pause.assert_called_once()
+        motor.callback.assert_not_called()
+        wrapper.multi_probe_end()
+        self.assertEqual((fan.fan_speed, motor.fan_speed), (1.0, 1.0))
+        self.assertEqual(fan.callback.call_count, 2)
+
+    def test_precise_home_keeps_heatbreak_fan_slow_across_touches(self):
+        wrapper = self.wrapper
+        fan = self.printer.objects['heater_fan heatbreak_fan'] = mock.Mock(
+            fan_speed=1.0, last_speed=1.0)
+        wrapper.reactor.pause = mock.Mock()
+
+        with wrapper._probe_fan_scope():
+            wrapper._prepare_heatbreak_fan()
+            wrapper.multi_probe_end()
+            wrapper._prepare_heatbreak_fan()
+            wrapper.multi_probe_end()
+            self.assertEqual(fan.fan_speed, 0.6)
+            wrapper.reactor.pause.assert_called_once()
+
+        self.assertEqual(fan.fan_speed, 1.0)
+        self.assertEqual(fan.callback.call_count, 2)
+
+    def test_standalone_touch_restores_heatbreak_fan(self):
+        wrapper = self.wrapper
+        fan = self.printer.objects['heater_fan heatbreak_fan'] = mock.Mock(
+            fan_speed=1.0, last_speed=1.0)
+        wrapper.reactor.pause = mock.Mock()
+        toolhead = self.printer.objects['toolhead']
+        toolhead.get_status.return_value = {'homed_axes': 'xyz'}
+        toolhead.get_position.return_value = [175., 175., 5., 0.]
+        gcmd = mock.Mock()
+        gcmd.get_float.side_effect = lambda name, default, **kw: default
+
+        def touch(pos, speed, command):
+            wrapper._prepare_heatbreak_fan()
+            return [175., 175., 0.02, 0.]
+
+        wrapper.probing_move = mock.Mock(side_effect=touch)
+        self.assertEqual(wrapper._probe_one(gcmd), [175., 175., 0.02])
+        self.assertEqual(fan.fan_speed, 1.0)
+        self.assertIsNone(wrapper._saved_heatbreak_fan)
+
+    def test_scrub_keeps_fan_slow_until_command_finishes(self):
+        wrapper = self.wrapper
+        fan = self.printer.objects['heater_fan heatbreak_fan'] = mock.Mock(
+            fan_speed=1.0, last_speed=1.0)
+        wrapper.reactor.pause = mock.Mock()
+
+        def scrub(gcmd):
+            wrapper._prepare_heatbreak_fan()
+            wrapper.multi_probe_end()
+            wrapper._prepare_heatbreak_fan()
+            self.assertEqual(fan.fan_speed, 0.6)
+
+        wrapper._cmd_PRTOUCH_SCRUB = mock.Mock(side_effect=scrub)
+        wrapper.cmd_PRTOUCH_SCRUB(mock.Mock())
+        wrapper.reactor.pause.assert_called_once()
+        self.assertEqual(fan.fan_speed, 1.0)
+
+    def test_probe_arm_failure_restores_heatbreak_fan(self):
+        wrapper = self.wrapper
+        fan = self.printer.objects['heater_fan heatbreak_fan'] = mock.Mock(
+            fan_speed=1.0, last_speed=1.0)
+        wrapper.reactor.pause = mock.Mock()
+        wrapper._arm = mock.Mock(side_effect=RuntimeError('arm failed'))
+
+        with self.assertRaisesRegex(RuntimeError, 'arm failed'):
+            wrapper.probe_prepare(None)
+
+        self.assertEqual(fan.fan_speed, 1.0)
+        self.assertIsNone(wrapper._saved_heatbreak_fan)
+
+    def test_probe_fan_restores_when_settle_fails(self):
+        wrapper = self.wrapper
+        fan = self.printer.objects['heater_fan heatbreak_fan'] = mock.Mock(
+            fan_speed=1.0, last_speed=1.0)
+        wrapper.reactor.pause = mock.Mock(
+            side_effect=RuntimeError('settle stopped'))
+
+        with self.assertRaisesRegex(RuntimeError, 'settle stopped'):
+            wrapper._prepare_heatbreak_fan()
+
+        self.assertEqual(fan.fan_speed, 1.0)
+        self.assertEqual(fan.callback.call_count, 2)
+
+    def test_arm_rejects_swap_still_asserted_after_settling(self):
+        wrapper = self.wrapper
+        wrapper._disarm = mock.Mock()
+        wrapper._run_checked = mock.Mock()
+        wrapper._check_operation = mock.Mock()
+        wrapper._query_swap_triggered = mock.Mock(return_value=True)
+
+        with self.assertRaisesRegex(RuntimeError, 'swap endstop asserted'):
+            wrapper._arm()
+
+        self.assertFalse(wrapper._armed)
+        wrapper._disarm.assert_called_with(swallow=True)
 
     def test_shutdown_rejects_protocol_commands(self):
         self.printer.shutdown = 'stopped'
@@ -226,17 +381,18 @@ class PRTouchTests(unittest.TestCase):
         self.printer.objects['toolhead'].get_position.return_value = [
             1., 2., 0., 0.]
         command = mock.Mock()
+        command.get_float.side_effect = lambda key, default=None, **kw: default
         command.get_int.side_effect = lambda key, default=0, **kw: default
         self.wrapper._managed_home = mock.Mock()
         self.wrapper.cmd_HOME_Z_PRECISE(command)
         self.assertEqual(
             [call.args[0] for call in
              self.printer.gcode.run_script_from_command.call_args_list],
-            ['G28 Z', 'NOZZLE_CLEAN RETURN=1'])
+            ['G28 Z'] + self.TOUCH_CLEAN)
         self.printer.objects['toolhead'].manual_move.assert_called_once_with(
             [None, None, 5.], self.wrapper.lift_speed)
 
-    def test_precise_home_reuses_k2_initial_home_wipe(self):
+    def test_precise_home_cleans_after_k2_initial_home_wipe(self):
         self.printer.objects['k2_homing_sequence'] = mock.Mock(
             probe_max_temperature=150., clearance=5.)
         heaters = self.printer.objects['heaters'] = mock.Mock()
@@ -244,18 +400,22 @@ class PRTouchTests(unittest.TestCase):
         self.printer.objects['toolhead'].get_status.return_value = {
             'homed_axes': 'xy'}
         command = mock.Mock()
+        command.get_float.side_effect = lambda key, default=None, **kw: default
         command.get_int.side_effect = lambda key, default=0, **kw: default
         self.wrapper._managed_home = mock.Mock()
         self.wrapper.cmd_HOME_Z_PRECISE(command)
-        self.printer.gcode.run_script_from_command.assert_called_once_with(
-            'G28 Z')
-        self.printer.objects['toolhead'].manual_move.assert_not_called()
+        commands = [call.args[0] for call in
+                    self.printer.gcode.run_script_from_command.call_args_list]
+        self.assertEqual(commands, ['G28 Z'] + self.TOUCH_CLEAN)
+        self.printer.objects['toolhead'].manual_move.assert_called_once_with(
+            [None, None, 5.], self.wrapper.lift_speed)
 
     def test_precise_home_lifts_before_wiping_known_z(self):
         toolhead = self.printer.objects['toolhead']
         toolhead.get_status.return_value = {'homed_axes': 'xyz'}
         toolhead.get_position.return_value = [14., 25., 0., 0.]
         command = mock.Mock()
+        command.get_float.side_effect = lambda key, default=None, **kw: default
         command.get_int.side_effect = lambda key, default=0, **kw: default
         self.wrapper._managed_home = mock.Mock()
 
@@ -263,15 +423,17 @@ class PRTouchTests(unittest.TestCase):
 
         toolhead.manual_move.assert_called_once_with(
             [None, None, 5.], self.wrapper.lift_speed)
-        toolhead.wait_moves.assert_called_once_with()
-        self.printer.gcode.run_script_from_command.assert_called_once_with(
-            'NOZZLE_CLEAN RETURN=1')
+        self.assertEqual(toolhead.wait_moves.call_count, 4)
+        commands = [call.args[0] for call in
+                    self.printer.gcode.run_script_from_command.call_args_list]
+        self.assertEqual(commands, self.TOUCH_CLEAN)
 
     def test_current_xy_wipe_lifts_without_changing_xy(self):
         toolhead = self.printer.objects['toolhead']
         toolhead.get_status.return_value = {'homed_axes': 'xyz'}
         toolhead.get_position.return_value = [14., 25., 0., 0.]
         command = mock.Mock()
+        command.get_float.side_effect = lambda key, default=None, **kw: default
         command.get_int.side_effect = (
             lambda key, default=0, **kw: 1 if key == 'CURRENT_XY'
             else default)
@@ -283,16 +445,94 @@ class PRTouchTests(unittest.TestCase):
             [None, None, 5.], self.wrapper.lift_speed)
         self.wrapper._managed_home.assert_called_once_with(
             command, current_xy=True)
+        self.box.service_zone.manual_move.assert_called_once_with(
+            [14., 25., None, None], 30.)
 
     def test_precise_home_cleans_when_z_is_already_known(self):
         self.printer.objects['toolhead'].get_status.return_value = {
             'homed_axes': 'xyz'}
         command = mock.Mock()
+        command.get_float.side_effect = lambda key, default=None, **kw: default
         command.get_int.side_effect = lambda key, default=0, **kw: default
         self.wrapper._managed_home = mock.Mock()
         self.wrapper.cmd_HOME_Z_PRECISE(command)
-        self.printer.gcode.run_script_from_command.assert_called_once_with(
-            'NOZZLE_CLEAN RETURN=1')
+        commands = [call.args[0] for call in
+                    self.printer.gcode.run_script_from_command.call_args_list]
+        self.assertEqual(commands, self.TOUCH_CLEAN)
+
+    def test_precise_clean_uses_previous_material_even_without_filament(self):
+        self.box.get_filament_sensor_state.return_value = (False, None)
+        self.box.hotend_filament.return_value = {
+            'temperature': 245, 'material': 'PETG'}
+        self.printer.objects['toolhead'].get_status.return_value = {
+            'homed_axes': 'xyz'}
+        command = mock.Mock()
+        command.get_int.side_effect = lambda key, default=0, **kw: default
+        command.get_float.side_effect = lambda key, default=None, **kw: default
+        self.wrapper._managed_home = mock.Mock()
+
+        self.wrapper.cmd_HOME_Z_PRECISE(command)
+
+        commands = [call.args[0] for call in
+                    self.printer.gcode.run_script_from_command.call_args_list]
+        self.assertEqual(commands[1], 'M109 S245')
+        self.assertEqual(commands[-1], 'M104 S0')
+
+    def test_touch_temperature_override_does_not_heat_twice(self):
+        self.printer.objects['toolhead'].get_status.return_value = {
+            'homed_axes': 'xyz'}
+        command = mock.Mock()
+        command.get_int.side_effect = lambda key, default=0, **kw: default
+        command.get_float.side_effect = (
+            lambda key, default=None, **kw: 140.
+            if key == 'CLEAN_TEMP' else default)
+        self.wrapper._managed_home = mock.Mock()
+
+        self.wrapper.cmd_HOME_Z_PRECISE(command)
+
+        commands = [call.args[0] for call in
+                    self.printer.gcode.run_script_from_command.call_args_list]
+        self.assertEqual([c for c in commands if c.startswith('M109')],
+                         ['M109 S140'])
+
+    def test_precise_clean_restores_nozzle_target_after_failure(self):
+        self.printer.objects['toolhead'].get_status.return_value = {
+            'homed_axes': 'xyz'}
+        self.heater.lookup_heater.return_value.get_temp.return_value = (
+            25., 75.)
+        command = mock.Mock()
+        command.get_int.side_effect = lambda key, default=0, **kw: default
+        command.get_float.side_effect = lambda key, default=None, **kw: default
+        self.printer.gcode.run_script_from_command.side_effect = (
+            lambda script: (_ for _ in ()).throw(RuntimeError('wipe failed'))
+            if script == 'NOZZLE_CLEAN RETURN=0' else None)
+
+        with self.assertRaisesRegex(RuntimeError, 'wipe failed'):
+            self.wrapper.cmd_HOME_Z_PRECISE(command)
+
+        self.printer.gcode.run_script_from_command.assert_any_call('M104 S75')
+
+    def test_prepare_z_heats_once_for_tilt_and_precise_home(self):
+        self.printer.objects['z_tilt'] = mock.Mock()
+        self.printer.objects['toolhead'].get_status.return_value = {
+            'homed_axes': 'xyz'}
+        command = mock.Mock()
+        command.get_int.side_effect = lambda key, default=0, **kw: default
+        command.get_float.side_effect = lambda key, default=None, **kw: default
+        command.get_command_parameters.return_value = {}
+
+        self.wrapper.cmd_PREPARE_Z(command)
+
+        commands = [call.args[0] for call in
+                    self.printer.gcode.run_script_from_command.call_args_list]
+        self.assertEqual(commands, [
+            'BED_MESH_CLEAR', 'HOME_IF_NEEDED AXIS=XYZ',
+            *self.TOUCH_CLEAN[:-1], 'Z_TILT_ADJUST_BASE SAMPLES=3',
+            'HOME_Z_PRECISE CLEAN=0', 'M104 S0'])
+        self.box.service_zone.manual_move.assert_called_once_with(
+            [175., 175., None, None], 30.)
+        self.assertEqual(self.printer.objects['toolhead'].dwell.call_args,
+                         mock.call(2.0))
 
     def test_current_xy_requires_known_xyz_before_cleaning(self):
         self.printer.objects['toolhead'].get_status.return_value = {

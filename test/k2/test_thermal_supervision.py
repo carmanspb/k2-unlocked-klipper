@@ -75,6 +75,37 @@ class FanFeedbackTests(unittest.TestCase):
         self.feedback._poll(1000.)
         self.assertIsNone(self.printer.shutdown)
 
+    def test_heatbreak_tach_zero_at_partial_power_is_not_a_stall(self):
+        self.options.update({
+            'fan_objects': 'heater_fan heatbreak_fan',
+            'fan_names': 'heatbreak fan',
+            'shutdown_fans': '',
+            'pause_fans': 'heater_fan heatbreak_fan'})
+        fan = self.printer.objects['heater_fan heatbreak_fan'] = mock.Mock()
+        fan.get_status.return_value = {'speed': .6, 'rpm': 0.}
+        feedback = fan_feedback.FanFeedback(config_for(
+            self.printer, 'fan_feedback', self.options))
+        feedback._handle_ready()
+
+        feedback._poll(100.)
+        feedback._poll(200.)
+        self.assertEqual(feedback._stall_ticks['heater_fan heatbreak_fan'], 0.)
+        self.printer.gcode.respond_raw.assert_not_called()
+
+        fan.get_status.return_value['speed'] = 1.
+        feedback._poll(201.)
+        feedback._poll(220.)
+        self.printer.gcode.respond_raw.assert_not_called()
+        feedback._poll(221.)
+        self.printer.gcode.respond_raw.assert_called_once()
+
+    def test_other_fan_still_protected_at_partial_power(self):
+        self.fan.get_status.return_value['speed'] = .6
+        self.feedback._poll(100.)
+        self.assertEqual(self.feedback._poll(120.),
+                         self.printer.reactor.NEVER)
+        self.assertIsNotNone(self.printer.shutdown)
+
     def test_idle_warning_does_not_delay_pause_when_print_starts(self):
         feedback = self.feedback
         feedback.shutdown_fans.clear()

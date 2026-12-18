@@ -2287,9 +2287,10 @@ class Box:
         # RETURN=1 ends at the exact toolhead position the clean started
         # from, as a probe's nozzle_scrubber_gcode must.
         come_back = gcmd.get_int("RETURN", 0, minval=0, maxval=1)
+        scrub_pad = bool(gcmd.get_int("SCRUB", 1, minval=0, maxval=1))
         toolhead = self.printer.lookup_object("toolhead")
         start = toolhead.get_position()[:3]
-        self.nozzle_clean()
+        self.nozzle_clean(scrub_pad=scrub_pad)
         if come_back:
             self._zone().manual_move(start, self.travel_velocity / 60.0)
             toolhead.wait_moves()
