@@ -1024,7 +1024,10 @@ class PRTouchEndstopWrapper:
         speed = gcmd.get_float("PROBE_SPEED", self.speed, above=0.0)
         pos = toolhead.get_position()
         pos[2] = self.z_position
-        epos = self.probing_move(pos, speed, gcmd)
+        try:
+            epos = self.probing_move(pos, speed, gcmd)
+        finally:
+            self.multi_probe_end()
         self.gcode.respond_info(
             "probe at %.3f,%.3f is z=%.6f" % (epos[0], epos[1], epos[2])
         )
@@ -1463,6 +1466,10 @@ class PRTouchEndstopWrapper:
     )
 
     def cmd_PRTOUCH_SCRUB(self, gcmd):
+        with self._probe_fan_scope():
+            return self._cmd_PRTOUCH_SCRUB(gcmd)
+
+    def _cmd_PRTOUCH_SCRUB(self, gcmd):
         if self._extended_zone is None:
             raise gcmd.error("PRTOUCH_SCRUB requires [extended_zone_transform]")
         self.gcode.run_script_from_command("HOME_IF_NEEDED AXIS=XYZ")

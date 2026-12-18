@@ -186,6 +186,43 @@ class PRTouchTests(unittest.TestCase):
         self.assertEqual(fan.fan_speed, 1.0)
         self.assertEqual(fan.callback.call_count, 2)
 
+    def test_standalone_touch_restores_heatbreak_fan(self):
+        wrapper = self.wrapper
+        fan = self.printer.objects['heater_fan heatbreak_fan'] = mock.Mock(
+            fan_speed=1.0, last_speed=1.0)
+        wrapper.reactor.pause = mock.Mock()
+        toolhead = self.printer.objects['toolhead']
+        toolhead.get_status.return_value = {'homed_axes': 'xyz'}
+        toolhead.get_position.return_value = [175., 175., 5., 0.]
+        gcmd = mock.Mock()
+        gcmd.get_float.side_effect = lambda name, default, **kw: default
+
+        def touch(pos, speed, command):
+            wrapper._prepare_heatbreak_fan()
+            return [175., 175., 0.02, 0.]
+
+        wrapper.probing_move = mock.Mock(side_effect=touch)
+        self.assertEqual(wrapper._probe_one(gcmd), [175., 175., 0.02])
+        self.assertEqual(fan.fan_speed, 1.0)
+        self.assertIsNone(wrapper._saved_heatbreak_fan)
+
+    def test_scrub_keeps_fan_slow_until_command_finishes(self):
+        wrapper = self.wrapper
+        fan = self.printer.objects['heater_fan heatbreak_fan'] = mock.Mock(
+            fan_speed=1.0, last_speed=1.0)
+        wrapper.reactor.pause = mock.Mock()
+
+        def scrub(gcmd):
+            wrapper._prepare_heatbreak_fan()
+            wrapper.multi_probe_end()
+            wrapper._prepare_heatbreak_fan()
+            self.assertEqual(fan.fan_speed, 0.6)
+
+        wrapper._cmd_PRTOUCH_SCRUB = mock.Mock(side_effect=scrub)
+        wrapper.cmd_PRTOUCH_SCRUB(mock.Mock())
+        wrapper.reactor.pause.assert_called_once()
+        self.assertEqual(fan.fan_speed, 1.0)
+
     def test_probe_arm_failure_restores_heatbreak_fan(self):
         wrapper = self.wrapper
         fan = self.printer.objects['heater_fan heatbreak_fan'] = mock.Mock(
