@@ -35,6 +35,7 @@ class ResumeWorkflowTest(unittest.TestCase):
         engine.active_slot = 1
         engine.resume_prepared = False
         engine.pause_retract = None
+        engine.pause_prime_completed = False
         engine._refuse_path_conflict = mock.Mock()
         engine.resume_check = mock.Mock()
         engine._resume_temperature = lambda slot: 210.
@@ -69,6 +70,15 @@ class ResumeWorkflowTest(unittest.TestCase):
         ])
         self.assertEqual(self.engine.pause_retract, 0.)
         self.assertEqual(self.engine.resume_check.call_count, 2)
+
+    def test_zero_pause_retract_still_gets_the_extra_prime(self):
+        self.engine.pause_retract = 0.
+
+        self.engine.prepare_resume(self.gcmd)
+
+        self.engine._relative_extrude.assert_called_once_with(
+            "cfs_prime_after_pause", 2.5, 360.)
+        self.engine.box.nozzle_clean.assert_called_once()
 
     def test_retry_after_failed_wipe_does_not_prime_twice(self):
         self.engine.pause_retract = 2.

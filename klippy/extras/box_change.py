@@ -341,6 +341,7 @@ class BoxChangeEngine:
         self.external_confirmed = False
         self.purge_retract_pending = False
         self.pause_retract = None
+        self.pause_prime_completed = False
         self.resume_recovery = None
         self.resume_prepared = False
         self.pause_thermal = None
@@ -1296,6 +1297,7 @@ class BoxChangeEngine:
 
     def capture_pause(self, _gcmd=None):
         self.pause_retract = None
+        self.pause_prime_completed = False
         self._begin_pause_thermal(None)
         # Only filament prepared during this pause may skip the resume prime.
         self.resume_prepared = False
@@ -1403,14 +1405,15 @@ class BoxChangeEngine:
         if not self.box.filament_detected():
             raise gcmd.error("No filament is loaded. " + LOAD_SLOT_ACTION)
         self._op_step("purge")
-        # A zero balance also marks a completed prime if wiping failed.
-        if self.pause_retract:
-            self._relative_extrude(
-                "cfs_prime_after_pause",
-                self.pause_retract + self.box.pause_resume_prime_length,
-                self.box.pause_retract_speed,
-            )
+        if not self.pause_prime_completed:
+            distance = self.pause_retract + self.box.pause_resume_prime_length
+            if distance > 0.0:
+                self._relative_extrude(
+                    "cfs_prime_after_pause", distance,
+                    self.box.pause_retract_speed,
+                )
             self.pause_retract = 0.0
+            self.pause_prime_completed = True
         self._check_abort(fault_generation)
         self.box.nozzle_clean()
         self._check_abort(fault_generation)
