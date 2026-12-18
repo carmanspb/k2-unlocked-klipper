@@ -647,6 +647,8 @@ class Box:
             "pause_retract_length", 2., minval=0., maxval=5.)
         self.pause_retract_speed = config.getfloat(
             "pause_retract_speed", 360., above=0.)
+        self.pause_resume_prime_length = config.getfloat(
+            "pause_resume_prime_length", 2.5, minval=0., maxval=5.)
         self.pause_standby_temperature = config.getfloat(
             "pause_standby_temperature", 140., minval=0.)
         self.intermediate_release_dwell_ms = config.getint(

@@ -1333,30 +1333,36 @@ class BoxChangeEngine:
         # A newly fed path still needs its hotend feed and prime. A change
         # already prepared at the chute only needs its snap retract restored
         # after RESUME_BASE returns to the print.
-        prime = self.box.hotend_feed_pending(slot) or (
+        full_prime = self.box.hotend_feed_pending(slot) or (
             (not self.resume_prepared and self.pause_retract is None)
+        )
+        short_prime = (
+            not full_prime and not self.resume_prepared
+            and detected is not False and self.pause_retract is not None
         )
         self._op_start(
             "resume",
             None,
             slot,
-            ["heat", "purge", "temperature"] if prime else ["temperature"],
+            ["temperature", "purge"] if full_prime or short_prime
+            else ["temperature"],
             target_tool=self.active_tool if slot == self.active_slot else None,
         )
         try:
-            if prime:
-                saved = self.printer.lookup_object("gcode_move").saved_states[
+            if full_prime or short_prime:
+                move = self.printer.lookup_object("gcode_move")
+                saved = move.saved_states[
                     "PAUSE_STATE"
                 ]["last_position"]
-                current = self.printer.lookup_object("gcode_move").last_position
-                if current[2] <= saved[2]:
+                if move.last_position[2] <= saved[2]:
                     raise gcmd.error("Lift clear of the print before priming")
                 self.box.move_to_wastebin()
             self._op_step("temperature", temperature=temperature)
             elapsed = self._wait_for_temperature_target(
                 temperature, generation
             )
-            if prime:
+            self._refuse_path_conflict(gcmd)
+            if full_prime:
                 self._prepare_filament(
                     gcmd,
                     slot,
@@ -1367,18 +1373,14 @@ class BoxChangeEngine:
                     fault_generation=generation,
                     force_prime=True,
                 )
+            elif short_prime:
+                self._prime_after_pause(gcmd, generation)
             else:
                 x, y = self.box._zone().service_position()[:2]
                 if (abs(x - self.box.wastebin_x) < 0.01
                         and abs(y - self.box.wastebin_y) < 0.01):
                     self._clean_after_temperature_wait(
                         elapsed, generation, None)
-            if not prime and not self.resume_prepared and self.pause_retract:
-                self._relative_extrude(
-                    "cfs_restore_pause_retract", self.pause_retract,
-                    self.box.pause_retract_speed
-                )
-                self.pause_retract = 0.0
             conflict = self.box.path_conflict
             if conflict is not None:
                 # Came back while heating: cool down like any failure here.
@@ -1395,6 +1397,23 @@ class BoxChangeEngine:
             raise gcmd.error("[BOX]: " + message)
         self._op_end()
         self.resume_check(gcmd)
+
+    def _prime_after_pause(self, gcmd, fault_generation):
+        self._check_abort(fault_generation)
+        if not self.box.filament_detected():
+            raise gcmd.error("No filament is loaded. " + LOAD_SLOT_ACTION)
+        self._op_step("purge")
+        # A zero balance also marks a completed prime if wiping failed.
+        if self.pause_retract:
+            self._relative_extrude(
+                "cfs_prime_after_pause",
+                self.pause_retract + self.box.pause_resume_prime_length,
+                self.box.pause_retract_speed,
+            )
+            self.pause_retract = 0.0
+        self._check_abort(fault_generation)
+        self.box.nozzle_clean()
+        self._check_abort(fault_generation)
 
     def _refuse_path_conflict(self, gcmd):
         conflict = self.box.path_conflict
