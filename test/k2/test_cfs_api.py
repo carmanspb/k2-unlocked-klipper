@@ -478,13 +478,27 @@ class CFSAPITests(unittest.TestCase):
     def test_rfid_busy_and_failed_read_never_claim_completion(self):
         self.prepare_rfid()
         self.box.box_replies[1].box_state = 1
+        self.box.box_replies[1].downstream_mask = 0
         result = self.run_request(self.request("rfid_refresh"))
         self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["error"]["code"], "busy")
+        self.assertIn("Wait until", result["error"]["message"])
         self.box._force_rfid_results.assert_not_called()
         self.box.box_replies[1].box_state = 0
         self.box._force_rfid_results.side_effect = RuntimeError("timeout")
         result = self.run_request(self.request("rfid_refresh"))
         self.assertEqual(result["state"], "failed")
+
+    def test_rfid_blocked_by_loaded_filament_tells_user_to_unload(self):
+        self.prepare_rfid()
+        self.box.box_replies[1] = SimpleNamespace(
+            box_state=2, downstream_mask=0b0010
+        )
+        result = self.run_request(self.request("rfid_refresh"))
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["error"]["code"], "busy")
+        self.assertIn("Unload the filament", result["error"]["message"])
+        self.box._force_rfid_results.assert_not_called()
 
     def test_async_metadata_keeps_ownership_until_native_callback(self):
         self.prepare_rfid(asynchronous=True)
