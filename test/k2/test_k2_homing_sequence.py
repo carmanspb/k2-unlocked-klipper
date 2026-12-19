@@ -217,10 +217,18 @@ class K2HomingTest(unittest.TestCase):
             self.home("Z")
         self.assertNotIn("Z", self.moves)
 
-    def test_explicit_z_requires_xy_reference(self):
-        with self.assertRaisesRegex(RuntimeError, "Home X and Y"):
-            self.home("Z")
-        self.assertEqual(self.moves, [])
+    def test_explicit_z_establishes_missing_xy_references(self):
+        for homed, expected in (("", ["Y", "X", "Z"]),
+                                ("y", ["Y", "X", "Z"]),
+                                ("x", ["Y", "Z"]),
+                                ("xy", ["Z"])):
+            with self.subTest(homed=homed):
+                self.homed = homed
+                self.moves.clear()
+                self.native.cmd_G28.reset_mock()
+                self.home("Z")
+                self.assertEqual(self.native.cmd_G28.call_args_list,
+                                 [mock.call({axis: ""}) for axis in expected])
 
     def test_native_homing_error_stops_before_center_and_z(self):
         def native_home(params):

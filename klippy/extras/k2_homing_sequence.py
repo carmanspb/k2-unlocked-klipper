@@ -55,16 +55,16 @@ class K2Homing:
                 if gcmd.get(axis.upper(), None) is not None]
         if not axes:
             axes = [axis for axis in "yxz" if axis not in homed]
+        if "z" in axes:
+            require_z_homing_allowed(self.printer, gcmd)
+            # Establish missing XY references before moving to the probe point.
+            axes = [axis for axis in "yxz"
+                    if axis in axes or axis not in homed]
         # X homing needs a fresh Y reference even for an explicit G28 X.
         if "x" in axes and "y" not in axes:
             axes.insert(0, "y")
         if not axes:
             return
-        if "z" in axes:
-            require_z_homing_allowed(self.printer, gcmd)
-        if "z" in axes and any(axis not in homed and axis not in axes
-                               for axis in "xy"):
-            raise gcmd.error("Home X and Y before Z, or use G28")
 
         managed = self.printer.lookup_object("motor_control", None)
         if managed is not None:
