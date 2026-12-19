@@ -188,10 +188,19 @@ class ControlBangBang:
 
 PID_SETTLE_DELTA = 1.
 PID_SETTLE_SLOPE = .1
+# Stock Creality K2 bed settling limits.
+BED_PID_SETTLE_DELTA = 2.
+BED_PID_SETTLE_SLOPE = .5
 
 class ControlPID:
     def __init__(self, heater, config):
         self.heater = heater
+        if heater.name == 'heater_bed':
+            self.settle_delta = BED_PID_SETTLE_DELTA
+            self.settle_slope = BED_PID_SETTLE_SLOPE
+        else:
+            self.settle_delta = PID_SETTLE_DELTA
+            self.settle_slope = PID_SETTLE_SLOPE
         self.heater_max_power = heater.get_max_power()
         self.Kp = config.getfloat('pid_Kp') / PID_PARAM_BASE
         self.Ki = config.getfloat('pid_Ki') / PID_PARAM_BASE
@@ -231,8 +240,8 @@ class ControlPID:
             self.prev_temp_integ = temp_integ
     def check_busy(self, eventtime, smoothed_temp, target_temp):
         temp_diff = target_temp - smoothed_temp
-        return (abs(temp_diff) > PID_SETTLE_DELTA
-                or abs(self.prev_temp_deriv) > PID_SETTLE_SLOPE)
+        return (abs(temp_diff) > self.settle_delta
+                or abs(self.prev_temp_deriv) > self.settle_slope)
 
 
 ######################################################################

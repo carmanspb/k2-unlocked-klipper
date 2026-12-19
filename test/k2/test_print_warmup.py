@@ -8,6 +8,7 @@ from unittest import mock
 from test_thermal_supervision import config_for
 from test_managed_homing import EventPrinter
 from extras.k2_print_warmup import load_config, load_config_prefix
+from extras.heaters import ControlPID
 from gcode import GCodeDispatch
 
 
@@ -92,6 +93,33 @@ class PrintWarmupTest(unittest.TestCase):
                          self.target))
         self.run_warmup(65.)
         self.assertEqual(self.now, 125.)
+
+    def test_pid_busy_inside_temperature_band_does_not_restart_soak(self):
+        self.bed.get_temp.side_effect = (
+            lambda now: (51.6 if 30. <= now < 60. else 50., 50.))
+        self.bed.check_busy.side_effect = (
+            lambda now: now < 5. or 30. <= now < 60.)
+        self.run_warmup(50.)
+        self.assertEqual(self.now, 95.)
+
+    def test_initial_bed_settling_uses_stock_pid_limits(self):
+        self.bed.name = "heater_bed"
+        self.bed.get_max_power.return_value = 1.
+        self.bed.get_smooth_time.return_value = 1.
+        config = mock.Mock()
+        config.getfloat.side_effect = {
+            "pid_Kp": 37., "pid_Ki": .18, "pid_Kd": 280.,
+        }.__getitem__
+        control = ControlPID(self.bed, config)
+        self.bed.get_temp.return_value = (52., 50.)
+
+        def check_busy(now):
+            control.prev_temp_deriv = .51 if now < 5. else .5
+            return control.check_busy(now, 52., 50.)
+
+        self.bed.check_busy.side_effect = check_busy
+        self.run_warmup(50.)
+        self.assertEqual(self.now, 95.)
 
     def test_zero_bed_target_skips_the_timer(self):
         self.run_warmup(0.)

@@ -6,6 +6,8 @@
 import math
 from contextlib import contextmanager
 
+from .heaters import BED_PID_SETTLE_DELTA
+
 
 class ChamberAssist:
     def __init__(self, config):
@@ -164,10 +166,14 @@ class PrintWarmup:
             measured, setpoint = bed.get_temp(now)
             if setpoint != target:
                 raise gcmd.error("Bed setpoint changed during print warmup")
-            if abs(measured - target) > 2. or bed.check_busy(now):
+            if abs(measured - target) > BED_PID_SETTLE_DELTA:
                 stable_since = None
                 return False
             if stable_since is None:
+                # Use PID settling to start the soak. Once started, the
+                # temperature band allows normal fluctuations.
+                if bed.check_busy(now):
+                    return False
                 stable_since = now
                 if duration:
                     gcmd.respond_info("Soaking bed for %.0f seconds" % duration)

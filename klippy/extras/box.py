@@ -647,6 +647,8 @@ class Box:
             "pause_retract_length", 2., minval=0., maxval=5.)
         self.pause_retract_speed = config.getfloat(
             "pause_retract_speed", 360., above=0.)
+        self.pause_resume_prime_length = config.getfloat(
+            "pause_resume_prime_length", 2.5, minval=0., maxval=5.)
         self.pause_standby_temperature = config.getfloat(
             "pause_standby_temperature", 140., minval=0.)
         self.intermediate_release_dwell_ms = config.getint(
@@ -3486,7 +3488,9 @@ class Box:
             self.move_to_wastebin()
             toolhead.wait_moves()
 
-    def flush_clean_snap(self, fan_after=None, final_chunk=True):
+    def flush_clean_snap(
+        self, fan_after=None, final_chunk=True, scrub_intermediate=True
+    ):
         # The final wipe can keep a longer cooling dwell even when an
         # intermediate blob releases reliably with a shorter pulse.
         dwell = self.snap_fan_dwell_ms
@@ -3511,7 +3515,9 @@ class Box:
                 )
                 toolhead.wait_moves()
                 self.nozzle_clean(
-                    scrub_pad=final_chunk or self.scrub_between_purge_chunks
+                    scrub_pad=final_chunk or (
+                        scrub_intermediate and self.scrub_between_purge_chunks
+                    )
                 )
                 toolhead.wait_moves()
         finally:
@@ -3575,7 +3581,10 @@ class Box:
         detected, sensor_error = self.get_filament_sensor_state()
         if not force and sensor_error is None and not detected:
             self._info(self.gcode, "No filament loaded; skipping cut")
-            return
+            return False
+        if not force and sensor_error is not None:
+            raise BoxError("Printhead filament sensor is unavailable: %s"
+                           % sensor_error)
         if self.cut_x is None:
             raise BoxError("cut_pos_x is not defined in [box]")
 
@@ -3607,6 +3616,7 @@ class Box:
                             "failed restoring cut Z", level=logging.exception
                         )
                         raise
+        return True
 
     def _cut_strokes(self, toolhead, zone):
         zone.service_move(
@@ -5184,6 +5194,10 @@ class Box:
                     return
                 if not self.is_physical_slot(live.loaded_slot):
                     raise BoxError("CFS loaded-slot state is unavailable")
+                if live.filament_detected is None:
+                    raise BoxError(
+                        "Printhead filament sensor state is unavailable"
+                    )
                 slot = live.loaded_slot
                 driver, address, local = self._driver_for_slot(slot)
                 if self.snapped_slot(live) == slot:
@@ -5202,10 +5216,7 @@ class Box:
                 )
                 self.check_operation_abort(fault_generation)
 
-                if (
-                    allow_extruder_retract
-                    and live.filament_detected is not False
-                ):
+                if allow_extruder_retract and full_unload:
                     if not self._extruder_can_move():
                         raise BoxError(
                             "Heat the extruder before releasing CFS filament")

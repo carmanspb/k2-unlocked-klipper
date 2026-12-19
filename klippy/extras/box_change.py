@@ -33,6 +33,7 @@ RUNOUT_RETRACT_MM = 3.0
 EXTERNAL_WAIT = 30.0
 SENSOR_POLL = 0.1
 TEMP_TOLERANCE = 2.0
+UNLOAD_TIP_MM = 2.0
 LOOSE_TEMP_FLOOR = 5.0
 TEMP_POLL = 0.5
 LONG_TEMP_WAIT = 5.0
@@ -342,6 +343,7 @@ class BoxChangeEngine:
         self.external_confirmed = False
         self.purge_retract_pending = False
         self.pause_retract = None
+        self.pause_prime_completed = False
         self.resume_recovery = None
         self.resume_prepared = False
         self.pause_thermal = None
@@ -825,6 +827,10 @@ class BoxChangeEngine:
                 live.filament_detected,
             )
             return
+        if live.filament_detected is None:
+            raise gcmd.error(
+                "[BOX]: Printhead filament sensor state is unavailable"
+            )
         self._op_start(
             "unload",
             live.loaded_slot,
@@ -837,6 +843,7 @@ class BoxChangeEngine:
             ),
         )
         heater_used = False
+        wipe_after_unload = False
         self.pause_retract = None
         self.purge_retract_pending = False
         self._remember_hotend_filament(live.loaded_slot)
@@ -873,6 +880,9 @@ class BoxChangeEngine:
                         self._unload_physical(
                             gcmd, request, live, fault_generation
                         )
+                        wipe_after_unload = (
+                            heater_used and not self._is_print_active()
+                        )
                     self._clear_active_spool(source)
                 else:
                     # CFS empty plus a detected sensor is the external path.
@@ -882,6 +892,9 @@ class BoxChangeEngine:
                 self._check_abort(fault_generation)
                 if heater_used and cool_nozzle:
                     self.gcode.run_script_from_command("M104 S0")
+                if wipe_after_unload:
+                    self.box.nozzle_clean()
+                    self._check_abort(fault_generation)
                 self._op_end()
                 self._info(
                     gcmd,
@@ -1299,6 +1312,7 @@ class BoxChangeEngine:
 
     def capture_pause(self, _gcmd=None):
         self.pause_retract = None
+        self.pause_prime_completed = False
         self._begin_pause_thermal(None)
         # Only filament prepared during this pause may skip the resume prime.
         self.resume_prepared = False
@@ -1336,30 +1350,36 @@ class BoxChangeEngine:
         # A newly fed path still needs its hotend feed and prime. A change
         # already prepared at the chute only needs its snap retract restored
         # after RESUME_BASE returns to the print.
-        prime = self.box.hotend_feed_pending(slot) or (
+        full_prime = self.box.hotend_feed_pending(slot) or (
             (not self.resume_prepared and self.pause_retract is None)
+        )
+        short_prime = (
+            not full_prime and not self.resume_prepared
+            and detected is not False and self.pause_retract is not None
         )
         self._op_start(
             "resume",
             None,
             slot,
-            ["heat", "purge", "temperature"] if prime else ["temperature"],
+            ["temperature", "purge"] if full_prime or short_prime
+            else ["temperature"],
             target_tool=self.active_tool if slot == self.active_slot else None,
         )
         try:
-            if prime:
-                saved = self.printer.lookup_object("gcode_move").saved_states[
+            if full_prime or short_prime:
+                move = self.printer.lookup_object("gcode_move")
+                saved = move.saved_states[
                     "PAUSE_STATE"
                 ]["last_position"]
-                current = self.printer.lookup_object("gcode_move").last_position
-                if current[2] <= saved[2]:
+                if move.last_position[2] <= saved[2]:
                     raise gcmd.error("Lift clear of the print before priming")
                 self.box.move_to_wastebin()
             self._op_step("temperature", temperature=temperature)
             elapsed = self._wait_for_temperature_target(
                 temperature, generation
             )
-            if prime:
+            self._refuse_path_conflict(gcmd)
+            if full_prime:
                 self._prepare_filament(
                     gcmd,
                     slot,
@@ -1370,18 +1390,14 @@ class BoxChangeEngine:
                     fault_generation=generation,
                     force_prime=True,
                 )
+            elif short_prime:
+                self._prime_after_pause(gcmd, generation)
             else:
                 x, y = self.box._zone().service_position()[:2]
                 if (abs(x - self.box.wastebin_x) < 0.01
                         and abs(y - self.box.wastebin_y) < 0.01):
                     self._clean_after_temperature_wait(
                         elapsed, generation, None)
-            if not prime and not self.resume_prepared and self.pause_retract:
-                self._relative_extrude(
-                    "cfs_restore_pause_retract", self.pause_retract,
-                    self.box.pause_retract_speed
-                )
-                self.pause_retract = 0.0
             conflict = self.box.path_conflict
             if conflict is not None:
                 # Came back while heating: cool down like any failure here.
@@ -1398,6 +1414,24 @@ class BoxChangeEngine:
             raise gcmd.error("[BOX]: " + message)
         self._op_end()
         self.resume_check(gcmd)
+
+    def _prime_after_pause(self, gcmd, fault_generation):
+        self._check_abort(fault_generation)
+        if not self.box.filament_detected():
+            raise gcmd.error("No filament is loaded. " + LOAD_SLOT_ACTION)
+        self._op_step("purge")
+        if not self.pause_prime_completed:
+            distance = self.pause_retract + self.box.pause_resume_prime_length
+            if distance > 0.0:
+                self._relative_extrude(
+                    "cfs_prime_after_pause", distance,
+                    self.box.pause_retract_speed,
+                )
+            self.pause_retract = 0.0
+            self.pause_prime_completed = True
+        self._check_abort(fault_generation)
+        self.box.nozzle_clean()
+        self._check_abort(fault_generation)
 
     def _refuse_path_conflict(self, gcmd):
         conflict = self.box.path_conflict
@@ -1816,6 +1850,8 @@ class BoxChangeEngine:
 
     def _unload_physical(self, gcmd, request, live, fault_generation):
         self._check_abort(fault_generation)
+        if live.filament_detected is None:
+            raise RuntimeError("Printhead filament sensor state is unavailable")
         source = live.loaded_slot
         if self.box.tail_loaded(live):
             self._eject_tail(gcmd, request, source, fault_generation)
@@ -1836,8 +1872,13 @@ class BoxChangeEngine:
                     self._purge_temperature(source, None),
                     fault_generation,
                     request,
+                    park_at_chute=True,
                 )
-            if can_cut and request.retracted_source != source:
+            cut_completed = False
+            if (
+                can_cut and request.retracted_source != source
+                and self.box.filament_detected()
+            ):
                 request.last_step = "retract"
                 self._op_step("cut")
                 self.box.retract_for_cut(
@@ -1849,13 +1890,13 @@ class BoxChangeEngine:
                     request.last_step = "cut"
                     self._op_step("cut")
                     self._check_abort(fault_generation)
-                    self._cut_filament(
-                        request, force=not bool(live.filament_detected)
-                    )
+                    cut_completed = self._cut_filament(request)
                 request.cut_source = source
             if not sensor_clear:
                 self._check_abort(fault_generation)
                 self._move_to_wastebin(request)
+                if cut_completed:
+                    self._shape_unload_tip(fault_generation)
             request.last_step = "unload"
             self._op_step("unload")
             self._check_abort(fault_generation)
@@ -1867,6 +1908,17 @@ class BoxChangeEngine:
                     request, "extruder_released_source", source),
             )
             self._clear_active_spool(source)
+
+    def _shape_unload_tip(self, fault_generation):
+        self.printer.lookup_object("toolhead").wait_moves()
+        self._check_abort(fault_generation)
+        if not self.box.filament_detected():
+            return
+        for distance in (UNLOAD_TIP_MM, -UNLOAD_TIP_MM):
+            self._check_abort(fault_generation)
+            self._relative_extrude(
+                "box_unload_tip", distance, self.box.retract_velocity
+            )
 
     def _eject_tail(self, gcmd, request, source, fault_generation,
                     temperature=None):
@@ -2087,12 +2139,16 @@ class BoxChangeEngine:
         return source_temp
 
     def _start_heat_home_and_wait(
-        self, gcmd, temperature, fault_generation, request=None
+        self, gcmd, temperature, fault_generation, request=None,
+        park_at_chute=False,
     ):
         self._start_heat(temperature)
         self._enter_service(request)
         self.gcode.run_script_from_command("HOME_IF_NEEDED AXIS=XY")
         self._check_abort(fault_generation)
+        if park_at_chute:
+            self._move_to_wastebin(request)
+            self.printer.lookup_object("toolhead").wait_moves()
         self._wait_for_heat(gcmd, temperature, fault_generation)
 
     def _start_heat(self, temperature):
@@ -2240,14 +2296,6 @@ class BoxChangeEngine:
                     self._info(
                         gcmd, "Purging %.1fmm (%s)" % (purge, purge_reason)
                     )
-                    self._purge_moves(
-                        purge,
-                        purge_f,
-                        clog_epoch,
-                        fault_generation,
-                        done=feed,
-                        fan_after=fan_after,
-                    )
                 elif prime > 0.0:
                     self._info(
                         gcmd,
@@ -2257,13 +2305,17 @@ class BoxChangeEngine:
                             " (%s)" % prime_reason if prime_reason else "",
                         ),
                     )
+                if purge > 0.0 or prime > 0.0:
                     self._purge_moves(
-                        prime,
-                        prime_f,
+                        purge if purge > 0.0 else prime,
+                        purge_f if purge > 0.0 else prime_f,
                         clog_epoch,
                         fault_generation,
                         done=feed,
                         fan_after=fan_after,
+                        scrub_intermediate=not (
+                            request and request.print_context
+                        ),
                     )
             finally:
                 self.gcode.run_script_from_command(
@@ -2347,8 +2399,9 @@ class BoxChangeEngine:
         fault_generation,
         done=0.0,
         fan_after=0.0,
+        scrub_intermediate=True,
     ):
-        """Purge in chunks, snapping and wiping after each.
+        """Purge in chunks, releasing each blob and wiping the final chunk.
 
         Return completion and distance.
 
@@ -2367,6 +2420,7 @@ class BoxChangeEngine:
             self.box.flush_clean_snap(
                 fan_after=fan_after if index == chunks - 1 else 0.0,
                 final_chunk=index == chunks - 1,
+                scrub_intermediate=scrub_intermediate,
             )
             done += distance / chunks
             self.op_progress(done)
@@ -2635,7 +2689,7 @@ class BoxChangeEngine:
 
     def _cut_filament(self, request, force=False):
         self._enter_service(request)
-        self.box.cut_filament(force=force)
+        return self.box.cut_filament(force=force)
 
     def _cutter_ready(self):
         if self.box.cut_x is not None:

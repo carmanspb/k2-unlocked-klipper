@@ -1144,7 +1144,7 @@ class PRTouchEndstopWrapper:
 
     @contextmanager
     def _nozzle_ready_for_touch(self, preserve_xy=False, clean_temp=None):
-        """Clean at the waste area and prepare for contact probing."""
+        """Clean at the waste area, then hold the touch temperature."""
         toolhead = self.printer.lookup_object("toolhead")
         heater = self.printer.lookup_object("heaters").lookup_heater(
             "extruder")
@@ -1193,9 +1193,7 @@ class PRTouchEndstopWrapper:
                 # Remove anything deposited while cooling.
                 self.gcode.run_script_from_command(
                     "NOZZLE_CLEAN RETURN=0 SCRUB=0")
-            # Keep heater PWM off during load-cell contact measurements. Let
-            # the nozzle relax at the waste area after its scraper stroke.
-            self.gcode.run_script_from_command("M104 S0")
+            # Let the nozzle relax at the waste area after cleaning.
             toolhead.dwell(2.0)
             toolhead.wait_moves()
             # Subsequent probe moves use toolhead.manual_move directly. Exit
@@ -1217,6 +1215,7 @@ class PRTouchEndstopWrapper:
             raise gcmd.error("TILT=1 requires Z tilt support")
         clean_temp = gcmd.get_float("CLEAN_TEMP", None,
                                     minval=self.touch_temperature)
+        bed_temp = gcmd.get_float("BED_TEMP", None, above=0.0)
         sequence = self.printer.lookup_object("k2_homing_sequence", None)
         if sequence is not None:
             heater = self.printer.lookup_object("heaters").lookup_heater(
@@ -1225,6 +1224,8 @@ class PRTouchEndstopWrapper:
             if max(temperature, target) > sequence.probe_max_temperature:
                 raise gcmd.error("Cool the nozzle before preparing Z")
         self.gcode.run_script_from_command("BED_MESH_CLEAR")
+        if bed_temp is not None:
+            self.gcode.run_script_from_command("M140 S%g" % bed_temp)
         self.gcode.run_script_from_command("HOME_IF_NEEDED AXIS=XYZ")
         if clean_temp is None:
             box = self.printer.lookup_object("box", None)
@@ -1232,11 +1233,13 @@ class PRTouchEndstopWrapper:
                     and box.change_engine.can_wipe_loaded_print_filament()):
                 clean_temp = self.touch_temperature
         with self._nozzle_ready_for_touch(clean_temp=clean_temp):
+            if bed_temp is not None:
+                self.gcode.run_script_from_command("M190 S%g" % bed_temp)
             if tilt:
                 params = gcmd.get_command_parameters()
                 args = ["%s=%s" % (key, value)
                         for key, value in params.items()
-                        if key not in ("TILT", "CLEAN_TEMP")]
+                        if key not in ("TILT", "CLEAN_TEMP", "BED_TEMP")]
                 if "SAMPLES" not in params:
                     args.append("SAMPLES=3")
                 self.gcode.run_script_from_command(
