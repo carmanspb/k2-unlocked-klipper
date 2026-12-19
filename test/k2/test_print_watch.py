@@ -147,7 +147,8 @@ class PrintWatchTests(unittest.TestCase):
         self.printer.objects["box"] = box
         request = self.request()
         values = {"print_session": self.inspection.motion.session,
-                  "tracking_epoch": 8}
+                  "tracking_epoch": 8,
+                  "telemetry_generation": self.inspection.motion.generation}
         request.get_int.side_effect = (
             lambda key, default=None: values.get(key, default))
         self.inspection._handle_no_extrusion(request)
@@ -157,6 +158,15 @@ class PrintWatchTests(unittest.TestCase):
         self.inspection._handle_no_extrusion(request)
         request.send.assert_called_with({"accepted": False})
         self.inspection.motion.deposition_started = True
+        self.inspection._handle_no_extrusion(request)
+        request.send.assert_called_with({"accepted": True})
+        self.inspection.motion.interrupt()
+        self.printer.reactor.callbacks.pop()(0.)
+        gcode = self.printer.objects["gcode"]
+        gcode.run_script_from_command.assert_not_called()
+        self.inspection._handle_no_extrusion(request)
+        request.send.assert_called_with({"accepted": False})
+        values["telemetry_generation"] = self.inspection.motion.generation
         self.inspection._handle_no_extrusion(request)
         request.send.assert_called_with({"accepted": True})
         self.inspection._handle_no_extrusion(request)

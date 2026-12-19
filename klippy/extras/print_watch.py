@@ -83,16 +83,18 @@ class PrintWatch:
     def _handle_no_extrusion(self, request):
         if not self._current_flow_event(
                 request.get_int("print_session", None),
-                request.get_int("tracking_epoch", None)):
+                request.get_int("tracking_epoch", None),
+                request.get_int("telemetry_generation", None)):
             request.send({"accepted": False})
             return
         self._request_pause(request, True)
 
-    def _current_flow_event(self, session, epoch):
+    def _current_flow_event(self, session, epoch, generation):
         box = self.printer.lookup_object("box", None)
         owner = box.tracking_owner if box is not None else None
         return (session == self.motion.session
                 and self.motion.deposition_started
+                and generation == self.motion.generation
                 and owner is not None and epoch == owner.epoch
                 and owner.slot == box.snapshot.loaded_slot
                 and box.snapshot.filament_detected is True
@@ -118,9 +120,11 @@ class PrintWatch:
             self.pause_delivered = False
             session = self.motion.session
             epoch = request.get_int("tracking_epoch") if no_extrusion else None
+            generation = (request.get_int("telemetry_generation")
+                          if no_extrusion else None)
             self.reactor.register_async_callback(
                 lambda eventtime: self._execute_pause(
-                    eventtime, session, no_extrusion, epoch))
+                    eventtime, session, no_extrusion, epoch, generation))
         except Exception:
             self.pause_requested = False
             logging.exception("print_watch: unable to request print pause")
@@ -130,7 +134,8 @@ class PrintWatch:
         self.gcode.respond_info("Print watch detected %s; pausing" % detail)
         request.send({"accepted": True})
 
-    def _execute_pause(self, _eventtime, session, no_extrusion, epoch):
+    def _execute_pause(self, _eventtime, session, no_extrusion,
+                       epoch, generation):
         try:
             with self.gcode.get_mutex():
                 pause = self.printer.lookup_object("pause_resume")
@@ -141,7 +146,8 @@ class PrintWatch:
                         or pause.pause_command_sent
                         or stats.state != "printing"
                         or (no_extrusion and
-                            not self._current_flow_event(session, epoch))):
+                            not self._current_flow_event(session, epoch,
+                                                         generation))):
                     self.pause_requested = False
                     return
                 self.gcode.run_script_from_command("PAUSE")
