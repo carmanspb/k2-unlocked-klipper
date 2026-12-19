@@ -51,6 +51,7 @@ class PrintStats:
             self._update_filament_usage(curtime)
         if self.state != "error":
             self.state = "paused"
+            self.printer.send_event("print_stats:paused")
     def note_complete(self):
         self._note_finish("complete")
     def note_error(self, message):

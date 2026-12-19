@@ -284,6 +284,8 @@ class BoxSnapshot:
     filament_sensor_error: object = None
     path_box: object = None
     encoder_mm: object = None
+    encoder_request_time: object = None
+    encoder_reply_time: object = None
     buffer_status: object = None
     buffer_state: object = None
     # Legacy top-level status: the feeding box, else the lowest responding.
@@ -1297,6 +1299,7 @@ class Box:
         self.path_conflict = None
         self.conflict_paused = None
         self.reactor.update_timer(self.poll_timer, self.reactor.NEVER)
+        self.printer.send_event("box:telemetry_disconnected")
 
     def get_status(self, eventtime):
         """printer.box status; documented in docs/K2-adaptation/cfs.md.
@@ -4196,6 +4199,8 @@ class Box:
     def _operation(self):
         self.operation_depth += 1
         try:
+            if self.operation_depth == 1:
+                self.printer.send_event("box:operation_started")
             yield
         finally:
             self.operation_depth -= 1
@@ -4335,6 +4340,7 @@ class Box:
         state_reply = replies.get(path_address)
         relay_reply = replies.get(relay_address)
         encoder_reply = None
+        encoder_request_time = encoder_reply_time = None
         buffer_reply = None
         # Like the state reads above, a failed query leaves its value unknown
         # rather than keeping the previous snapshot.
@@ -4355,9 +4361,11 @@ class Box:
             and state_reply.box_state == box_protocol.BOX_STATE_PRINT
         ):
             try:
+                encoder_request_time = self.reactor.monotonic()
                 encoder_reply = self.drivers[path_address].query_encoder(
                     timeout=0.5
                 )
+                encoder_reply_time = self.reactor.monotonic()
             except Exception as exc:
                 _klog(
                     "box %d encoder query failed: %s",
@@ -4390,6 +4398,8 @@ class Box:
             filament_sensor_error=sensor_error,
             path_box=path_address,
             encoder_mm=encoder_reply.value if encoder_reply else None,
+            encoder_request_time=encoder_request_time,
+            encoder_reply_time=encoder_reply_time,
             buffer_status=buffer_reply.status if buffer_reply else None,
             buffer_state=buffer_reply.value if buffer_reply else None,
             relay_status_code=relay_reply.status if relay_reply else None,
@@ -4498,6 +4508,7 @@ class Box:
             self._log_contained("status poll", exc)
             return eventtime + ERROR_BACKOFF
         self._clear_contained("status poll")
+        self.printer.send_event("box:poll_sample", self, snap)
         if include_topology:
             self.last_topology_refresh = eventtime
         # Each step on its own: one failing never starves the rest.
