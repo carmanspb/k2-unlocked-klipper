@@ -2522,7 +2522,7 @@ class Box:
     def _initialize_rfid(self):
         """Apply persisted reader policy and establish presence baselines.
 
-        With startup reading on, unread spools are then read, but only when
+        With startup reading on, present spools are read, but only when
         no box's hub and not the printhead hold filament: a read spins
         filament out toward the shared path, and CFS boxes don't know about
         each other, so it could hit what another box or the External spool
@@ -2531,7 +2531,7 @@ class Box:
         self.rfid_identified.clear()
         self.rfid_percent.clear()
         reading = self.rfid_startup_reading_enabled
-        unread = {}
+        startup_masks = {}
         clear = True
         for address, driver in sorted(self.drivers.items()):
             try:
@@ -2543,7 +2543,7 @@ class Box:
                     )
                     clear = clear and not hub.value & 0x0F
                     if local_mask:
-                        unread[address] = self._unread_rfid(
+                        startup_masks[address] = self._startup_rfid_mask(
                             address, driver, local_mask
                         )
             except Exception as exc:
@@ -2551,8 +2551,10 @@ class Box:
                 self._warn(
                     "RFID initialization failed on box %d: %s" % (address, exc)
                 )
-        unread = {address: mask for address, mask in unread.items() if mask}
-        if unread:
+        startup_masks = {
+            address: mask for address, mask in startup_masks.items() if mask
+        }
+        if startup_masks:
             detected, error = self.get_filament_sensor_state()
             if not clear or detected is not False or error:
                 _klog(
@@ -2563,8 +2565,8 @@ class Box:
                     error or "",
                     level=logging.info,
                 )
-                unread = {}
-        for address, mask in sorted(unread.items()):
+                startup_masks = {}
+        for address, mask in sorted(startup_masks.items()):
             try:
                 self._force_rfid_results(
                     address, self.drivers[address], mask, "startup"
@@ -2589,23 +2591,19 @@ class Box:
         self.rfid_presence[address] = local_mask
         return local_mask
 
-    def _unread_rfid(self, address, driver, local_mask):
-        """Present slots the CFS holds no RFID record for."""
+    def _startup_rfid_mask(self, address, driver, local_mask):
+        """Present slots with no RFID read already in progress."""
         cached = self._require_reply(
             driver.query_rfid_records(local_mask, timeout=0.5),
             "box %d cached RFID query" % address,
         )
-        unread = 0
+        mask = local_mask
+        # A complete cached record can belong to a previous spool.
         for local, name in enumerate(box_protocol.RFID_SLOT_NAMES):
-            bit = 1 << local
-            if not local_mask & bit:
-                continue
             record = cached.records.get(name, "").strip("\x00")
-            if record.lower() != "busy" and not self._rfid_record_ready(
-                (record, cached.fields.get(name))
-            ):
-                unread |= bit
-        return unread
+            if record.lower() == "busy":
+                mask &= ~(1 << local)
+        return mask
 
     def _presence_mask(self):
         mask = 0

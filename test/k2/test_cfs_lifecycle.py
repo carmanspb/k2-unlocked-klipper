@@ -91,6 +91,35 @@ class CFSLifecycleTests(unittest.TestCase):
             self.box.cmd_rfid_insert(cmd)
         self.assertFalse(self.box.rfid_insert_reading_enabled)
 
+    def test_startup_rechecks_cached_rfid_only_when_allowed(self):
+        driver = mock.Mock()
+        self.box.drivers = {1: driver}
+        driver.set_rfid_insert_reading.return_value = SimpleNamespace(status=0)
+        driver.query_slot_mask.return_value = SimpleNamespace(
+            status=0, value=0b1011)
+        driver.query_rfid_records.return_value = SimpleNamespace(
+            status=0, records={"A": "X" * 40, "B": "busy"},
+            fields={"A": {"mat_id": "101001"}})
+        for enabled, hub, detected, expected in (
+            (False, 0, False, False),
+            (True, 1, False, False),
+            (True, 0, True, False),
+            (True, 0, False, True),
+        ):
+            with self.subTest(enabled=enabled, hub=hub, detected=detected):
+                self.box.store.set_setting("rfid_startup_reading_enabled",
+                                           enabled)
+                driver.query_hub_mask.return_value = SimpleNamespace(
+                    status=0, value=hub)
+                self.box.get_filament_sensor_state = mock.Mock(
+                    return_value=(detected, None))
+                with mock.patch.object(self.box, "_force_rfid_results") as read:
+                    self.box._initialize_rfid()
+                if expected:
+                    read.assert_called_once_with(1, driver, 0b1001, "startup")
+                else:
+                    read.assert_not_called()
+
     def test_cached_percentage_cannot_identify_replacement_spool(self):
         driver = mock.Mock()
         self.box.drivers = {1: driver}
