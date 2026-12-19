@@ -116,7 +116,9 @@ class CFSAPI:
 
     def _available(self):
         if self.printer.is_shutdown():
-            raise APIError("not_ready", "The printer has shut down. Check its alert.")
+            raise APIError(
+                "not_ready", "The printer has shut down. Check its alert."
+            )
         if not self.box.drivers_ready:
             raise APIError(
                 "not_ready",
@@ -451,7 +453,9 @@ class CFSAPI:
                         "Unload the filament and try again."
                     )
                 else:
-                    message = "Wait until the selected CFS is idle and try again."
+                    message = (
+                        "Wait until the selected CFS is idle and try again."
+                    )
                 raise APIError("busy", message)
             record["rfid_returned"] = False
             record["rfid_outcome"] = None
