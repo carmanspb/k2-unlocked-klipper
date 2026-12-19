@@ -1148,7 +1148,7 @@ class PRTouchEndstopWrapper:
         toolhead = self.printer.lookup_object("toolhead")
         heater = self.printer.lookup_object("heaters").lookup_heater(
             "extruder")
-        _temperature, saved_target = heater.get_temp(
+        temperature, saved_target = heater.get_temp(
             self.reactor.monotonic())
         sequence = self.printer.lookup_object("k2_homing_sequence", None)
         clearance = sequence.clearance if sequence is not None else 5.0
@@ -1186,9 +1186,15 @@ class PRTouchEndstopWrapper:
             # the print bed while it approaches the cleaning temperature.
             self.gcode.run_script_from_command("BOX_GO_TO_WASTEBIN")
             toolhead.wait_moves()
+            if abs(temperature - clean_temp) > 2.0:
+                self.gcode.respond_info(
+                    "Waiting for the nozzle to reach %g C for cleaning."
+                    % clean_temp)
             self.gcode.run_script_from_command("M109 S%g" % clean_temp)
             self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=0")
             if clean_temp > touch_temp:
+                self.gcode.respond_info(
+                    "Cooling the nozzle to %g C before probing." % touch_temp)
                 self.gcode.run_script_from_command("M109 S%g" % touch_temp)
                 # Remove anything deposited while cooling.
                 self.gcode.run_script_from_command(
@@ -1234,6 +1240,8 @@ class PRTouchEndstopWrapper:
                 clean_temp = self.touch_temperature
         with self._nozzle_ready_for_touch(clean_temp=clean_temp):
             if bed_temp is not None:
+                gcmd.respond_info(
+                    "Waiting for the bed to reach %g C." % bed_temp)
                 self.gcode.run_script_from_command("M190 S%g" % bed_temp)
             if tilt:
                 params = gcmd.get_command_parameters()
@@ -1330,6 +1338,8 @@ class PRTouchEndstopWrapper:
                 self.thermal_expansion, print_temp, touch_temp
             )
 
+        gcmd.respond_info(
+            "Checking where the nozzle touches the bed to set Z zero.")
         z_was_unhomed = "z" not in homed
         try:
             if z_was_unhomed:

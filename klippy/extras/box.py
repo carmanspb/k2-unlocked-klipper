@@ -586,7 +586,6 @@ class BoxStore:
 
 
 class Box:
-    CONSOLE_PREFIX = "[BOX]: "
 
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -1000,7 +999,7 @@ class Box:
                 raise
             except Exception as exc:
                 raise gcmd.error(
-                    "[BOX]: " + box_protocol.format_failed(name, exc)
+                    "[CFS]: " + box_protocol.format_failed(name, exc)
                 )
 
         return guarded
@@ -1903,10 +1902,10 @@ class Box:
             self.change_engine._is_print_active()
             or self.change_engine._is_print_paused()
         ):
-            raise gcmd.error("[BOX]: Finish or cancel the current print first")
+            raise gcmd.error("[CFS]: Finish or cancel the current print first")
         if self.operation_depth:
             raise gcmd.error(
-                "[BOX]: Wait for the current Box operation to finish"
+                "[CFS]: Wait for the CFS to finish its current operation."
             )
         return self.printer.lookup_object("virtual_sdcard")
 
@@ -1924,7 +1923,7 @@ class Box:
             or not filename.lower().endswith((".gcode", ".gco", ".g"))
         ):
             raise gcmd.error(
-                "[BOX]: Select a text G-code file inside Virtual SD"
+                "[CFS]: Select a text G-code file inside Virtual SD"
             )
         return filename, path
 
@@ -1933,7 +1932,7 @@ class Box:
         try:
             metadata = read_metadata(path)
         except OSError as exc:
-            raise gcmd.error("[BOX]: Unable to inspect print: %s" % exc)
+            raise gcmd.error("[CFS]: Unable to inspect print: %s" % exc)
         self.print_info = {"filename": filename, "tools": metadata["tools"]}
         return self.print_info
 
@@ -1953,42 +1952,42 @@ class Box:
                 mapping[tool] = slot
         except ValueError:
             raise gcmd.error(
-                "[BOX]: MAP must contain unique tool:slot pairs, e.g. 2:0,3:1"
+                "[CFS]: MAP must contain unique tool:slot pairs, e.g. 2:0,3:1"
             )
         return mapping
 
     def _used_tools(self, error, tools):
         if not tools:
             raise error(
-                "[BOX]: No filament usage metadata; start this file normally"
+                "[CFS]: No filament usage metadata; start this file normally"
             )
         return {item["tool"] for item in tools}
 
     def _check_map_tools(self, error, used, mapping):
         if set(mapping) != used:
             raise error(
-                "[BOX]: Map every tool used by this file: %s"
+                "[CFS]: Map every tool used by this file: %s"
                 % ", ".join("T%d" % tool for tool in sorted(used))
             )
 
     def _check_print_targets(self, error, mapping):
         if not self.drivers_ready:
-            raise error("[BOX]: Filament slots are not ready")
+            raise error("[CFS]: Filament slots are not ready")
         try:
             live = self.read_live_state()
         except Exception as exc:
-            raise error("[BOX]: Unable to read CFS state: %s" % exc)
+            raise error("[CFS]: Unable to read CFS state: %s" % exc)
         for slot in mapping.values():
             if not self.is_valid_slot(slot) or (
                 self.is_physical_slot(slot)
                 and not self._box_online(self._address_slot(slot)[0])
             ):
-                raise error("[BOX]: %s is offline" % self.slot_label(slot))
+                raise error("[CFS]: %s is offline" % self.slot_label(slot))
             if self.is_physical_slot(slot) and not live.slot_mask & (
                 1 << slot
             ):
                 raise error(
-                    "[BOX]: %s has no filament" % self.slot_label(slot)
+                    "[CFS]: %s has no filament" % self.slot_label(slot)
                 )
 
     def cmd_print_start(self, gcmd):
@@ -2004,7 +2003,7 @@ class Box:
         try:
             self._register_tools(used)
         except Exception as exc:
-            raise gcmd.error("[BOX]: Unable to register print tools: %s" % exc)
+            raise gcmd.error("[CFS]: Unable to register print tools: %s" % exc)
         # Load/reset events clear the old map. Install the new job's map only
         # after those events and before Virtual SD schedules its first command.
         sd._reset_file()
@@ -2018,7 +2017,7 @@ class Box:
                 raise
             # Any other exception from a G-code handler shuts Klipper down.
             raise gcmd.error(
-                "[BOX]: Unable to start %s: %s" % (info["filename"], exc)
+                "[CFS]: Unable to start %s: %s" % (info["filename"], exc)
             )
 
     def cmd_print_map(self, gcmd):
@@ -2098,7 +2097,7 @@ class Box:
             if isinstance(exc, error):
                 raise
             # Any other exception from a G-code handler shuts Klipper down.
-            raise error("[BOX]: Unable to start %s: %s" % (filename, exc))
+            raise error("[CFS]: Unable to start %s: %s" % (filename, exc))
 
     def cmd_select_slot(self, gcmd):
         purge = gcmd.get_float("PURGE", None, minval=0.0)
@@ -2119,7 +2118,7 @@ class Box:
             already_loaded = self.physical_load(slot)
         except Exception as exc:
             raise gcmd.error(
-                "[BOX]: "
+                "[CFS]: "
                 + box_protocol.format_failed(
                     "%s load" % self.slot_label(slot), exc
                 )
@@ -2136,7 +2135,7 @@ class Box:
 
     def cmd_unload(self, gcmd):
         if "SLOT" in gcmd.get_command_parameters():
-            raise gcmd.error("[BOX]: BOX_UNLOAD no longer accepts SLOT")
+            raise gcmd.error("[CFS]: BOX_UNLOAD no longer accepts SLOT")
         manual = bool(gcmd.get_int("MANUAL", 0, minval=0, maxval=1))
         cfs_only = bool(gcmd.get_int("CFS_ONLY", 0, minval=0, maxval=1))
         self.change_engine.unload(gcmd, manual=manual, cfs_only=cfs_only)
@@ -2175,7 +2174,7 @@ class Box:
                     )
                 else:
                     if not self.drivers:
-                        raise BoxError("No CFS box is online")
+                        raise BoxError("No CFS unit is online")
                     address = min(self.drivers)
                     driver = self.drivers[address]
                 self._set_tracking(
@@ -2187,9 +2186,11 @@ class Box:
                 )
         except Exception as exc:
             raise gcmd.error(
-                "[BOX]: " + box_protocol.format_failed("Buffer retract", exc)
+                "[CFS]: " + box_protocol.format_failed("Buffer retract", exc)
             )
-        self._info(gcmd, "Box %d buffer retract complete" % address)
+        self._info(
+            gcmd, "CFS unit %d finished retracting filament into the buffer."
+            % address)
 
     def cmd_cfs_select_tool(self, gcmd):
         tool = gcmd.get_int("TOOL", minval=0, maxval=255)
@@ -2283,7 +2284,7 @@ class Box:
         try:
             self.cut_filament(force=bool(gcmd.get_int("FORCE", 0)))
         except Exception as exc:
-            raise gcmd.error("[BOX]: BOX_CUT failed: %s" % exc)
+            raise gcmd.error("[CFS]: BOX_CUT failed: %s" % exc)
 
     def cmd_nozzle_clean(self, gcmd):
         # RETURN=1 ends at the exact toolhead position the clean started
@@ -2299,22 +2300,21 @@ class Box:
 
     def cmd_wastebin(self, gcmd):
         self.move_to_wastebin()
-        self._info(gcmd, "Moved to wastebin")
 
     def cmd_slot_set(self, gcmd):
         slot = gcmd.get_int(
             "SLOT", None, minval=0, maxval=MAX_ADDRESSES * SLOTS_PER_BOX
         )
         if slot is None:
-            raise gcmd.error("[BOX]: SLOT is required")
+            raise gcmd.error("[CFS]: SLOT is required")
         if not self.is_valid_slot(slot):
-            raise gcmd.error("[BOX]: %s is not online" % self.slot_label(slot))
+            raise gcmd.error("[CFS]: %s is not online" % self.slot_label(slot))
         material = self._param(gcmd, "MATERIAL")
         if not material:
-            raise gcmd.error("[BOX]: MATERIAL is required")
+            raise gcmd.error("[CFS]: MATERIAL is required")
         color = self._normal_color(self._param(gcmd, "COLOR"))
         if color is None:
-            raise gcmd.error("[BOX]: COLOR must be #RRGGBB")
+            raise gcmd.error("[CFS]: COLOR must be #RRGGBB")
         profile = self.profile(slot)
         params = gcmd.get_command_parameters()
         material = str(material).strip().upper()
@@ -2333,7 +2333,7 @@ class Box:
             try:
                 spool = int(self._param(gcmd, "SPOOLMAN_ID"))
             except (TypeError, ValueError):
-                raise gcmd.error("[BOX]: SPOOLMAN_ID must be an integer")
+                raise gcmd.error("[CFS]: SPOOLMAN_ID must be an integer")
             profile["spoolman_id"] = None if spool < 0 else spool
         self.set_profile(slot, profile)
         self._info(gcmd, "Saved %s profile" % self.slot_label(slot))
@@ -2343,9 +2343,9 @@ class Box:
             "SLOT", None, minval=0, maxval=MAX_ADDRESSES * SLOTS_PER_BOX
         )
         if slot is None:
-            raise gcmd.error("[BOX]: SLOT is required")
+            raise gcmd.error("[CFS]: SLOT is required")
         if not self.is_valid_slot(slot):
-            raise gcmd.error("[BOX]: %s is not online" % self.slot_label(slot))
+            raise gcmd.error("[CFS]: %s is not online" % self.slot_label(slot))
         self.clear_profile(slot)
         self._info(gcmd, "Cleared %s profile" % self.slot_label(slot))
 
@@ -2353,7 +2353,7 @@ class Box:
         material = self._param(gcmd, "MATERIAL")
         target = gcmd.get_int("TARGET_TEMP", None, minval=170, maxval=350)
         if not material or target is None:
-            raise gcmd.error("[BOX]: MATERIAL and TARGET_TEMP are required")
+            raise gcmd.error("[CFS]: MATERIAL and TARGET_TEMP are required")
         key = self.store.set_material(material, target)
         self._info(gcmd, "Saved material %s: %dC" % (key, target))
 
@@ -2396,7 +2396,7 @@ class Box:
     def cmd_rfid_insert(self, gcmd):
         enabled = bool(gcmd.get_int("ENABLE", 0, minval=0, maxval=1))
         if not self.drivers:
-            raise BoxError("No CFS box is connected")
+            raise BoxError("No CFS unit is connected")
         previous = self.rfid_insert_reading_enabled
         attempted = {}
         context = "CFS"
@@ -2438,16 +2438,16 @@ class Box:
         name = self._param(gcmd, "NAME")
         if not all((code, material, brand, name)):
             raise gcmd.error(
-                "[BOX]: CODE, MATERIAL, BRAND, and NAME are required"
+                "[CFS]: CODE, MATERIAL, BRAND, and NAME are required"
             )
         target = self._param(gcmd, "TARGET_TEMP")
         if target not in (None, ""):
             try:
                 target = int(target)
             except (TypeError, ValueError):
-                raise gcmd.error("[BOX]: TARGET_TEMP must be an integer")
+                raise gcmd.error("[CFS]: TARGET_TEMP must be an integer")
             if not 170 <= target <= 350:
-                raise gcmd.error("[BOX]: TARGET_TEMP must be 170..350")
+                raise gcmd.error("[CFS]: TARGET_TEMP must be 170..350")
         else:
             target = None
         normalized = self.store.set_rfid_mapping(
@@ -2470,7 +2470,7 @@ class Box:
     def cmd_rfid_map_delete(self, gcmd):
         code = self._param(gcmd, "CODE")
         if not code:
-            raise gcmd.error("[BOX]: CODE is required")
+            raise gcmd.error("[CFS]: CODE is required")
         normalized = self.store.delete_rfid_mapping(code)
         self._info(gcmd, "Deleted RFID mapping %s" % normalized)
 
@@ -3014,7 +3014,7 @@ class Box:
         tools = tuple(self._global_slot(address, local) for local in selected)
         self._info(
             self.gcode,
-            "Reading RFID for Box %d slot %s (%s)"
+            "Reading the spool tag in CFS unit %d, slot %s (%s)."
             % (
                 address,
                 ", ".join(str(local + 1) for local in selected),
@@ -3395,11 +3395,11 @@ class Box:
         self._info(gcmd, "=== END DEBUG DUMP ===")
 
     def _info(self, responder, message):
-        responder.respond_info(self.CONSOLE_PREFIX + str(message))
+        responder.respond_info(box_protocol.CONSOLE_PREFIX + str(message))
 
     def _warn(self, message):
         for line in str(message).splitlines():
-            self.gcode.respond_raw("!! " + self.CONSOLE_PREFIX + line)
+            self.gcode.respond_raw("!! " + box_protocol.CONSOLE_PREFIX + line)
 
     # ------------------------------------------------------------------
     # Box-owned cutter, cleaning, and wastebin motion
@@ -3446,6 +3446,7 @@ class Box:
         zone = self._zone()
         with self._clean_motion("_box_clean_limits"):
             self.move_to_wastebin()
+            self.gcode.respond_info("Cleaning the nozzle.")
             left = self.clean_pad_left_x
             right = self.clean_pad_right_x
             front = self.clean_pad_front_y
@@ -3464,7 +3465,7 @@ class Box:
                 )
                 zone.service_move(x=left, velocity=self.clean_velocity)
             if not scrub_pad:
-                self.move_to_wastebin()
+                self.move_to_wastebin(announce=False)
                 toolhead.wait_moves()
                 return
             # The scraper leaves the nozzle at the left edge; slide along the
@@ -3485,7 +3486,7 @@ class Box:
                     zone.service_move(x=x, y=y, velocity=self.clean_velocity)
                 zone.service_move(x=center_x, velocity=self.clean_velocity)
                 zone.service_move(y=back, velocity=self.clean_velocity)
-            self.move_to_wastebin()
+            self.move_to_wastebin(announce=False)
             toolhead.wait_moves()
 
     def flush_clean_snap(
@@ -3525,7 +3526,7 @@ class Box:
                 "RESTORE_GCODE_STATE NAME=_box_snap_clean MOVE=0"
             )
 
-    def move_to_wastebin(self):
+    def move_to_wastebin(self, *, announce=True):
         toolhead = self.printer.lookup_object("toolhead")
         homed = toolhead.get_status(self.reactor.monotonic()).get(
             "homed_axes", ""
@@ -3540,6 +3541,8 @@ class Box:
             and abs(position[1] - self.wastebin_y) < 1.0e-6
         ):
             return
+        if announce:
+            self.gcode.respond_info("Moving the toolhead to the waste bin.")
         with self._clean_motion("_box_wastebin_limits"):
             # The flapper must be struck in X. It reaches forward to about
             # Y355 left of about X140, so stage diagonally at the approach
@@ -4277,7 +4280,7 @@ class Box:
             else:
                 self.box_misses[address] = self.box_misses.get(address, 0) + 1
                 if self.box_misses[address] == OFFLINE_POLLS:
-                    self._warn("Box %d disconnected" % address)
+                    self._warn("CFS unit %d disconnected." % address)
         conflict = self._update_path_conflict(lanes, replies)
         if conflict is not None:
             # Nothing is inferred from an ambiguous path: ownership, tail
@@ -4606,11 +4609,12 @@ class Box:
         # A recovery already waiting keeps its own instructions.
         if self.change_engine.resume_recovery is None:
             self.change_engine.block_resume(
-                "Box %d went offline with %s loaded"
+                "CFS unit %d went offline with %s loaded."
                 % (address, self.slot_label(slot)),
                 target=slot,
                 automatic=True,
-                action="Wait for Box %d to reconnect, then resume." % address,
+                action=("Wait for CFS unit %d to reconnect, then resume."
+                        % address),
             )
             self._warn(self.change_engine.recovery_notice())
         if stats.state == "printing":
@@ -4682,7 +4686,7 @@ class Box:
             )
         self.snapshot = replace(self.snapshot, slot_mask=self._presence_mask())
         self._refresh_rfid_remaining((address,))
-        self._info(self.gcode, "Box %d reconnected" % address)
+        self._info(self.gcode, "CFS unit %d reconnected." % address)
 
     def _observe_fault(self, address, reply):
         status = reply.status
@@ -4911,7 +4915,7 @@ class Box:
         driver = self.drivers.get(address)
         if driver is None:
             raise BoxError(
-                "Box %d is offline (%s)" % (address, self.slot_label(slot))
+                "CFS unit %d is offline (%s)" % (address, self.slot_label(slot))
             )
         return driver, address, local
 
@@ -4940,7 +4944,7 @@ class Box:
         driver, address, local = self._driver_for_slot(slot)
         if not self._box_online(address):
             raise BoxError(
-                "Box %d is not responding (%s)"
+                "CFS unit %d is not responding (%s)"
                 % (address, self.slot_label(slot))
             )
         with self._operation():

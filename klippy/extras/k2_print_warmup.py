@@ -141,7 +141,9 @@ class PrintWarmup:
             "chamber_heater")
         if chamber.get_temp(self.reactor.monotonic())[0] >= chamber_target:
             return False
-        gcmd.respond_info("Warming chamber with bed assist")
+        gcmd.respond_info(
+            "Warming the chamber to %g C with help from the bed heater."
+            % chamber_target)
         with self._side_fan_during_heat():
             if park_bed:
                 self._park_bed_for_chamber()
@@ -159,6 +161,7 @@ class PrintWarmup:
         duration = self.hot_soak if target > self.threshold else self.soak
         if chamber_heated:
             duration = 0.
+        gcmd.respond_info("Waiting for the bed to settle at %g C." % target)
         stable_since = None
 
         def ready(now):
@@ -176,7 +179,9 @@ class PrintWarmup:
                     return False
                 stable_since = now
                 if duration:
-                    gcmd.respond_info("Soaking bed for %.0f seconds" % duration)
+                    gcmd.respond_info(
+                        "Holding the bed at temperature for %.0f seconds "
+                        "so it heats evenly." % duration)
             return now - stable_since >= duration
 
         self._wait(gcmd, 1800. + duration, ready,
