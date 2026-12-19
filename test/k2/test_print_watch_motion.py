@@ -114,7 +114,8 @@ class PrintWatchMotionTest(unittest.TestCase):
         self.printer.objects["print_stats"] = SimpleNamespace(state="printing")
         self.printer.objects["pause_resume"] = None
         box = SimpleNamespace(tracking_owner=SimpleNamespace(slot=1, epoch=4),
-                              external_slot=16, operation_depth=0, runout_active=False)
+                              external_slot=16, operation_depth=0,
+                              runout_active=False)
         snap = SimpleNamespace(loaded_slot=16, data_ready=True,
                                filament_detected=True, conflict=None,
                                tracking=True, status_code=0, encoder_mm=None,
@@ -138,4 +139,5 @@ class PrintWatchMotionTest(unittest.TestCase):
         self.motion.poll_sample(box, snap)
         self.assertEqual(self.motion.sample["state"], "sample")
         self.assertEqual(self.motion.sample["request_time"], 3.6)
-        self.printer.objects["gcode"].run_script_from_command.assert_not_called()
+        gcode = self.printer.objects["gcode"]
+        gcode.run_script_from_command.assert_not_called()

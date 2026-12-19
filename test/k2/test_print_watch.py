@@ -137,16 +137,19 @@ class PrintWatchTests(unittest.TestCase):
              '// action:prompt_button Cancel print|CANCEL_PRINT|error',
              '// action:prompt_show'])
 
-    def test_no_extrusion_accepts_current_job_and_pauses_with_its_own_dialog(self):
+    def test_no_extrusion_pauses_current_job_with_its_own_dialog(self):
         self.inspection.cmd_PRINT_WATCH_START(mock.Mock())
         owner = SimpleNamespace(slot=2, epoch=9)
         box = SimpleNamespace(tracking_owner=owner, operation_depth=0,
                               runout_active=False, snapshot=SimpleNamespace(
-                                  filament_detected=True, tracking=True, loaded_slot=2))
+                                  filament_detected=True, tracking=True,
+                                  loaded_slot=2))
         self.printer.objects["box"] = box
         request = self.request()
-        values = {"print_session": self.inspection.motion.session, "tracking_epoch": 8}
-        request.get_int.side_effect = lambda key, default=None: values.get(key, default)
+        values = {"print_session": self.inspection.motion.session,
+                  "tracking_epoch": 8}
+        request.get_int.side_effect = (
+            lambda key, default=None: values.get(key, default))
         self.inspection._handle_no_extrusion(request)
         request.send.assert_called_with({"accepted": False})
         self.assertFalse(self.printer.reactor.callbacks)
@@ -161,15 +164,19 @@ class PrintWatchTests(unittest.TestCase):
         self.printer.reactor.callbacks.pop()(0.)
         gcode = self.printer.objects["gcode"]
         gcode.run_script_from_command.assert_called_once_with("PAUSE")
-        gcode.respond_raw.assert_any_call("// action:prompt_begin Filament may not be extruding")
         gcode.respond_raw.assert_any_call(
-            "// action:prompt_text Oh-oh… It looks like filament isn't extruding "
-            "as expected. Check whether the nozzle or extruder is blocked.")
-        self.assertTrue(self.inspection.get_status(0.)["no_extrusion_prompt_active"])
+            "// action:prompt_begin Filament may not be extruding")
+        gcode.respond_raw.assert_any_call(
+            "// action:prompt_text Oh-oh… It looks like filament "
+            "isn't extruding as expected. Check whether the nozzle or "
+            "extruder is blocked.")
+        self.assertTrue(
+            self.inspection.get_status(0.)["no_extrusion_prompt_active"])
         self.assertFalse(self.inspection.get_status(0.)["failed_prompt_active"])
         self.printer.send_event("pause_resume:resumed")
         gcode.respond_raw.assert_called_with("// action:prompt_end")
-        self.assertFalse(self.inspection.get_status(0.)["no_extrusion_prompt_active"])
+        self.assertFalse(
+            self.inspection.get_status(0.)["no_extrusion_prompt_active"])
 
     def test_failure_ignored_outside_print_or_after_cancel(self):
         request = self.request()

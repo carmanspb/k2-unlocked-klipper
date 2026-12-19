@@ -91,7 +91,8 @@ class PrintWatch:
     def _current_flow_event(self, session, epoch):
         box = self.printer.lookup_object("box", None)
         owner = box.tracking_owner if box is not None else None
-        return (session == self.motion.session and self.motion.deposition_started
+        return (session == self.motion.session
+                and self.motion.deposition_started
                 and owner is not None and epoch == owner.epoch
                 and owner.slot == box.snapshot.loaded_slot
                 and box.snapshot.filament_detected is True
@@ -155,7 +156,8 @@ class PrintWatch:
             return
         self.no_extrusion_prompt_active = no_extrusion
         self.failed_prompt_active = not no_extrusion
-        title = "Filament may not be extruding" if no_extrusion else "Print needs attention"
+        title = ("Filament may not be extruding" if no_extrusion
+                 else "Print needs attention")
         detail = ("Oh-oh… It looks like filament isn't extruding as expected. "
                   "Check whether the nozzle or extruder is blocked."
                   if no_extrusion else

@@ -72,9 +72,10 @@ class PrintWatchMotion:
         self.arcs = self.printer.lookup_object("gcode_arcs", None) is not None
         self.firmware_retraction = (
             self.printer.lookup_object("firmware_retraction", None) is not None)
+        box = self.printer.lookup_object("box", None)
         self.available = (self.sd is not None and self.toolhead is not None
                           and self.mcu is not None
-                          and self.printer.lookup_object("box", None) is not None)
+                          and box is not None)
         if not self.available:
             self._publish("unavailable")
 
@@ -245,7 +246,8 @@ class PrintWatchMotion:
     def get_status(self, eventtime):
         # Klipper calls get_status while Moonraker has this object subscribed.
         if self.available is False:
-            return {"sample": {"state": "unavailable", "sequence": self.sequence}}
+            return {"sample": {"state": "unavailable",
+                               "sequence": self.sequence}}
         if eventtime > self.lease:
             self.moves.clear()
             self.interrupt()
