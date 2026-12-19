@@ -215,19 +215,21 @@ def state_name(value):
 # each message's first sentence must identify its status on its own.
 STATUS_TEXT = {
     STATUS_INVALID_PARAM: (
-        "Invalid command",
+        "CFS rejected a command",
         (
-            "The box rejected a command from the printer. This is a firmware "
-            "bug, please report it."
+            "The CFS rejected a command from the printer. Please report this "
+            "error with the action you were trying to perform."
         ),
     ),
     STATUS_BAD_CRC: (
-        "Communication errors",
-        "The box keeps receiving corrupted messages. Check its cable.",
+        "CFS connection error",
+        "The CFS received unreadable messages from the printer. "
+        "Check the CFS cable.",
     ),
     STATUS_BUSY: (
-        "Box busy",
-        "The box is still finishing another operation. Try again in a moment.",
+        "CFS busy",
+        "The CFS is finishing another operation. Wait for it to finish and "
+        "try again.",
     ),
     STATUS_STAGE0_SENSOR_TIMEOUT: (
         "Filament didn't reach the hub",
@@ -244,18 +246,19 @@ STATUS_TEXT = {
         "Filament isn't clearing the hub",
         (
             "The filament moved less than 20 mm in 2 seconds after reaching"
-            " the hub. Check for a tangled spool or grinded filament."
+            " the hub. Check for a tangled spool or filament worn down by "
+            "the feeder."
         ),
     ),
     STATUS_FEED_TIMEOUT: (
-        "Feed timed out",
+        "Filament didn't reach the printhead",
         (
             "The filament never reached the printhead. Check for resistance in"
             " the PTFE tube."
         ),
     ),
     STATUS_OVERTRAVEL: (
-        "Filament didn't arrive",
+        "Printhead didn't detect filament",
         (
             "The box fed 3 m of filament without the printhead detecting it. "
             "Check for a disconnected PTFE tube."
@@ -302,17 +305,17 @@ STATUS_TEXT = {
         ),
     ),
     STATUS_UNLOAD_MOTOR_BLOCKED: (
-        "Box motor stalled",
+        "CFS motor stalled during unload",
         (
-            "A box motor stalled for 10 seconds while pulling filament back. "
+            "A CFS motor stalled for 10 seconds while pulling filament back. "
             "Check for a jam."
         ),
     ),
     STATUS_UNLOAD_ODOMETER_TIMEOUT: (
-        "Retract timed out",
+        "Filament didn't clear the hub during unload",
         (
-            "The box pulled back for 40 seconds but the filament never cleared"
-            " the hub."
+            "The CFS pulled filament back for 40 seconds, but it never cleared"
+            " the hub. Check for a snag or a broken piece at the hub."
         ),
     ),
     STATUS_RUNOUT: (
@@ -330,7 +333,7 @@ STATUS_TEXT = {
         ),
     ),
     STATUS_BUFFER_REFILL_NO_MOTION: (
-        "Buffer refill didn't move",
+        "Filament stalled during buffer refill",
         (
             "The box tried to refill the buffer but the filament barely moved."
             " Check for a tangled spool or obstruction between box and buffer."

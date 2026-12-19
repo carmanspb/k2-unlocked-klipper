@@ -115,20 +115,36 @@ class CFSAPI:
         return value
 
     def _available(self):
-        if self.printer.is_shutdown() or not self.box.drivers_ready:
-            raise APIError("not_ready", "CFS backend is not ready")
+        if self.printer.is_shutdown():
+            raise APIError("not_ready", "The printer has shut down. Check its alert.")
+        if not self.box.drivers_ready:
+            raise APIError(
+                "not_ready",
+                "The printer is still checking the CFS. Wait for the slots to "
+                "appear.",
+            )
         stats = self.printer.lookup_object("print_stats", None)
         if stats is not None and stats.state == "printing":
-            raise APIError("printing", "Pause the print before CFS requests")
+            raise APIError(
+                "printing",
+                "Pause the print before changing filament or scanning RFID.",
+            )
         homing = self.printer.lookup_object("homing", None)
         check = getattr(homing, "has_active_homing_session", None)
         if callable(check) and check():
-            raise APIError("busy", "Homing is active")
+            raise APIError(
+                "busy",
+                "The printer is homing. Wait for it to finish and try again.",
+            )
         if (
             self.box.operation_depth
             or self.box.change_engine.running_operation() is not None
         ):
-            raise APIError("busy", "A native CFS operation is active")
+            raise APIError(
+                "busy",
+                "The CFS is busy. Wait for the current operation to finish and "
+                "try again.",
+            )
 
     def info(self, request=None):
         if request:
@@ -164,7 +180,11 @@ class CFSAPI:
             or self.box.operation_depth
             or self.box.change_engine.running_operation() is not None
         ):
-            raise APIError("busy", "A backend command owns CFS state")
+            raise APIError(
+                "busy",
+                "The printer is busy. Wait for the current operation to finish "
+                "before editing filament details.",
+            )
         self._check_topology(request.get("topology"))
         changes = request["changes"]
         if type(changes) is not dict or not changes:
@@ -256,7 +276,11 @@ class CFSAPI:
                 raise APIError("id_conflict", "Request ID has another payload")
             return {"operation": self._view(existing)}
         if self.active is not None:
-            raise APIError("busy", "Another API request owns the backend")
+            raise APIError(
+                "busy",
+                "A CFS request is already in progress. Wait for it to finish "
+                "and try again.",
+            )
         kind = request.get("operation")
         if kind not in ("rfid_refresh", "load", "unload"):
             raise APIError(
@@ -419,7 +443,16 @@ class CFSAPI:
             self._context(record)
             reply = self.box.box_replies.get(address)
             if reply is None or reply.box_state != 0:
-                raise APIError("busy", "Selected CFS must be idle for RFID")
+                if reply is None:
+                    message = "The selected CFS is not responding. Try again."
+                elif reply.downstream_mask:
+                    message = (
+                        "Loaded filament is blocking the RFID read. "
+                        "Unload the filament and try again."
+                    )
+                else:
+                    message = "Wait until the selected CFS is idle and try again."
+                raise APIError("busy", message)
             record["rfid_returned"] = False
             record["rfid_outcome"] = None
 
