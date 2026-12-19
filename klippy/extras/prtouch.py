@@ -1190,11 +1190,10 @@ class PRTouchEndstopWrapper:
             self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=0")
             if clean_temp > touch_temp:
                 self.gcode.run_script_from_command("M109 S%g" % touch_temp)
-            # Remove anything deposited while cooling, at the same service
-            # location. No second heating cycle is required.
-            self.gcode.run_script_from_command(
-                "NOZZLE_CLEAN RETURN=0 SCRUB=0")
-            # Let the nozzle relax at the waste area after its scraper stroke.
+                # Remove anything deposited while cooling.
+                self.gcode.run_script_from_command(
+                    "NOZZLE_CLEAN RETURN=0 SCRUB=0")
+            # Let the nozzle relax at the waste area after cleaning.
             toolhead.dwell(2.0)
             toolhead.wait_moves()
             # Subsequent probe moves use toolhead.manual_move directly. Exit
@@ -1228,6 +1227,11 @@ class PRTouchEndstopWrapper:
         if bed_temp is not None:
             self.gcode.run_script_from_command("M140 S%g" % bed_temp)
         self.gcode.run_script_from_command("HOME_IF_NEEDED AXIS=XYZ")
+        if clean_temp is None:
+            box = self.printer.lookup_object("box", None)
+            if (box is not None
+                    and box.change_engine.can_wipe_loaded_print_filament()):
+                clean_temp = self.touch_temperature
         with self._nozzle_ready_for_touch(clean_temp=clean_temp):
             if bed_temp is not None:
                 self.gcode.run_script_from_command("M190 S%g" % bed_temp)
