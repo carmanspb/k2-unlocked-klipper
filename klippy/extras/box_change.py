@@ -1475,7 +1475,8 @@ class BoxChangeEngine:
         if not retry or not recovery.automatic or recovery.target is None:
             raise gcmd.error("[CFS]: " + self.recovery_instruction())
         if not self._is_print_paused():
-            raise gcmd.error("[CFS]: Pause the print before running CFS recovery.")
+            raise gcmd.error(
+                "[CFS]: Pause the print before running CFS recovery.")
 
         self.resume_prepared = False
         request = self.pending
@@ -1850,7 +1851,8 @@ class BoxChangeEngine:
                 "M104 S%g" % request.pre_box_target
             )
         except Exception:
-            self._warn("Could not restore the nozzle temperature from before the CFS operation.")
+            self._warn("Could not restore the nozzle temperature from "
+                       "before the CFS operation.")
 
     def _unload_physical(self, gcmd, request, live, fault_generation):
         self._check_abort(fault_generation)

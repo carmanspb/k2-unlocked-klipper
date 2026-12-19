@@ -141,8 +141,9 @@ class PrintWarmup:
             "chamber_heater")
         if chamber.get_temp(self.reactor.monotonic())[0] >= chamber_target:
             return False
-        gcmd.respond_info("Warming the chamber to %g C with help from the bed heater."
-                          % chamber_target)
+        gcmd.respond_info(
+            "Warming the chamber to %g C with help from the bed heater."
+            % chamber_target)
         with self._side_fan_during_heat():
             if park_bed:
                 self._park_bed_for_chamber()

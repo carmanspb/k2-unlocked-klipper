@@ -2188,7 +2188,9 @@ class Box:
             raise gcmd.error(
                 "[CFS]: " + box_protocol.format_failed("Buffer retract", exc)
             )
-        self._info(gcmd, "CFS unit %d finished retracting filament into the buffer." % address)
+        self._info(
+            gcmd, "CFS unit %d finished retracting filament into the buffer."
+            % address)
 
     def cmd_cfs_select_tool(self, gcmd):
         tool = gcmd.get_int("TOOL", minval=0, maxval=255)
@@ -4611,7 +4613,8 @@ class Box:
                 % (address, self.slot_label(slot)),
                 target=slot,
                 automatic=True,
-                action="Wait for CFS unit %d to reconnect, then resume." % address,
+                action=("Wait for CFS unit %d to reconnect, then resume."
+                        % address),
             )
             self._warn(self.change_engine.recovery_notice())
         if stats.state == "printing":
