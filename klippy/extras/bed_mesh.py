@@ -668,6 +668,7 @@ class BedMeshCalibrate:
             self.update_config(gcmd)
         except BedMeshError as e:
             raise gcmd.error(str(e))
+        gcmd.respond_info("Measuring the bed surface to build the bed mesh.")
         self.probe_mgr.start_probe(gcmd)
     def probe_finalize(self, positions):
         z_offset = 0.

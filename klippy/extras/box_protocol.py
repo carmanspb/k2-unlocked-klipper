@@ -380,12 +380,15 @@ def status_line(address, value, note=None):
 SLOTS_PER_BOX = 4
 
 
+CONSOLE_PREFIX = "[CFS]: "
+
+
 def slot_label(slot, external_slot):
     """User-facing slot name. T numbers are reserved for tool commands."""
     if slot == external_slot:
         return "External spool"
     if isinstance(slot, int) and slot >= 0:
-        return "Box %d, slot %d" % (
+        return "CFS unit %d, slot %d" % (
             slot // SLOTS_PER_BOX + 1,
             slot % SLOTS_PER_BOX + 1,
         )

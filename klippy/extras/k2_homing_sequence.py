@@ -99,6 +99,9 @@ class K2Homing:
         z_unknown = "z" in axes and "z" not in homed
         z_align = (self.printer.lookup_object("z_align", None)
                    if z_unknown else None)
+        self.gcode.respond_info(
+            "Homing %s so the printer knows its starting position."
+            % ", ".join(axis.upper() for axis in axes))
         if z_align is not None:
             # The MCU lowers to the bottom switches while Y/X home.
             z_align.start_prepare()
