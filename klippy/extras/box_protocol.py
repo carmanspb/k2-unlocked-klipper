@@ -227,7 +227,7 @@ STATUS_TEXT = {
     ),
     STATUS_BUSY: (
         "Box busy",
-        "The box is still finishing another operation. Try again in a moment.",
+        "The CFS is finishing another operation. Try again in a moment.",
     ),
     STATUS_STAGE0_SENSOR_TIMEOUT: (
         "Filament didn't reach the hub",
@@ -377,12 +377,15 @@ def status_line(address, value, note=None):
 SLOTS_PER_BOX = 4
 
 
+CONSOLE_PREFIX = "[CFS]: "
+
+
 def slot_label(slot, external_slot):
     """User-facing slot name. T numbers are reserved for tool commands."""
     if slot == external_slot:
         return "External spool"
     if isinstance(slot, int) and slot >= 0:
-        return "Box %d, slot %d" % (
+        return "CFS unit %d, slot %d" % (
             slot // SLOTS_PER_BOX + 1,
             slot % SLOTS_PER_BOX + 1,
         )

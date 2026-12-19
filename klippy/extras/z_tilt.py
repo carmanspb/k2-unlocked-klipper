@@ -142,6 +142,7 @@ class ZTilt:
     def cmd_Z_TILT_ADJUST(self, gcmd):
         self.z_status.reset()
         self.retry_helper.start(gcmd)
+        gcmd.respond_info("Checking and adjusting the tilt of the bed (Z tilt).")
         self.probe_helper.start_probe(gcmd)
     def probe_finalize(self, positions):
         logging.info("Calculating bed tilt with: %s", positions)
