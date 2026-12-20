@@ -393,7 +393,7 @@ class VirtualSD:
             # Dispatch command
             self.cmd_from_sd = True
             line = lines.pop()
-            size = len(line.encode()) if sys.version_info.major >= 3 else len(line)
+            size = len(line.encode() if sys.version_info.major >= 3 else line)
             next_file_position = self.file_position + size + newline_bytes
             self.next_file_position = next_file_position
             try:
