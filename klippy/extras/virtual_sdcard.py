@@ -44,6 +44,7 @@ class VirtualSD:
         self.bed_inspection_retry_pending = False
         self.dispatch_feature = None
         self.work_timer = None
+        self.file_error_pending = False
         self.prefetch_stop = None
         # Error handling
         gcode_macro = self.printer.load_object(config, 'gcode_macro')
@@ -173,9 +174,11 @@ class VirtualSD:
         self.bed_inspection_retry_pending = False
         if self.current_file is not None:
             self.do_pause()
-            self.current_file.close()
-            self.current_file = None
-            self.print_stats.note_cancel()
+            # A concurrent read failure may have closed the file.
+            if self.current_file is not None:
+                self.current_file.close()
+                self.current_file = None
+                self.print_stats.note_cancel()
         self.file_position = self.file_size = 0
     # G-Code commands
     def cmd_error(self, gcmd):
@@ -184,6 +187,9 @@ class VirtualSD:
         self.bed_inspection_retry_pending = False
         if self.current_file is not None:
             self.do_pause()
+        if self.file_error_pending:
+            raise self.gcode.error("Wait for print cleanup to finish")
+        if self.current_file is not None:
             self.current_file.close()
             self.current_file = None
         self.file_position = self.file_size = 0
@@ -353,16 +359,23 @@ class VirtualSD:
         logging.exception("virtual_sdcard file access failed")
         message = ("Print stopped because the file could not be read. "
                    "Check the file and storage before starting again.")
+        # A pause may hold the G-code mutex while waiting for this
+        # worker. Release it before close or cleanup can yield, but keep
+        # another job from taking over until the error is published.
+        self.file_error_pending = True
         stream, self.current_file = self.current_file, None
-        try:
-            stream.close()
-        except Exception:
-            logging.exception("virtual_sdcard close")
-        self._run_error_cleanup()
         self.work_timer = None
         self.cmd_from_sd = False
-        self.print_stats.note_error(message)
-        self.gcode.respond_raw("!! " + message)
+        try:
+            try:
+                stream.close()
+            except Exception:
+                logging.exception("virtual_sdcard close")
+            self._run_error_cleanup()
+            self.print_stats.note_error(message)
+            self.gcode.respond_raw("!! " + message)
+        finally:
+            self.file_error_pending = False
         return self.reactor.NEVER
 
     def _work_handler(self, eventtime):

@@ -45,6 +45,7 @@ class BedInspectionRetryTest(unittest.TestCase):
         sd.current_file = io.StringIO("M107\nSTART_PRINT BED_TEMP=70\nG1 X1\n")
         sd.file_position = sd.next_file_position = 0
         sd.work_timer = object()
+        sd.file_error_pending = False
         sd.must_pause_work = sd.cmd_from_sd = False
         sd.dispatch_line = None
         sd.bed_inspection_retry_pending = False
@@ -93,6 +94,52 @@ class BedInspectionRetryTest(unittest.TestCase):
         self.assertIsNone(sd.current_file)
         sd.print_stats.note_cancel.assert_called_once()
 
+    def test_pause_during_read_failure_releases_mutex_for_cleanup(self):
+        import reactor
+
+        sd = self.sd
+        sd.reactor = loop = reactor.SelectReactor()
+        mutex = loop.mutex()
+        sd.gcode.get_mutex.return_value = mutex
+        sd.work_timer = None
+        stream = sd.current_file = mock.Mock()
+        sd.on_error_gcode.render.return_value = "PRINT_CLEANUP"
+        events = []
+
+        def pause(eventtime):
+            with mutex:
+                events.append("pausing")
+                sd.do_pause()
+                events.append("paused worker")
+
+        def read(size):
+            loop.register_callback(pause)
+            loop.pause(loop.monotonic() + .02)
+            raise OSError("file read failed")
+
+        def cleanup(command):
+            with mutex:
+                events.append(command)
+                try:
+                    sd._reset_file()
+                except CommandError:
+                    events.append("reset refused")
+
+        stream.read.side_effect = read
+        sd.gcode.run_script.side_effect = cleanup
+        sd.print_stats.note_error.side_effect = lambda message: loop.end()
+        sd.do_resume()
+        loop.register_callback(lambda now: loop.end(), loop.monotonic() + 1.)
+        try:
+            with self.assertLogs(level="ERROR"):
+                loop.run()
+        finally:
+            loop.finalize()
+        self.assertEqual(events, ["pausing", "paused worker", "PRINT_CLEANUP",
+                                  "reset refused"])
+        sd.print_stats.note_error.assert_called_once()
+        sd.print_stats.note_pause.assert_not_called()
+        stream.close.assert_called_once()
 
     def test_file_failure_is_terminal_and_allows_a_new_job(self):
         for failure in ("seek", "first read", "later read"):
