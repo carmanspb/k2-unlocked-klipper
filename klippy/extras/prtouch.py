@@ -374,6 +374,10 @@ class PRTouchEndstopWrapper:
             desc="Clean the nozzle, align Z when available, and set precise Z",
         )
         self.gcode.register_command(
+            "PREPARE_PRINT_Z", self.cmd_PREPARE_PRINT_Z,
+            desc="Prepare the nozzle during warmup and establish print Z",
+        )
+        self.gcode.register_command(
             "PRTOUCH_SCRUB",
             self.cmd_PRTOUCH_SCRUB,
             desc=self.cmd_PRTOUCH_SCRUB_help,
@@ -1143,7 +1147,8 @@ class PRTouchEndstopWrapper:
         return float(temp)
 
     @contextmanager
-    def _nozzle_ready_for_touch(self, preserve_xy=False, clean_temp=None):
+    def _nozzle_ready_for_touch(self, preserve_xy=False, clean_temp=None,
+                                wait_at_wastebin=None):
         """Clean at the waste area, then hold the touch temperature."""
         toolhead = self.printer.lookup_object("toolhead")
         heater = self.printer.lookup_object("heaters").lookup_heater(
@@ -1202,6 +1207,11 @@ class PRTouchEndstopWrapper:
             # Let the nozzle relax at the waste area after cleaning.
             toolhead.dwell(2.0)
             toolhead.wait_moves()
+            if wait_at_wastebin is not None:
+                wait_at_wastebin()
+                # Clear residue from the time spent waiting over the bin.
+                self.gcode.run_script_from_command(
+                    "NOZZLE_CLEAN RETURN=0 SCRUB=0")
             # Subsequent probe moves use toolhead.manual_move directly. Exit
             # the rear service area through its routed corridor first.
             target_xy = start if preserve_xy else self.home_xy
@@ -1214,6 +1224,12 @@ class PRTouchEndstopWrapper:
             self.gcode.run_script_from_command("M104 S%g" % saved_target)
 
     def cmd_PREPARE_Z(self, gcmd):
+        self._prepare_z(gcmd)
+
+    def cmd_PREPARE_PRINT_Z(self, gcmd):
+        self._prepare_z(gcmd, print_warmup=True)
+
+    def _prepare_z(self, gcmd, print_warmup=False):
         require_z_homing_allowed(self.printer, gcmd)
         tilt_available = self.printer.lookup_object("z_tilt", None) is not None
         tilt = gcmd.get_int("TILT", int(tilt_available), minval=0, maxval=1)
@@ -1221,7 +1237,15 @@ class PRTouchEndstopWrapper:
             raise gcmd.error("TILT=1 requires Z tilt support")
         clean_temp = gcmd.get_float("CLEAN_TEMP", None,
                                     minval=self.touch_temperature)
-        bed_temp = gcmd.get_float("BED_TEMP", None, above=0.0)
+        bed_temp = None
+        if print_warmup:
+            warmup = self.printer.lookup_object("k2_print_warmup")
+            print_bed_temp = gcmd.get_float("BED_TEMP", minval=0.)
+            chamber_temp = gcmd.get_float(
+                "CHAMBER_TEMP", 0., minval=0.,
+                maxval=warmup.max_chamber_target)
+        else:
+            bed_temp = gcmd.get_float("BED_TEMP", None, above=0.)
         sequence = self.printer.lookup_object("k2_homing_sequence", None)
         if sequence is not None:
             heater = self.printer.lookup_object("heaters").lookup_heater(
@@ -1238,21 +1262,30 @@ class PRTouchEndstopWrapper:
             if (box is not None
                     and box.change_engine.can_wipe_loaded_print_filament()):
                 clean_temp = self.touch_temperature
-        with self._nozzle_ready_for_touch(clean_temp=clean_temp):
-            if bed_temp is not None:
-                gcmd.respond_info(
-                    "Waiting for the bed to reach %g C." % bed_temp)
-                self.gcode.run_script_from_command("M190 S%g" % bed_temp)
-            if tilt:
-                params = gcmd.get_command_parameters()
-                args = ["%s=%s" % (key, value)
-                        for key, value in params.items()
-                        if key not in ("TILT", "CLEAN_TEMP", "BED_TEMP")]
-                if "SAMPLES" not in params:
-                    args.append("SAMPLES=3")
-                self.gcode.run_script_from_command(
-                    "Z_TILT_ADJUST_BASE " + " ".join(args))
-            self.gcode.run_script_from_command("HOME_Z_PRECISE CLEAN=0")
+
+        def prepare(wait_at_wastebin=None):
+            with self._nozzle_ready_for_touch(
+                    clean_temp=clean_temp, wait_at_wastebin=wait_at_wastebin):
+                if bed_temp is not None:
+                    gcmd.respond_info(
+                        "Waiting for the bed to reach %g C." % bed_temp)
+                    self.gcode.run_script_from_command("M190 S%g" % bed_temp)
+                if tilt:
+                    params = gcmd.get_command_parameters()
+                    args = ["%s=%s" % (key, value)
+                            for key, value in params.items()
+                            if key not in ("TILT", "CLEAN_TEMP", "BED_TEMP",
+                                           "CHAMBER_TEMP")]
+                    if "SAMPLES" not in params:
+                        args.append("SAMPLES=3")
+                    self.gcode.run_script_from_command(
+                        "Z_TILT_ADJUST_BASE " + " ".join(args))
+                self.gcode.run_script_from_command("HOME_Z_PRECISE CLEAN=0")
+
+        if print_warmup:
+            warmup.warmup(gcmd, print_bed_temp, chamber_temp, True, prepare)
+        else:
+            prepare()
 
     def cmd_HOME_Z_PRECISE(self, gcmd):
         require_z_homing_allowed(self.printer, gcmd)
