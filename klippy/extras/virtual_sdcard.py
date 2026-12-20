@@ -149,7 +149,8 @@ class VirtualSD:
 
     def is_dispatching_print_start(self):
         line = (self.dispatch_line or "").split(";", 1)[0].split()
-        return self.cmd_from_sd and bool(line) and line[0].upper() == "START_PRINT"
+        return (self.cmd_from_sd and bool(line)
+                and line[0].upper() == "START_PRINT")
 
     def retry_bed_inspection(self):
         self.bed_inspection_retry_pending = False

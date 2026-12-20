@@ -99,7 +99,8 @@ class PrintWatchTests(unittest.TestCase):
         self.inspection.cmd_RETRY_BED_INSPECTION(mock.Mock())
         sd.retry_bed_inspection.assert_called_once()
         self.assertFalse(self.inspection.blocked)
-        self.printer.objects['gcode'].run_script_from_command.assert_not_called()
+        gcode = self.printer.objects['gcode']
+        gcode.run_script_from_command.assert_not_called()
 
     def test_alert_keeps_its_prompt_when_parking_fails_after_pause(self):
         self.inspection.cmd_PRINT_WATCH_START(mock.Mock())
