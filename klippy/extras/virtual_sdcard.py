@@ -10,7 +10,7 @@ import os
 import sys
 import threading
 
-from gcode import BedInspectionRetry
+from gcode import BedInspectionRetry, PrintCancelled
 
 VALID_GCODE_EXTS = ["gcode", "g", "gco"]
 
@@ -399,6 +399,13 @@ class VirtualSD:
             try:
                 self._observe_dispatch_line(line)
                 self.gcode.run_script(line)
+            except PrintCancelled:
+                # The queued CANCEL_PRINT macro owns parking and cleanup.
+                # End this job now so the worker cannot publish pause/error.
+                self.do_cancel()
+                self.work_timer = None
+                self.cmd_from_sd = False
+                return self.reactor.NEVER
             except BedInspectionRetry:
                 # Preserve the position before START_PRINT. The confirmation
                 # command retries it from the beginning, with inspection on.

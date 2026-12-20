@@ -17,6 +17,10 @@ class SilentCommandError(CommandError):
     """Abort the G-code command without a duplicate console error line."""
     pass
 
+class PrintCancelled(SilentCommandError):
+    """Unwind a running SD command for the pending cancel macro."""
+    pass
+
 class BedInspectionRetry(SilentCommandError):
     """Hold the active startup command until the operator clears the bed."""
     pass
@@ -243,7 +247,7 @@ class GCodeDispatch:
             except self.error as e:
                 if not isinstance(e, SilentCommandError):
                     self._respond_error(str(e))
-                if not isinstance(e, BedInspectionRetry):
+                if not isinstance(e, (BedInspectionRetry, PrintCancelled)):
                     self.printer.send_event("gcode:command_error")
                 if not need_ack:
                     raise
