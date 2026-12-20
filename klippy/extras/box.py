@@ -702,7 +702,7 @@ class Box:
         self.pre_cut_cal_x = config.getfloat("pre_cut_cal_pos_x", -5.0)
         self.cut_check_max_x = config.getfloat("check_cut_pos_x_max", -5.5)
         self.cut_check_min_x = config.getfloat("check_cut_pos_x_min", -9.5)
-        self.clog_detection = config.getboolean("clog_detection", True)
+        self.clog_detection = config.getboolean("clog_detection", False)
         # Below one refill chunk, normal buffer draw would read as a clog.
         self.clog_extruder_length = config.getfloat(
             "clog_extruder_length", 80.0, minval=30.0
