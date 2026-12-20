@@ -95,44 +95,30 @@ calibration, printer identity and measured values are not supplied by the port.
 
 ## Automatic rear cleaning before precise Z
 
-The Plus and Pro profiles request automatic cleaning with `auto_scrub: True`.
-Klipper defaults to false for older profiles. Print warmup and Cartographer
-reference preparation share the same check after chute cleaning and any
-tilt adjustment. The scanner macros pass `SCAN_REFERENCE=1` for standalone
-scan preparation and current-XY commissioning. A prepared scan reuses the
-print reference. Ordinary G28 and standalone tilt do not request this check.
+The Plus and Pro profiles set `auto_scrub: True` in `[prtouch]`. The option
+defaults to false when omitted. `PREPARE_PRINT_Z` runs detection after chute cleaning,
+warmup and any tilt adjustment. Cartographer passes `SCAN_REFERENCE=1`
+to `PREPARE_Z` for standalone scans or to `HOME_Z_PRECISE CURRENT_XY=1
+CLEAN=1` for commissioning. Prepared scans, ordinary G28 and standalone
+tilt skip detection.
 
-An empty `prtouch_pad.QUALIFIED` table keeps both models on chute cleaning.
-Each entry needs measured data for both faces. At three X positions per
-candidate the probe repeats contacts on two bare rows and the proposed
-stroke. The difference from the local plate slope must fit the qualified
-recess range at every position, with a flat result on the opposite side.
-Only then can one round trip run. No reading survives the operation.
+`prtouch_pad.plan` mirrors the configured strip about the bed center and
+keeps each stroke inside its exclusive footprint and the service corridor.
+At each endpoint and midpoint, PRTouch repeats contacts on two bare rows
+inside the mesh rectangle and on the strip. Equal row spacing gives an
+expected surface height of twice the near reading minus the far reading.
+A recess must exceed the propagated contact tolerance at all three points.
+The opposite site must be flat.
 
-### Hardware acceptance before adding a qualification
+The driver rechecks the selected recess, runs one round trip at the
+shallower configured depth and returns to the reference XY. Unreachable
+geometry or inconclusive readings leave the chute wipe as the only cleaning.
+Probe and motion errors propagate. Each call discards its measurements.
 
-1. Verify the installed profile, Z travel floor and nozzle clearance on both
-   models. Check both faces with the front edge fixed. Map supported metal,
-   clips, the chute and the scan mount. Confirm bare support under **every**
-   reference and candidate tap even on the opposite face and plain plates.
-   If support is missing, leave the profile unqualified.
-2. Measure interior strokes excluding overlap. Stay inside X132–230 on Plus
-   and X123–210 on Pro. The nominal mirrored starts at X127 and X105 are
-   outside. Plus ships with standard/extended Y355/400 while the example
-   uses Y352/380. Pro uses Y302/331. Validate routed entry, lift and exit
-   against the installed limits before authorizing contact.
-3. Measure repeatability, local slope, drift and recess distributions after
-   the chute wipe and cooling at the configured touch temperature. Include
-   hot and cold beds, tilt, worn and plain sheets, residue and both faces.
-   Reject overlapping distributions. Establish limits for repeat spread,
-   drop, sample age, safe pressure, depth and speed from those measurements.
-4. Verify zero strokes on ambiguous or raised surfaces and one on each
-   qualified face. Check no-trigger, cancellation, pause and retry recovery.
-   Confirm a fresh decision after a flip and no action during G28.
-5. Compare chute-only and automatic cycles for residue, surface damage,
-   cycle time, final Z repeatability and scan reference accuracy. Verify
-   commissioning returns to its reference XY and print scans never repeat
-   the stroke. Record results separately for each model before release.
+`test/k2/test_prtouch_pad.py` exercises both orientations, route limits,
+tilt, ambiguous readings, drift and faults with simulated contacts.
+Set `K2_CONFIG_DIR` to the installed profile directory to run the same
+tests against Config defaults.
 
 ## Validation
 

@@ -1,10 +1,13 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 """Exercise the precise-Z entries with synthetic, never production, pads."""
+import os
+from pathlib import Path
 import unittest
 from unittest import mock
 
 import test_prtouch
-from extras import extended_zone_transform, prtouch_pad as pad
+from extras import extended_zone_transform
+from configfile import ConfigFileReader, ConfigWrapper
 from gcode import GCodeCommand, CommandError
 
 
@@ -12,9 +15,43 @@ class PadTests(unittest.TestCase):
     def setUp(self):
         self.build(175)
 
-    def build(self, center):
+    def fixture(self, center, scanner):
         fixture = test_prtouch.PRTouchTests()
-        fixture.build(primary=True)
+        model = 'k2-plus.cfg' if center == 175 else 'k2-pro.cfg'
+        # Run against an installed Config layout when provided. The fork's
+        # examples carry the same nozzle geometry but older service limits.
+        installed = os.environ.get('K2_CONFIG_DIR')
+        root = Path(installed) if installed else (
+            Path(__file__).resolve().parents[2] / 'config/k2')
+        path = root / model
+        if installed and not path.exists():
+            path = root / ('K2Plus.cfg' if center == 175 else 'K2Pro.cfg')
+        path = str(path)
+        reader = ConfigFileReader()
+        data = reader.read_config_file(path)
+        scanner_path = root / ('cartographer-' + Path(path).name)
+        if scanner and scanner_path.exists():
+            data += '\n[include %s]\n' % scanner_path.name
+        profile = reader.build_fileconfig_with_includes(data, path)
+        if not installed:
+            profile.set('prtouch', 'auto_scrub', 'True')
+        if scanner and not scanner_path.exists():
+            profile.set('bed_mesh', 'mesh_max',
+                        '335,334' if center == 175 else '285,274')
+
+        def configure(printer, unused, tracking, section):
+            config = ConfigWrapper(printer, profile, tracking, section)
+            zone = extended_zone_transform.ExtendedZoneTransform(
+                config.getsection('extended_zone_transform'))
+            printer.load_object = lambda cfg, name: zone
+            return config
+
+        with mock.patch.object(test_prtouch, 'ConfigWrapper', configure):
+            fixture.build(primary=True)
+        return fixture
+
+    def build(self, center, scanner=False):
+        fixture = self.fixture(center, scanner)
         self.probe = p = fixture.wrapper
         self.printer = printer = fixture.printer
         self.events = []
@@ -29,9 +66,8 @@ class PadTests(unittest.TestCase):
         t.Coord = tuple
         t.kin = t.get_kinematics()
         t.kin.get_status.return_value = t.get_status.return_value
-        p.home_xy = (center, center)
-        p.auto_scrub = True
-        p.z_position = -3.
+        self.assertTrue(p.auto_scrub)
+        self.assertEqual(tuple(p.home_xy), (center, center))
         p._managed_home = mock.Mock(side_effect=lambda *a, **kw:
                                     self.events.append('final'))
         printer.gcode.create_gcode_command.side_effect = self.command
@@ -43,44 +79,20 @@ class PadTests(unittest.TestCase):
                 side_effect=lambda *args: args[-1](lambda: None)))
         fixture.heater.lookup_heater.return_value.get_temp.return_value = (
             140., 140.)
-        if center == 175:
-            bounds = (173, 223, 353, 356)
-            route = (355, 400, 132, 230)
-            original = pad.Line(190, 206, 354.5)
-            flipped = pad.Line(144, 160, 354.5)
-        else:
-            bounds = (145, 195, 304.5, 307.5)
-            route = (302, 331, 123, 210)
-            original = pad.Line(164, 176, 306)
-            flipped = pad.Line(125, 135, 306)
-        self.configure(bounds, route, original, flipped)
-
-    def configure(self, bounds, route, original, flipped):
-        p, t = self.probe, self.tool
-        p.scrub_x_start, p.scrub_x_end, p.scrub_y_min, p.scrub_y_max = bounds
-        zone = extended_zone_transform.ExtendedZoneTransform.__new__(
-            extended_zone_transform.ExtendedZoneTransform)
-        p._extended_zone = zone
+        zone = p._extended_zone
         zone.toolhead = t
-        zone.printer = self.printer
-        zone.reactor = self.printer.reactor
-        zone.gcode = self.printer.gcode
-        zone._active_y_max = None
-        (zone.standard_y_max, zone.extended_y_max,
-         zone.safe_x_min, zone.safe_x_max) = route
-        size = p.home_xy[0] * 2
-        t.kin.limits = [(-4., size + 2), (-6., route[0]), (-3., size)]
-        t.kin.axes_max = (size + 2, route[0], size)
-        # All reference locations, strokes and tolerances are fixtures.
-        self.q = pad.Qualification(original, flipped, size - 12, size - 4,
-                                   .01, .06, .14, 120., .04)
-        self.key = (p.home_xy, *bounds, *route, 5., -3., 140., 10.,
-                    5., 5., 2., 200., 150.)
+        size = center * 2
+        t.kin.limits = [(-4., size + 2), (-6., zone.standard_y_max),
+                        (-3., size)]
+        t.kin.axes_max = (size + 2, zone.standard_y_max, size)
+        self.pad_y = 354.5 if center == 175 else 306.
+        self.contacts = []
         p.probing_move = mock.Mock(side_effect=self.contact)
 
     def move(self, point, speed):
-        self.position[:] = [a if b is None else b
-                            for a, b in zip(self.position, point)]
+        for axis, value in enumerate(point):
+            if value is not None:
+                self.position[axis] = value
         x, y, z = self.position[:3]
         zone = self.probe._extended_zone
         self.assertGreaterEqual(z, -3)
@@ -98,7 +110,8 @@ class PadTests(unittest.TestCase):
         x, y = self.position[:2]
         # A tilted bare plate can put the flat side below the recess.
         z = .002 * (x - 150.) + .001 * (y - 300.)
-        if y == self.q.original.y:
+        self.contacts.append((x, y))
+        if y == self.pad_y:
             z -= self.drops[int(x < self.probe.home_xy[0])]
         self.position[2] = z
         return [x, y, z]
@@ -115,8 +128,7 @@ class PadTests(unittest.TestCase):
         if name == 'PREPARE_PRINT_Z':
             params['BED_TEMP'] = '60'
         cmd = self.command(name, name, params)
-        with mock.patch.dict(pad.QUALIFIED, {self.key: self.q}):
-            getattr(self.probe, 'cmd_' + name)(cmd)
+        getattr(self.probe, 'cmd_' + name)(cmd)
 
     def strokes(self):
         return [e for e in self.events if isinstance(e, tuple)]
@@ -127,20 +139,25 @@ class PadTests(unittest.TestCase):
                 self.build(center)
                 self.drops = [0., .1] if side else [.1, 0.]
                 self.invoke()
-                self.assertEqual(self.taps, 36)
-                line = self.q[side]
-                left, middle, right = line.points()
+                self.assertEqual(self.taps, 42)
+                lines = ([(187.5, 198., 208.5), (142., 152., 162.)]
+                         if center == 175 else
+                         [(162.5, 170., 177.5), (126.5, 130., 133.5)])
+                self.assertEqual({x for x, y in self.contacts
+                                  if y == self.pad_y}, set(sum(lines, ())))
+                left, middle, right = lines[side]
                 self.assertEqual(self.strokes(), [
-                    ('stroke', x, line.y) for x in
+                    ('stroke', x, self.pad_y) for x in
                     (middle, right, middle, left)])
                 first = self.events.index('tap')
                 self.assertEqual(self.events[first-1],
                                  'NOZZLE_CLEAN RETURN=0 SCRUB=0')
-                self.assertEqual(self.events[first+36:first+40], self.strokes())
+                self.assertEqual(self.events[first+42:first+46], self.strokes())
                 self.assertEqual(self.events[-3:], [
                     'HOME_Z_PRECISE CLEAN=0', 'final', 'M104 S140'])
 
     def test_commissioning_and_standalone_scan(self):
+        self.build(175, scanner=True)
         self.invoke('HOME_Z_PRECISE', CURRENT_XY='1', CLEAN='1',
                     SCAN_REFERENCE='1')
         self.assertEqual(self.position, self.origin)
@@ -153,7 +170,7 @@ class PadTests(unittest.TestCase):
                         self.events.index('tap'))
         self.assertEqual(len(self.strokes()), 4)
 
-    def test_other_entries_and_unqualified_profiles(self):
+    def test_other_entries_and_missing_route(self):
         self.invoke('PREPARE_Z')
         self.invoke('HOME_Z_PRECISE', CURRENT_XY='1')
         self.invoke('HOME_Z_PRECISE', CURRENT_XY='1', CLEAN='0',
@@ -161,26 +178,46 @@ class PadTests(unittest.TestCase):
         self.probe.auto_scrub = False
         self.invoke()
         self.probe.auto_scrub = True
-        self.probe._extended_zone.standard_y_max = 352
+        self.probe._extended_zone = None
         self.invoke()
         self.assertEqual(self.events.count('final'), 5)
         self.assertFalse(self.taps)
-        self.assertFalse(pad.QUALIFIED)
 
     def test_conflicting_reach_skips_both_before_any_tap(self):
         for center in (150, 175):
             self.build(center)
-            self.q = self.q._replace(flipped=self.q.flipped._replace(
-                left=center * 2 - self.probe.scrub_x_end))
+            self.probe._extended_zone.safe_x_min = center
             self.invoke()
             self.assertFalse(self.taps)
+            self.assertIn('final', self.events)
+
+    def test_inaccessible_y_and_z_do_not_leave_chute_path(self):
+        self.probe._extended_zone.extended_y_max = 354.
+        self.invoke()
+        self.probe._extended_zone.extended_y_max = 380.
+        self.tool.kin.limits[2] = (-2., 350.)
+        self.invoke()
+        self.assertEqual(self.events.count('NOZZLE_CLEAN RETURN=0'), 2)
+        self.assertEqual(self.events.count('final'), 2)
+        self.assertFalse(self.contacts)
+        self.assertFalse(self.strokes())
+
+    def test_scan_reference_rows_and_bare_plate(self):
+        for center, near, y in ((175, 334, 354.5), (150, 274, 306)):
+            self.build(center, scanner=True)
+            self.drops = [0., 0.]
+            self.invoke('PREPARE_Z', SCAN_REFERENCE='1')
+            self.assertEqual({v for x, v in self.contacts},
+                             {near, 2 * near - y, y})
+            self.assertEqual(self.taps, 36)
+            self.assertFalse(self.strokes())
             self.assertIn('final', self.events)
 
     def test_no_reuse_after_flip_or_inconclusive_readings(self):
         self.invoke()
         self.assertEqual(len(self.strokes()), 4)
         for drops in ([0., 0.], [.1, .1], [-.1, 0.], [.1, -.1],
-                      [.1, .03], [.4, 0.], [float('nan'), 0.]):
+                      [.1, .03], [.6, 0.], [float('nan'), 0.]):
             self.events.clear()
             self.drops = drops
             self.invoke()
@@ -189,10 +226,10 @@ class PadTests(unittest.TestCase):
             self.assertIn('final', self.events)
         self.drops = [0., .1]
         self.invoke()
-        self.assertEqual(self.strokes()[-1][1], self.q.flipped.left)
+        self.assertEqual(self.strokes()[-1][1], 142.)
 
     def test_noise_and_stale_results(self):
-        for bad in ((2,), (15, 16), (1, 2), ()):
+        for bad in ((2,), (15, 16), (1, 2), (37, 38)):
             self.events.clear()
             self.taps = 0
 
@@ -200,14 +237,26 @@ class PadTests(unittest.TestCase):
                 result = self.contact(*args)
                 if self.taps in bad:
                     result[2] += .05
-                if not bad:
-                    self.printer.reactor.now += 5
                 return result
 
             self.probe.probing_move.side_effect = read
             self.invoke()
             self.assertFalse(self.strokes())
             self.assertIn('final', self.events)
+
+    def test_confirmation_must_still_clear_the_noise_bound(self):
+        self.drops = [.045, 0.]
+
+        def drift(*args):
+            if self.taps == 36:
+                self.drops = [.037, 0.]
+            return self.contact(*args)
+
+        self.probe.probing_move.side_effect = drift
+        self.invoke()
+        self.assertEqual(self.taps, 42)
+        self.assertFalse(self.strokes())
+        self.assertIn('final', self.events)
 
     def test_thermal_and_motion_errors_abort_before_final_contact(self):
         heater = self.printer.objects['heaters'].lookup_heater.return_value
@@ -232,3 +281,10 @@ class PadTests(unittest.TestCase):
         with self.assertRaisesRegex(CommandError, 'paused'):
             self.invoke()
         self.probe.probing_move.assert_called_once()
+        self.printer.objects['pause_resume'].is_paused = False
+        self.probe.probing_move.side_effect = self.contact
+        self.drops = [0., 0.]
+        self.invoke()
+        self.assertEqual(self.taps, 36)
+        self.assertFalse(self.strokes())
+        self.assertIn('final', self.events)
