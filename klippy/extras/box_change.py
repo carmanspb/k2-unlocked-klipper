@@ -1342,6 +1342,10 @@ class BoxChangeEngine:
             detected = self.box.filament_detected()
         except Exception:
             detected = None
+        if detected is False and slot == self.box.external_slot:
+            raise gcmd.error(
+                "No filament detected. Load the external spool, then resume."
+            )
         if detected is False and not self.box.runout_defer_active:
             # Unloaded during the pause: which slot comes next is the
             # user's choice. A runout still waiting to be handled is not

@@ -51,6 +51,20 @@ class ResumeWorkflowTest(unittest.TestCase):
         engine.repush_after_filament_prepare = mock.Mock()
         self.gcmd = SimpleNamespace(error=lambda message: RuntimeError(message))
 
+    def test_empty_external_spool_cannot_use_deferred_cfs_resume(self):
+        engine = self.engine
+        engine.box.external_slot = engine.box.last_loaded_slot
+        engine.box.runout_defer_active = True
+        engine.box.filament_detected = lambda: False
+        engine.pause_retract = 2.
+        with self.assertRaisesRegex(RuntimeError, "external spool"):
+            engine.prepare_resume(self.gcmd)
+        engine.box.move_to_wastebin.assert_not_called()
+        engine._wait_for_temperature_target.assert_not_called()
+        engine.box.filament_detected = lambda: True
+        engine.prepare_resume(self.gcmd)
+        engine.box.nozzle_clean.assert_called_once()
+
     def test_ordinary_resume_primes_then_wipes_at_chute(self):
         self.engine.pause_retract = 2.
         actions = mock.Mock()
