@@ -54,6 +54,41 @@ class BedInspectionRetryTest(unittest.TestCase):
         sd.print_stats = mock.Mock()
         sd.on_error_gcode = mock.Mock()
 
+    def test_last_command_is_dispatched_once_at_its_byte_position(self):
+        for text in ("END_PRINT", "END_PRINT\n", "END_PRINT\r\n",
+                     "END_PRINT\n; café", ";" + "a" * 8188 + "\nEND_PRINT"):
+            with self.subTest(length=len(text)):
+                self.setUp()
+                sd = self.sd
+                sd.current_file = io.StringIO(text)
+                sd.work_handler(0.)
+                lines = [call.args[0].strip()
+                         for call in sd.gcode.run_script.call_args_list]
+                self.assertEqual(lines, text.splitlines())
+                self.assertEqual(sd.file_position, len(text.encode()))
+                sd.print_stats.note_complete.assert_called_once()
+
+    def test_unterminated_pause_is_not_replayed(self):
+        sd = self.sd
+        sd.current_file = io.StringIO("PAUSE")
+        sd.gcode.run_script.side_effect = lambda line: sd.do_pause()
+        sd.work_handler(0.)
+        sd.print_stats.note_pause.assert_called_once()
+        sd.do_resume()
+        sd.work_handler(0.)
+        sd.gcode.run_script.assert_called_once_with("PAUSE")
+        sd.print_stats.note_complete.assert_called_once()
+
+    def test_unterminated_command_error_does_not_complete(self):
+        sd = self.sd
+        sd.current_file = io.StringIO("END_PRINT")
+        sd.gcode.run_script.side_effect = [CommandError("failed"), None]
+        sd.work_handler(0.)
+        sd.print_stats.note_error.assert_called_once_with("failed")
+        sd.print_stats.note_complete.assert_not_called()
+        sd.on_error_gcode.render.assert_called_once()
+
+
     def test_retry_replays_startup_without_advancing_or_running_cleanup(self):
         sd = self.sd
         start = "START_PRINT BED_TEMP=70"
