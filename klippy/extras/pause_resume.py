@@ -76,6 +76,8 @@ class PauseResume:
         self.pause_command_sent = False
     cmd_RESUME_help = ("Resumes the print from a pause")
     def cmd_RESUME(self, gcmd):
+        if self.v_sd is not None:
+            self.v_sd.require_no_bed_inspection_retry()
         if not self.is_paused:
             gcmd.respond_info("Print is not paused, resume aborted")
             return
@@ -92,7 +94,9 @@ class PauseResume:
         self.is_paused = self.pause_command_sent = False
     cmd_CANCEL_PRINT_help = ("Cancel the current print")
     def cmd_CANCEL_PRINT(self, gcmd):
-        if self.is_sd_active() or self.sd_paused:
+        if (self.is_sd_active() or self.sd_paused
+                or (self.v_sd is not None
+                    and self.v_sd.bed_inspection_retry_pending)):
             self.v_sd.do_cancel()
         else:
             gcmd.respond_info("action:cancel")

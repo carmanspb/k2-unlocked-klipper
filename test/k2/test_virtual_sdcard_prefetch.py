@@ -1,5 +1,6 @@
 # Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
+import io
 import os
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ from unittest import mock
 
 import test_managed_homing  # Initializes the Klipper test path.
 from extras import virtual_sdcard
+from gcode import BedInspectionRetry, CommandError
 
 
 class PrefetchTest(unittest.TestCase):
@@ -32,6 +34,64 @@ class PrefetchTest(unittest.TestCase):
             sd._stop_prefetch()
             self.assertTrue(stop.is_set())
             prefetch_file.close()
+
+
+class BedInspectionRetryTest(unittest.TestCase):
+    def setUp(self):
+        self.sd = sd = virtual_sdcard.VirtualSD.__new__(
+            virtual_sdcard.VirtualSD)
+        sd.prefetch_stop = None
+        sd._start_prefetch = mock.Mock()
+        sd.current_file = io.StringIO("M107\nSTART_PRINT BED_TEMP=70\nG1 X1\n")
+        sd.file_position = sd.next_file_position = 0
+        sd.work_timer = object()
+        sd.must_pause_work = sd.cmd_from_sd = False
+        sd.dispatch_line = None
+        sd.bed_inspection_retry_pending = False
+        sd.reactor = mock.Mock()
+        sd.gcode = mock.Mock(error=CommandError)
+        sd.gcode.get_mutex.return_value.test.return_value = False
+        sd.print_stats = mock.Mock()
+        sd.on_error_gcode = mock.Mock()
+
+    def test_retry_replays_startup_without_advancing_or_running_cleanup(self):
+        sd = self.sd
+        start = "START_PRINT BED_TEMP=70"
+        attempted = []
+
+        def dispatch(line):
+            attempted.append(line)
+            if line == start:
+                self.assertTrue(sd.is_dispatching_print_start())
+                if attempted.count(start) < 3:
+                    raise BedInspectionRetry("Bed debris")
+
+        sd.gcode.run_script.side_effect = dispatch
+        for _ in range(2):
+            sd.work_handler(0.)
+            self.assertTrue(sd.bed_inspection_retry_pending)
+            self.assertEqual(sd.file_position, len("M107\n"))
+            with self.assertRaisesRegex(CommandError, "Retry homing"):
+                sd.do_resume()
+            with self.assertRaisesRegex(CommandError, "Retry homing"):
+                sd.cmd_M26(mock.Mock())
+            sd.retry_bed_inspection()
+
+        sd.work_handler(0.)
+        self.assertEqual(attempted, ["M107", start, start, start, "G1 X1"])
+        self.assertEqual(sd.print_stats.note_pause.call_count, 2)
+        sd.print_stats.note_complete.assert_called_once()
+        sd.print_stats.note_error.assert_not_called()
+        sd.on_error_gcode.render.assert_not_called()
+
+    def test_cancel_discards_the_pending_retry(self):
+        sd = self.sd
+        sd.work_timer = None
+        sd.bed_inspection_retry_pending = True
+        sd.do_cancel()
+        self.assertFalse(sd.bed_inspection_retry_pending)
+        self.assertIsNone(sd.current_file)
+        sd.print_stats.note_cancel.assert_called_once()
 
 
 if __name__ == '__main__':

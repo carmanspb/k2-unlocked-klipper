@@ -154,8 +154,14 @@ class PrintWatch:
                 self.pause_delivered = True
                 self._show_failed_prompt(no_extrusion)
         except Exception:
-            self.pause_requested = False
             logging.exception("print_watch: PAUSE failed")
+            pause = self.printer.lookup_object("pause_resume")
+            # PAUSE_BASE may already have captured the job before parking
+            # failed. Keep its inspection prompt available in that case.
+            self.pause_delivered = pause.is_paused
+            self.pause_requested = pause.is_paused
+            if pause.is_paused:
+                self._show_failed_prompt(no_extrusion)
 
     def _show_failed_prompt(self, no_extrusion=False):
         if self.failed_prompt_active or self.no_extrusion_prompt_active:
@@ -277,6 +283,13 @@ class PrintWatch:
             raise gcmd.error("Wait for bed inspection to end")
         if not self.blocked:
             raise gcmd.error("Bed inspection has no blocked homing to retry")
+        sd = self.printer.lookup_object("virtual_sdcard", None)
+        if sd is not None and sd.bed_inspection_retry_pending:
+            sd.retry_bed_inspection()
+            self.blocked = False
+            self.reason = None
+            self.gcode.respond_raw("// action:prompt_end")
+            return
         self.blocked = False
         self.reason = None
         self.gcode.respond_raw("// action:prompt_end")

@@ -49,7 +49,7 @@ class K2Homing:
                 inspection.require_clear()
             except self.printer.command_error as error:
                 inspection._show_debris_prompt()
-                raise gcode.SilentCommandError(str(error)) from error
+                raise self._bed_inspection_error(error) from error
         homed = toolhead.get_status(self.reactor.monotonic())["homed_axes"]
         axes = [axis for axis in "yxz"
                 if gcmd.get(axis.upper(), None) is not None]
@@ -84,7 +84,7 @@ class K2Homing:
                     str(error), keep_z_enabled=bool(
                         inspection is not None and inspection.blocked))
             if inspection is not None and inspection.blocked:
-                raise gcode.SilentCommandError(str(error)) from error
+                raise self._bed_inspection_error(error) from error
             raise
         finally:
             if owned and self.homing._session_active:
@@ -92,6 +92,12 @@ class K2Homing:
                     self.homing._restore_homing_stall_mode()
                 finally:
                     self.homing.end_homing_session()
+
+    def _bed_inspection_error(self, error):
+        sd = self.printer.lookup_object("virtual_sdcard", None)
+        if sd is not None and sd.is_dispatching_print_start():
+            return gcode.BedInspectionRetry(str(error))
+        return gcode.SilentCommandError(str(error))
 
     def _run_sequence(self, toolhead, probe, zone, homed, axes,
                       inspection=None):
