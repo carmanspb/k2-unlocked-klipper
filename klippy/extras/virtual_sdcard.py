@@ -355,6 +355,7 @@ class VirtualSD:
         gcode_mutex = self.gcode.get_mutex()
         partial_input = ""
         lines = []
+        newline_bytes = 1
         error_message = None
         while not self.must_pause_work:
             if not lines:
@@ -365,12 +366,20 @@ class VirtualSD:
                     logging.exception("virtual_sdcard read")
                     break
                 if not data:
+                    if partial_input:
+                        # Dispatch an unterminated last line through the same
+                        # mutex, pause, retry and error handling as any other.
+                        lines = [partial_input]
+                        partial_input = ""
+                        newline_bytes = 0
+                        continue
                     # End of file
                     self.current_file.close()
                     self.current_file = None
                     logging.info("Finished SD card print")
                     self.gcode.respond_raw("Done printing file")
                     break
+                newline_bytes = 1
                 lines = data.split('\n')
                 lines[0] = partial_input + lines[0]
                 partial_input = lines.pop()
@@ -384,10 +393,8 @@ class VirtualSD:
             # Dispatch command
             self.cmd_from_sd = True
             line = lines.pop()
-            if sys.version_info.major >= 3:
-                next_file_position = self.file_position + len(line.encode()) + 1
-            else:
-                next_file_position = self.file_position + len(line) + 1
+            size = len(line.encode() if sys.version_info.major >= 3 else line)
+            next_file_position = self.file_position + size + newline_bytes
             self.next_file_position = next_file_position
             try:
                 self._observe_dispatch_line(line)
