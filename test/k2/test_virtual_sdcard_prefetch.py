@@ -94,5 +94,44 @@ class BedInspectionRetryTest(unittest.TestCase):
         sd.print_stats.note_cancel.assert_called_once()
 
 
+    def test_file_failure_is_terminal_and_allows_a_new_job(self):
+        for failure in ("seek", "first read", "later read"):
+            with self.subTest(failure=failure):
+                self.setUp()
+                sd = self.sd
+                stream = sd.current_file = mock.Mock()
+                error = OSError("simulated storage failure")
+                if failure == "seek":
+                    stream.seek.side_effect = error
+                else:
+                    stream.read.side_effect = (
+                        [error] if failure == "first read" else
+                        ["START_PRINT\nG1", error])
+                sd.on_error_gcode.render.return_value = "PRINT_CLEANUP"
+                with self.assertLogs(level="ERROR"):
+                    sd.work_handler(0.)
+                stream.close.assert_called_once()
+                self.assertIsNone(sd.current_file)
+                self.assertIsNone(sd.work_timer)
+                sd.print_stats.note_pause.assert_not_called()
+                sd.print_stats.note_complete.assert_not_called()
+                sd.print_stats.note_error.assert_called_once()
+                self.assertIn("Check", sd.print_stats.note_error.call_args.args[0])
+                sd.on_error_gcode.render.assert_called_once()
+                self.assertEqual(sd.gcode.run_script.call_args_list,
+                                 ([mock.call("START_PRINT")]
+                                  if failure == "later read" else [])
+                                 + [mock.call("PRINT_CLEANUP")])
+                with self.assertRaises(CommandError):
+                    sd.do_resume()
+                sd.printer = mock.Mock()
+                sd._load_file = lambda *a, **kw: setattr(
+                    sd, "current_file", io.StringIO("END_PRINT\n"))
+                sd.cmd_SDCARD_PRINT_FILE(mock.Mock(
+                    get=mock.Mock(return_value="next.gcode")))
+                sd.work_handler(0.)
+                sd.gcode.run_script.assert_called_with("END_PRINT")
+                sd.print_stats.note_complete.assert_called_once()
+
 if __name__ == '__main__':
     unittest.main()
