@@ -6,6 +6,7 @@
 import math
 from contextlib import ExitStack, contextmanager
 
+from gcode import PrintCancelled
 from .heaters import BED_PID_SETTLE_DELTA
 
 
@@ -48,8 +49,10 @@ class PrintWarmup:
         now = self.reactor.monotonic()
         deadline = now + timeout
         while True:
-            if self.cancelled or self.printer.is_shutdown():
-                raise gcmd.error("Print warmup cancelled")
+            if self.printer.is_shutdown():
+                raise gcmd.error("Printer shut down during warmup")
+            if self.cancelled:
+                raise PrintCancelled("Print warmup cancelled")
             if ready(now):
                 return
             if now >= deadline:

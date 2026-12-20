@@ -9,7 +9,7 @@ from test_thermal_supervision import config_for
 from test_managed_homing import EventPrinter
 from extras.k2_print_warmup import load_config, load_config_prefix
 from extras.heaters import ControlPID
-from gcode import GCodeDispatch
+from gcode import CommandError, GCodeDispatch, PrintCancelled
 
 
 class WarmupCommandRegistrationTest(unittest.TestCase):
@@ -227,7 +227,8 @@ class PrintWarmupTest(unittest.TestCase):
             return self.advance(now)
 
         self.reactor.pause.side_effect = cancel
-        with self.assertRaisesRegex(RuntimeError, "Print warmup cancelled"):
+        self.printer.command_error = CommandError
+        with self.assertRaisesRegex(PrintCancelled, "Print warmup cancelled"):
             self.run_warmup(65.)
         self.heaters.turn_off_all_heaters.assert_called_once()
 

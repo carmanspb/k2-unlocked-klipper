@@ -84,6 +84,45 @@ class BedInspectionRetryTest(unittest.TestCase):
         sd.print_stats.note_error.assert_not_called()
         sd.on_error_gcode.render.assert_not_called()
 
+    def test_web_cancel_of_warmup_finishes_as_cancelled(self):
+        from extras.pause_resume import PauseResume
+        from test_print_warmup import PrintWarmupTest
+
+        for chamber in (0., 50.):
+            with self.subTest(chamber=chamber):
+                self.setUp()
+                sd = self.sd
+                warm = PrintWarmupTest()
+                warm.setUp()
+                warm.printer.command_error = CommandError
+                pause = PauseResume.__new__(PauseResume)
+                pause.printer = warm.printer
+                pause.v_sd = sd
+                pause.gcode = mock.Mock()
+                pause.sd_paused = False
+
+                def interrupt(now):
+                    # The endpoint signals before its macro gets the mutex.
+                    pause._handle_cancel_request(None)
+                    return warm.advance(now)
+
+                def dispatch(line):
+                    if line.startswith("START_PRINT"):
+                        warm.run_warmup(65., chamber)
+
+                warm.reactor.pause.side_effect = interrupt
+                sd.gcode.run_script.side_effect = dispatch
+                sd.work_handler(0.)
+                pause.gcode.run_script.assert_called_once_with("CANCEL_PRINT")
+                pause.cmd_CANCEL_PRINT(mock.Mock())
+                warm.heaters.turn_off_all_heaters.assert_called_once()
+                sd.print_stats.note_cancel.assert_called_once()
+                sd.print_stats.note_pause.assert_not_called()
+                sd.print_stats.note_error.assert_not_called()
+                sd.on_error_gcode.render.assert_not_called()
+                self.assertIsNone(sd.current_file)
+                self.assertNotIn(mock.call("G1 X1"), sd.gcode.run_script.mock_calls)
+
     def test_cancel_discards_the_pending_retry(self):
         sd = self.sd
         sd.work_timer = None
