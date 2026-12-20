@@ -92,6 +92,25 @@ class PrintWatchTests(unittest.TestCase):
         gcode.respond_raw.assert_any_call('// action:prompt_end')
         gcode.run_script_from_command.assert_called_with('G28')
 
+    def test_debris_cancel_dismisses_job_controls_but_keeps_block(self):
+        sd = self.printer.objects["virtual_sdcard"] = mock.Mock(
+            bed_inspection_retry_pending=True)
+        sd.is_dispatching_print_start.return_value = True
+        self.inspection._block("Bed debris")
+        raw = self.printer.objects["gcode"].respond_raw
+        raw.assert_any_call("// action:prompt_button Retry and continue|"
+                            "RETRY_BED_INSPECTION|primary")
+        raw.assert_any_call("// action:prompt_button Cancel print|"
+                            "CANCEL_PRINT|error")
+        self.assertTrue(self.inspection.get_status(0.)["startup_retry_pending"])
+        sd.bed_inspection_retry_pending = False
+        self.printer.send_event("pause_resume:cancelled")
+        raw.assert_called_with("// action:prompt_end")
+        status = self.inspection.get_status(0.)
+        self.assertFalse(status["startup_retry_pending"])
+        self.assertTrue(self.inspection.blocked)
+        sd.retry_bed_inspection.assert_not_called()
+
     def test_confirm_debris_retries_suspended_startup(self):
         self.inspection.blocked = True
         sd = self.printer.objects['virtual_sdcard'] = mock.Mock(

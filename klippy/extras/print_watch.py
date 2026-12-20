@@ -43,7 +43,7 @@ class PrintWatch:
         self.printer.register_event_handler(
             "pause_resume:resumed", self._handle_resumed)
         self.printer.register_event_handler(
-            "pause_resume:cancelled", self._close_failed_prompt)
+            "pause_resume:cancelled", self._handle_cancelled)
 
     def _notify(self, method):
         try:
@@ -190,6 +190,12 @@ class PrintWatch:
         self.failed_prompt_active = self.no_extrusion_prompt_active = False
         self.gcode.respond_raw("// action:prompt_end")
 
+    def _handle_cancelled(self):
+        self._close_failed_prompt()
+        if self.blocked:
+            # Dismiss the previous job's controls, not the homing interlock.
+            self.gcode.respond_raw("// action:prompt_end")
+
     def _handle_resumed(self):
         self._close_failed_prompt()
         self.pause_requested = False
@@ -254,20 +260,34 @@ class PrintWatch:
     def _show_debris_prompt(self):
         # Standard Klipper action commands are forwarded by Moonraker and
         # displayed as a prompt by Fluidd and Mainsail.
-        for action in (
-            "prompt_begin Bed debris detected",
-            "prompt_text Remove the object from the bed before"
-            " retrying homing.",
-            "prompt_button Retry homing|RETRY_BED_INSPECTION|primary",
-            "prompt_show",
-        ):
+        sd = self.printer.lookup_object("virtual_sdcard", None)
+        startup = sd is not None and sd.is_dispatching_print_start()
+        actions = ["prompt_begin Bed debris detected"]
+        if startup:
+            actions.extend([
+                "prompt_text Clear the bed. Retrying homing will restart "
+                "setup and continue this print.",
+                "prompt_button Retry and continue|RETRY_BED_INSPECTION|primary",
+                "prompt_button Cancel print|CANCEL_PRINT|error",
+            ])
+        else:
+            actions.extend([
+                "prompt_text Remove the object from the bed before "
+                "retrying homing.",
+                "prompt_button Retry homing|RETRY_BED_INSPECTION|primary",
+            ])
+        for action in actions + ["prompt_show"]:
             self.gcode.respond_raw("// action:" + action)
 
     def _handle_status(self, request):
         request.send(self.get_status(self.reactor.monotonic()))
 
     def get_status(self, _eventtime):
+        sd = self.printer.lookup_object("virtual_sdcard", None)
         return {
+            "startup_retry_pending": bool(
+                self.blocked and sd is not None
+                and sd.bed_inspection_retry_pending),
             "active": self.active,
             "rising": self.rising,
             "blocked": self.blocked,
