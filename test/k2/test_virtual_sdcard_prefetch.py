@@ -121,7 +121,8 @@ class BedInspectionRetryTest(unittest.TestCase):
                 sd.print_stats.note_error.assert_not_called()
                 sd.on_error_gcode.render.assert_not_called()
                 self.assertIsNone(sd.current_file)
-                self.assertNotIn(mock.call("G1 X1"), sd.gcode.run_script.mock_calls)
+                self.assertNotIn(mock.call("G1 X1"),
+                                 sd.gcode.run_script.mock_calls)
 
     def test_cancel_discards_the_pending_retry(self):
         sd = self.sd
