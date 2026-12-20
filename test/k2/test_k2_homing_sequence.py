@@ -107,6 +107,8 @@ class K2HomingTest(unittest.TestCase):
         self.z_align.wait_prepare_complete.assert_called_once_with()
         self.z_align.perform_blocking_rise.assert_called_once_with()
         self.probe.cmd_HOME_Z_PRECISE.assert_not_called()
+        self.probe._auto_scrub.assert_not_called()
+        self.probe.cmd_PRTOUCH_SCRUB.assert_not_called()
         self.probe.stage_contact_approach.assert_not_called()
 
     def test_bottom_reference_starts_before_xy_and_scan_brackets_rise(self):

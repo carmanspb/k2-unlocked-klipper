@@ -93,6 +93,33 @@ It must not be invoked by an unqualified update or startup hook.
 The driver retains pressure diagnostics and packed-frame decoding. Runtime
 calibration, printer identity and measured values are not supplied by the port.
 
+## Automatic rear cleaning before precise Z
+
+The Plus and Pro profiles set `auto_scrub: True` in `[prtouch]`. The option
+defaults to false when omitted. `PREPARE_PRINT_Z` runs detection after chute cleaning,
+warmup and any tilt adjustment. Cartographer passes `SCAN_REFERENCE=1`
+to `PREPARE_Z` for standalone scans or to `HOME_Z_PRECISE CURRENT_XY=1
+CLEAN=1` for commissioning. Prepared scans, ordinary G28 and standalone
+tilt skip detection.
+
+`prtouch_pad.plan` mirrors the configured strip about the bed center and
+keeps each stroke inside its exclusive footprint and the service corridor.
+At each endpoint and midpoint, PRTouch repeats contacts on two bare rows
+inside the mesh rectangle and on the strip. Equal row spacing gives an
+expected surface height of twice the near reading minus the far reading.
+A recess must exceed the propagated contact tolerance at all three points.
+The opposite site must be flat.
+
+The driver rechecks the selected recess, runs one round trip at the
+shallower configured depth and returns to the reference XY. Unreachable
+geometry or inconclusive readings leave the chute wipe as the only cleaning.
+Probe and motion errors propagate. Each call discards its measurements.
+
+`test/k2/test_prtouch_pad.py` exercises both orientations, route limits,
+tilt, ambiguous readings, drift and faults with simulated contacts.
+Set `K2_CONFIG_DIR` to the installed profile directory to run the same
+tests against Config defaults.
+
 ## Validation
 
 Run `python3 -m unittest discover -s test/k2` in the Klipper environment.
