@@ -100,12 +100,14 @@ class PrintWatchTests(unittest.TestCase):
         raw = self.printer.objects["gcode"].respond_raw
         raw.assert_any_call("// action:prompt_button Retry and continue|"
                             "RETRY_BED_INSPECTION|primary")
-        raw.assert_any_call("// action:prompt_button Cancel print|CANCEL_PRINT|error")
+        raw.assert_any_call("// action:prompt_button Cancel print|"
+                            "CANCEL_PRINT|error")
         self.assertTrue(self.inspection.get_status(0.)["startup_retry_pending"])
         sd.bed_inspection_retry_pending = False
         self.printer.send_event("pause_resume:cancelled")
         raw.assert_called_with("// action:prompt_end")
-        self.assertFalse(self.inspection.get_status(0.)["startup_retry_pending"])
+        status = self.inspection.get_status(0.)
+        self.assertFalse(status["startup_retry_pending"])
         self.assertTrue(self.inspection.blocked)
         sd.retry_bed_inspection.assert_not_called()
 

@@ -286,7 +286,8 @@ class PrintWatch:
         sd = self.printer.lookup_object("virtual_sdcard", None)
         return {
             "startup_retry_pending": bool(
-                self.blocked and sd is not None and sd.bed_inspection_retry_pending),
+                self.blocked and sd is not None
+                and sd.bed_inspection_retry_pending),
             "active": self.active,
             "rising": self.rising,
             "blocked": self.blocked,
