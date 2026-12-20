@@ -87,6 +87,45 @@ class PrintWarmupTest(unittest.TestCase):
         self.assertEqual(self.now, 99.)
         self.bed.set_temp.assert_called_once_with(70.)
 
+    def test_nozzle_preparation_counts_toward_bed_soak(self):
+        command = mock.Mock()
+        timer = self.reactor.register_timer.return_value
+        self.reactor.NEVER = float("inf")
+
+        def prepare(finish):
+            sample = self.reactor.register_timer.call_args.args[0]
+            for second in range(61):
+                self.advance(float(second))
+                sample(self.now)
+            finish()
+            self.assertEqual(self.now, 90.)
+
+        self.warmup.warmup(command, 70., 0., True, prepare)
+
+        self.reactor.update_timer.assert_called_once_with(
+            timer, self.reactor.NEVER)
+        self.reactor.unregister_timer.assert_called_once_with(timer)
+
+    def test_chamber_assist_starts_before_nozzle_preparation(self):
+        command = mock.Mock()
+        self.bed.get_temp.side_effect = (
+            lambda now: (105. if now < 8. else self.target, self.target))
+
+        def prepare(finish):
+            self.toolhead.manual_move.assert_called_once_with(
+                [None, None, 175.], 5.)
+            self.assertEqual(self.target, 105.)
+            self.auxiliary.fan.set_speed_from_command.assert_called_once_with(
+                1.)
+            self.advance(5.)
+            finish()
+            self.assertEqual(self.target, 90.)
+            self.assertEqual(self.now, 8.)
+            self.auxiliary.fan.set_speed_from_command.assert_called_with(0.)
+
+        self.warmup.warmup(command, 90., 50., True, prepare)
+        self.reactor.register_timer.assert_not_called()
+
     def test_bed_temperature_drop_restarts_soak(self):
         self.bed.get_temp.side_effect = (
             lambda now: (60. if 30. <= now < 35. else self.target,

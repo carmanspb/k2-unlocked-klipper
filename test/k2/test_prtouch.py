@@ -553,6 +553,38 @@ class PRTouchTests(unittest.TestCase):
             'BOX_GO_TO_WASTEBIN', 'M109 S140', 'NOZZLE_CLEAN RETURN=0',
             'HOME_Z_PRECISE CLEAN=0', 'M104 S0'])
 
+    def test_print_z_waits_at_wastebin_then_wipes_before_probing(self):
+        self.box.change_engine.can_wipe_loaded_print_filament.return_value = (
+            True)
+        warmup = self.printer.objects['k2_print_warmup'] = mock.Mock()
+        warmup.max_chamber_target = 60.
+        command = mock.Mock()
+        command.get_int.side_effect = lambda key, default=0, **kw: default
+        command.get_float.side_effect = (
+            lambda key, default=None, **kw:
+            {'BED_TEMP': 70., 'CHAMBER_TEMP': 50.}.get(key, default))
+
+        def run_warmup(gcmd, bed, chamber, park, prepare):
+            self.assertEqual((bed, chamber, park), (70., 50., True))
+
+            def finish():
+                self.box.service_zone.manual_move.assert_not_called()
+                self.printer.gcode.run_script_from_command(
+                    'TEST_FINISH_WARMUP')
+
+            prepare(finish)
+
+        warmup.warmup.side_effect = run_warmup
+        self.wrapper.cmd_PREPARE_PRINT_Z(command)
+
+        commands = [call.args[0] for call in
+                    self.printer.gcode.run_script_from_command.call_args_list]
+        self.assertEqual(commands, [
+            'BED_MESH_CLEAR', 'HOME_IF_NEEDED AXIS=XYZ',
+            'BOX_GO_TO_WASTEBIN', 'M109 S140', 'NOZZLE_CLEAN RETURN=0',
+            'TEST_FINISH_WARMUP', 'NOZZLE_CLEAN RETURN=0 SCRUB=0',
+            'HOME_Z_PRECISE CLEAN=0', 'M104 S0'])
+
     def test_current_xy_requires_known_xyz_before_cleaning(self):
         self.printer.objects['toolhead'].get_status.return_value = {
             'homed_axes': 'xy'}
