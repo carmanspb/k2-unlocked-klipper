@@ -10,6 +10,8 @@ import os
 import sys
 import threading
 
+from gcode import BedInspectionRetry
+
 VALID_GCODE_EXTS = ["gcode", "g", "gco"]
 
 # A worker thread keeps this much of the file ahead of the print position in
@@ -39,6 +41,7 @@ class VirtualSD:
         self.must_pause_work = self.cmd_from_sd = False
         self.next_file_position = 0
         self.dispatch_line = None
+        self.bed_inspection_retry_pending = False
         self.dispatch_feature = None
         self.work_timer = None
         self.prefetch_stop = None
@@ -140,13 +143,31 @@ class VirtualSD:
             self._stop_prefetch()
             while self.work_timer is not None and not self.cmd_from_sd:
                 self.reactor.pause(self.reactor.monotonic() + .001)
+    def require_no_bed_inspection_retry(self):
+        if self.bed_inspection_retry_pending:
+            raise self.gcode.error("Clear the bed and use Retry homing")
+
+    def is_dispatching_print_start(self):
+        line = (self.dispatch_line or "").split(";", 1)[0].split()
+        return self.cmd_from_sd and bool(line) and line[0].upper() == "START_PRINT"
+
+    def retry_bed_inspection(self):
+        self.bed_inspection_retry_pending = False
+        try:
+            self.do_resume()
+        except Exception:
+            self.bed_inspection_retry_pending = True
+            raise
+
     def do_resume(self):
+        self.require_no_bed_inspection_retry()
         if self.work_timer is not None:
             raise self.gcode.error("SD busy")
         self.must_pause_work = False
         self.work_timer = self.reactor.register_timer(
             self.work_handler, self.reactor.NOW)
     def do_cancel(self):
+        self.bed_inspection_retry_pending = False
         if self.current_file is not None:
             self.do_pause()
             self.current_file.close()
@@ -157,6 +178,7 @@ class VirtualSD:
     def cmd_error(self, gcmd):
         raise gcmd.error("SD write not supported")
     def _reset_file(self):
+        self.bed_inspection_retry_pending = False
         if self.current_file is not None:
             self.do_pause()
             self.current_file.close()
@@ -236,6 +258,7 @@ class VirtualSD:
         self.do_pause()
     def cmd_M26(self, gcmd):
         # Set SD position
+        self.require_no_bed_inspection_retry()
         if self.work_timer is not None:
             raise gcmd.error("SD busy")
         pos = gcmd.get_int('S', minval=0)
@@ -368,6 +391,11 @@ class VirtualSD:
             try:
                 self._observe_dispatch_line(line)
                 self.gcode.run_script(line)
+            except BedInspectionRetry:
+                # Preserve the position before START_PRINT. The confirmation
+                # command retries it from the beginning, with inspection on.
+                self.bed_inspection_retry_pending = True
+                break
             except self.gcode.error as e:
                 self.dispatch_line = None
                 error_message = str(e)

@@ -92,6 +92,42 @@ class PrintWatchTests(unittest.TestCase):
         gcode.respond_raw.assert_any_call('// action:prompt_end')
         gcode.run_script_from_command.assert_called_with('G28')
 
+    def test_confirm_debris_retries_suspended_startup(self):
+        self.inspection.blocked = True
+        sd = self.printer.objects['virtual_sdcard'] = mock.Mock(
+            bed_inspection_retry_pending=True)
+        self.inspection.cmd_RETRY_BED_INSPECTION(mock.Mock())
+        sd.retry_bed_inspection.assert_called_once()
+        self.assertFalse(self.inspection.blocked)
+        self.printer.objects['gcode'].run_script_from_command.assert_not_called()
+
+    def test_alert_keeps_its_prompt_when_parking_fails_after_pause(self):
+        self.inspection.cmd_PRINT_WATCH_START(mock.Mock())
+        pause = self.printer.objects['pause_resume']
+
+        def pause_then_fail(command):
+            self.assertEqual(command, 'PAUSE')
+            pause.is_paused = True
+            raise RuntimeError("Parking failed")
+
+        gcode = self.printer.objects['gcode']
+        gcode.run_script_from_command.side_effect = pause_then_fail
+        self.inspection._current_flow_event = mock.Mock(return_value=True)
+        for no_extrusion in (False, True):
+            with self.subTest(no_extrusion=no_extrusion):
+                self.inspection._request_pause(self.request(), no_extrusion)
+                self.printer.reactor.callbacks.pop()(0.)
+                self.assertTrue(self.inspection.pause_delivered)
+                self.assertEqual(
+                    self.inspection.no_extrusion_prompt_active, no_extrusion)
+                self.assertEqual(
+                    self.inspection.failed_prompt_active, not no_extrusion)
+                gcode.respond_raw.assert_any_call(
+                    '// action:prompt_button Continue print|RESUME|primary')
+                pause.is_paused = False
+                self.printer.send_event('pause_resume:resumed')
+                self.assertFalse(self.inspection.pause_requested)
+
     def test_result_outside_active_window_is_ignored(self):
         request = self.request()
         self.inspection._handle_debris(request)
