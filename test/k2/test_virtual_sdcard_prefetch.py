@@ -116,7 +116,8 @@ class BedInspectionRetryTest(unittest.TestCase):
                 sd.print_stats.note_pause.assert_not_called()
                 sd.print_stats.note_complete.assert_not_called()
                 sd.print_stats.note_error.assert_called_once()
-                self.assertIn("Check", sd.print_stats.note_error.call_args.args[0])
+                message = sd.print_stats.note_error.call_args.args[0]
+                self.assertIn("Check", message)
                 sd.on_error_gcode.render.assert_called_once()
                 self.assertEqual(sd.gcode.run_script.call_args_list,
                                  ([mock.call("START_PRINT")]
