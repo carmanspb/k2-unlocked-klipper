@@ -3,6 +3,8 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging
 
+from .print_watch_motion import PrintWatchMotion
+
 
 class PrintWatch:
     def __init__(self, config):
@@ -18,6 +20,9 @@ class PrintWatch:
         self.pause_requested = False
         self.pause_delivered = False
         self.failed_prompt_active = False
+        self.no_extrusion_prompt_active = False
+        self.motion = PrintWatchMotion(self.printer)
+        self.printer.add_object("print_watch_motion", self.motion)
         self.gcode.register_command(
             "RETRY_BED_INSPECTION", self.cmd_RETRY_BED_INSPECTION)
         self.gcode.register_command(
@@ -27,6 +32,7 @@ class PrintWatch:
         for name, callback in (
             ("debris", self._handle_debris),
             ("failed", self._handle_failed),
+            ("no_extrusion", self._handle_no_extrusion),
             ("status", self._handle_status),
         ):
             self.webhooks.register_endpoint("print_watch/" + name, callback)
@@ -52,6 +58,7 @@ class PrintWatch:
         stats = self.printer.lookup_object("print_stats", None)
         if stats is None or stats.state != "printing":
             return
+        self.motion.start()
         self.print_active = True
         self.pause_requested = False
         self.pause_delivered = False
@@ -61,6 +68,7 @@ class PrintWatch:
         self.end_print()
 
     def end_print(self, *_args):
+        self.motion.stop()
         self._close_failed_prompt()
         if not self.print_active:
             return
@@ -70,6 +78,30 @@ class PrintWatch:
         self._notify("print_end")
 
     def _handle_failed(self, request):
+        self._request_pause(request, False)
+
+    def _handle_no_extrusion(self, request):
+        if not self._current_flow_event(
+                request.get_int("print_session", None),
+                request.get_int("tracking_epoch", None),
+                request.get_int("telemetry_generation", None)):
+            request.send({"accepted": False})
+            return
+        self._request_pause(request, True)
+
+    def _current_flow_event(self, session, epoch, generation):
+        box = self.printer.lookup_object("box", None)
+        owner = box.tracking_owner if box is not None else None
+        return (session == self.motion.session
+                and self.motion.deposition_started
+                and generation == self.motion.generation
+                and owner is not None and epoch == owner.epoch
+                and owner.slot == box.snapshot.loaded_slot
+                and box.snapshot.filament_detected is True
+                and box.snapshot.tracking and not box.operation_depth
+                and not box.runout_active)
+
+    def _request_pause(self, request, no_extrusion):
         stats = self.printer.lookup_object("print_stats", None)
         pause = self.printer.lookup_object("pause_resume", None)
         if (self.pause_requested and self.pause_delivered
@@ -86,39 +118,60 @@ class PrintWatch:
         try:
             self.pause_requested = True
             self.pause_delivered = False
-            self.reactor.register_async_callback(self._execute_pause)
+            session = self.motion.session
+            epoch = request.get_int("tracking_epoch") if no_extrusion else None
+            generation = (request.get_int("telemetry_generation")
+                          if no_extrusion else None)
+            self.reactor.register_async_callback(
+                lambda eventtime: self._execute_pause(
+                    eventtime, session, no_extrusion, epoch, generation))
         except Exception:
+            self.pause_requested = False
             logging.exception("print_watch: unable to request print pause")
             request.send({"accepted": False})
             return
-        self.gcode.respond_info("Print watch detected a failed print; pausing")
+        detail = "suspected no extrusion" if no_extrusion else "a failed print"
+        self.gcode.respond_info("Print watch detected %s; pausing" % detail)
         request.send({"accepted": True})
 
-    def _execute_pause(self, _eventtime):
+    def _execute_pause(self, _eventtime, session, no_extrusion,
+                       epoch, generation):
         try:
             with self.gcode.get_mutex():
                 pause = self.printer.lookup_object("pause_resume")
                 stats = self.printer.lookup_object("print_stats")
+                if session != self.motion.session:
+                    return
                 if (not self.print_active or pause.is_paused
                         or pause.pause_command_sent
-                        or stats.state != "printing"):
+                        or stats.state != "printing"
+                        or (no_extrusion and
+                            not self._current_flow_event(session, epoch,
+                                                         generation))):
                     self.pause_requested = False
                     return
                 self.gcode.run_script_from_command("PAUSE")
                 self.pause_delivered = True
-                self._show_failed_prompt()
+                self._show_failed_prompt(no_extrusion)
         except Exception:
             self.pause_requested = False
             logging.exception("print_watch: PAUSE failed")
 
-    def _show_failed_prompt(self):
-        if self.failed_prompt_active:
+    def _show_failed_prompt(self, no_extrusion=False):
+        if self.failed_prompt_active or self.no_extrusion_prompt_active:
             return
-        self.failed_prompt_active = True
+        self.no_extrusion_prompt_active = no_extrusion
+        self.failed_prompt_active = not no_extrusion
+        title = ("Filament may not be extruding" if no_extrusion
+                 else "Print needs attention")
+        detail = ("Oh-oh… It looks like filament isn't extruding as expected. "
+                  "Check whether the nozzle or extruder is blocked."
+                  if no_extrusion else
+                  "Something appears to have gone wrong with the print. "
+                  "Check it before continuing.")
         for action in (
-            "prompt_begin Print needs attention",
-            "prompt_text Something appears to have gone wrong with the"
-            " print. Check it before continuing.",
+            "prompt_begin " + title,
+            "prompt_text " + detail,
             "prompt_button Continue print|RESUME|primary",
             "prompt_button Cancel print|CANCEL_PRINT|error",
             "prompt_show",
@@ -126,9 +179,9 @@ class PrintWatch:
             self.gcode.respond_raw("// action:" + action)
 
     def _close_failed_prompt(self, *_args):
-        if not self.failed_prompt_active:
+        if not (self.failed_prompt_active or self.no_extrusion_prompt_active):
             return
-        self.failed_prompt_active = False
+        self.failed_prompt_active = self.no_extrusion_prompt_active = False
         self.gcode.respond_raw("// action:prompt_end")
 
     def _handle_resumed(self):
@@ -216,6 +269,7 @@ class PrintWatch:
             "print_active": self.print_active,
             "pause_requested": self.pause_requested,
             "failed_prompt_active": self.failed_prompt_active,
+            "no_extrusion_prompt_active": self.no_extrusion_prompt_active,
         }
 
     def cmd_RETRY_BED_INSPECTION(self, gcmd):

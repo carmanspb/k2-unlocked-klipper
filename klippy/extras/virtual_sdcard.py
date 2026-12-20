@@ -38,6 +38,8 @@ class VirtualSD:
         self.reactor = self.printer.get_reactor()
         self.must_pause_work = self.cmd_from_sd = False
         self.next_file_position = 0
+        self.dispatch_line = None
+        self.dispatch_feature = None
         self.work_timer = None
         self.prefetch_stop = None
         # Error handling
@@ -224,6 +226,7 @@ class VirtualSD:
         self.file_position = 0
         self.file_size = fsize
         self.print_stats.set_current_file(filename)
+        self.dispatch_feature = None
         self.printer.send_event("virtual_sdcard:load_file")
     def cmd_M24(self, gcmd):
         # Start/resume SD print
@@ -306,6 +309,14 @@ class VirtualSD:
         finally:
             self._stop_prefetch()
 
+    def _observe_dispatch_line(self, line):
+        self.dispatch_line = line
+        line = line.lstrip()
+        if line.startswith(';'):
+            marker, _, value = line[1:].partition(':')
+            if marker.strip().upper() in ('TYPE', 'FEATURE'):
+                self.dispatch_feature = value.strip().lower()
+
     def _work_handler(self, eventtime):
         logging.info("Starting SD card print (position %d)", self.file_position)
         self.reactor.unregister_timer(self.work_timer)
@@ -355,8 +366,10 @@ class VirtualSD:
                 next_file_position = self.file_position + len(line) + 1
             self.next_file_position = next_file_position
             try:
+                self._observe_dispatch_line(line)
                 self.gcode.run_script(line)
             except self.gcode.error as e:
+                self.dispatch_line = None
                 error_message = str(e)
                 try:
                     self.gcode.run_script(self.on_error_gcode.render())
@@ -366,6 +379,8 @@ class VirtualSD:
             except:
                 logging.exception("virtual_sdcard dispatch")
                 break
+            finally:
+                self.dispatch_line = None
             self.cmd_from_sd = False
             self.file_position = self.next_file_position
             # Do we need to skip around?

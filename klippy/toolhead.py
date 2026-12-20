@@ -203,6 +203,7 @@ class ToolHead:
         self.reactor = self.printer.get_reactor()
         self.mcu = self.printer.lookup_object('mcu')
         self.lookahead = LookAheadQueue()
+        self.move_observer = None
         self.lookahead.set_flush_time(BUFFER_TIME_HIGH)
         self.commanded_pos = [0., 0., 0., 0.]
         # Velocity and acceleration control
@@ -402,6 +403,8 @@ class ToolHead:
             if move.axes_d[e_index + 3]:
                 ea.check_move(move, e_index + 3)
         self.commanded_pos[:] = move.end_pos
+        if self.move_observer is not None:
+            self.move_observer(move)
         want_flush = self.lookahead.add_move(move)
         if want_flush:
             self._process_lookahead(lazy=True)
