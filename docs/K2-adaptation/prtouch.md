@@ -93,6 +93,47 @@ It must not be invoked by an unqualified update or startup hook.
 The driver retains pressure diagnostics and packed-frame decoding. Runtime
 calibration, printer identity and measured values are not supplied by the port.
 
+## Automatic rear cleaning before precise Z
+
+The Plus and Pro profiles request automatic cleaning with `auto_scrub: True`.
+Klipper defaults to false for older profiles. Print warmup and Cartographer
+reference preparation share the same check after chute cleaning and any
+tilt adjustment. The scanner macros pass `SCAN_REFERENCE=1` for standalone
+scan preparation and current-XY commissioning. A prepared scan reuses the
+print reference. Ordinary G28 and standalone tilt do not request this check.
+
+An empty `prtouch_pad.QUALIFIED` table keeps both models on chute cleaning.
+Each entry needs measured data for both faces. At three X positions per
+candidate the probe repeats contacts on two bare rows and the proposed
+stroke. The difference from the local plate slope must fit the qualified
+recess range at every position, with a flat result on the opposite side.
+Only then can one round trip run. No reading survives the operation.
+
+### Hardware acceptance before adding a qualification
+
+1. Verify the installed profile, Z travel floor and nozzle clearance on both
+   models. Check both faces with the front edge fixed. Map supported metal,
+   clips, the chute and the scan mount. Confirm bare support under **every**
+   reference and candidate tap even on the opposite face and plain plates.
+   If support is missing, leave the profile unqualified.
+2. Measure interior strokes excluding overlap. Stay inside X132–230 on Plus
+   and X123–210 on Pro. The nominal mirrored starts at X127 and X105 are
+   outside. Plus ships with standard/extended Y355/400 while the example
+   uses Y352/380. Pro uses Y302/331. Validate routed entry, lift and exit
+   against the installed limits before authorizing contact.
+3. Measure repeatability, local slope, drift and recess distributions after
+   the chute wipe and cooling at the configured touch temperature. Include
+   hot and cold beds, tilt, worn and plain sheets, residue and both faces.
+   Reject overlapping distributions. Establish limits for repeat spread,
+   drop, sample age, safe pressure, depth and speed from those measurements.
+4. Verify zero strokes on ambiguous or raised surfaces and one on each
+   qualified face. Check no-trigger, cancellation, pause and retry recovery.
+   Confirm a fresh decision after a flip and no action during G28.
+5. Compare chute-only and automatic cycles for residue, surface damage,
+   cycle time, final Z repeatability and scan reference accuracy. Verify
+   commissioning returns to its reference XY and print scans never repeat
+   the stroke. Record results separately for each model before release.
+
 ## Validation
 
 Run `python3 -m unittest discover -s test/k2` in the Klipper environment.

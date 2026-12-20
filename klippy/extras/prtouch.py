@@ -12,7 +12,7 @@ from contextlib import contextmanager
 import random
 from statistics import median
 
-from . import probe, manual_probe
+from . import probe, manual_probe, prtouch_pad
 from .k2_homing_sequence import require_z_homing_allowed
 
 _POST_HOME_LIFT = 3.0
@@ -243,6 +243,7 @@ class PRTouchEndstopWrapper:
         )
 
         # PRTOUCH_SCRUB: detect the flexible rear tab, then scrub its surface.
+        self.auto_scrub = config.getboolean("auto_scrub", False)
         self.scrub_x_start = config.getfloat("scrub_x_start", 173.0)
         self.scrub_x_end = config.getfloat("scrub_x_end", 223.0)
         self.scrub_y_min = config.getfloat("scrub_y_min", 353.0)
@@ -1231,6 +1232,7 @@ class PRTouchEndstopWrapper:
 
     def _prepare_z(self, gcmd, print_warmup=False):
         require_z_homing_allowed(self.printer, gcmd)
+        scan_reference = gcmd.get_int("SCAN_REFERENCE", 0, minval=0, maxval=1)
         tilt_available = self.printer.lookup_object("z_tilt", None) is not None
         tilt = gcmd.get_int("TILT", int(tilt_available), minval=0, maxval=1)
         if tilt and not tilt_available:
@@ -1275,11 +1277,13 @@ class PRTouchEndstopWrapper:
                     args = ["%s=%s" % (key, value)
                             for key, value in params.items()
                             if key not in ("TILT", "CLEAN_TEMP", "BED_TEMP",
-                                           "CHAMBER_TEMP")]
+                                           "CHAMBER_TEMP", "SCAN_REFERENCE")]
                     if "SAMPLES" not in params:
                         args.append("SAMPLES=3")
                     self.gcode.run_script_from_command(
                         "Z_TILT_ADJUST_BASE " + " ".join(args))
+                if print_warmup or scan_reference:
+                    self._auto_scrub(gcmd)
                 self.gcode.run_script_from_command("HOME_Z_PRECISE CLEAN=0")
 
         if print_warmup:
@@ -1290,6 +1294,7 @@ class PRTouchEndstopWrapper:
     def cmd_HOME_Z_PRECISE(self, gcmd):
         require_z_homing_allowed(self.printer, gcmd)
         current_xy = bool(gcmd.get_int("CURRENT_XY", 0, minval=0, maxval=1))
+        scan_reference = gcmd.get_int("SCAN_REFERENCE", 0, minval=0, maxval=1)
         clean = bool(gcmd.get_int("CLEAN", 1, minval=0, maxval=1))
         clean_temp = (gcmd.get_float("CLEAN_TEMP", None,
                                      minval=self.touch_temperature)
@@ -1315,6 +1320,8 @@ class PRTouchEndstopWrapper:
         if clean:
             with self._nozzle_ready_for_touch(
                     preserve_xy=current_xy, clean_temp=clean_temp):
+                if current_xy and scan_reference:
+                    self._auto_scrub(gcmd)
                 return self._managed_home(gcmd, current_xy=current_xy)
         return self._managed_home(gcmd, current_xy=current_xy)
 
@@ -1511,6 +1518,104 @@ class PRTouchEndstopWrapper:
             self._zone_manual_move([None, None, lift_z], self.lift_speed)
             toolhead.wait_moves()
 
+    def _check_pad_contact(self, gcmd, toolhead, sequence):
+        self._check_operation()
+        require_z_homing_allowed(self.printer, gcmd)
+        now = self.reactor.monotonic()
+        axes = toolhead.get_status(now)["homed_axes"]
+        if not all(axis in axes for axis in "xyz"):
+            raise gcmd.error("Automatic scrub requires homed XYZ")
+        heater = self.printer.lookup_object("heaters").lookup_heater(
+            "extruder")
+        if not all(math.isfinite(t) and t <= sequence.probe_max_temperature
+                   for t in heater.get_temp(now)):
+            raise gcmd.error("Cool the nozzle before automatic scrub")
+
+    def _pad_row(self, gcmd, toolhead, sequence, q, line, y):
+        values = []
+        for x in line.points():
+            self._zone_manual_move([x, y, None], self.home_travel_speed)
+            toolhead.wait_moves()
+            taps = []
+            for _ in range(2):
+                self._check_pad_contact(gcmd, toolhead, sequence)
+                z = self._scrub_probe(gcmd)
+                self._zone_manual_move(
+                    [None, None, sequence.clearance], self.lift_speed)
+                toolhead.wait_moves()
+                if not (self.z_position < z - q.depth
+                        and z + self.sample_retract_dist <= sequence.clearance):
+                    return None
+                taps.append(z)
+            if _sample_range(taps) > q.tolerance:
+                return None
+            values.append(median(taps))
+        return values
+
+    def _identify_pad(self, gcmd, toolhead, sequence, q):
+        selected = None
+        for line in (q.original, q.flipped):
+            rows = []
+            for y in (q.far_y, q.near_y, line.y):
+                row = self._pad_row(gcmd, toolhead, sequence, q, line, y)
+                if row is None:
+                    return None
+                rows.append(row)
+            signature = prtouch_pad.classify(q, line, rows)
+            if signature == 'flat':
+                continue
+            if signature != 'recess' or selected is not None:
+                return None
+            selected = line, rows[-1]
+        return selected
+
+    def _auto_scrub(self, gcmd):
+        if not self.auto_scrub or self._extended_zone is None:
+            return
+        sequence = self.printer.lookup_object("k2_homing_sequence", None)
+        toolhead = self.printer.lookup_object("toolhead")
+        limits = toolhead.get_kinematics().limits
+        q = prtouch_pad.lookup(self, sequence, limits)
+        if q is None:
+            return
+        self._check_pad_contact(gcmd, toolhead, sequence)
+        start = toolhead.get_position()[:2]
+        began = self.reactor.monotonic()
+        with self._probe_fan_scope():
+            self._zone_manual_move(
+                [None, None, sequence.clearance], self.lift_speed)
+            selected = self._identify_pad(
+                self._scrub_command(), toolhead, sequence, q)
+            if selected is not None:
+                line, heights = selected
+                first = (line.left, line.y)
+                last = (line.right, line.y)
+                self._zone_manual_move([*first, None], self.home_travel_speed)
+                toolhead.wait_moves()
+                self._check_pad_contact(gcmd, toolhead, sequence)
+                if (0 <= self.reactor.monotonic() - began <= q.max_age
+                        and prtouch_pad.lookup(self, sequence, limits) == q):
+                    self._scrub_round_trip(
+                        toolhead, first, last, *heights, q.depth)
+            # Only return on success or inconclusive identification. A real
+            # motion/probe fault must propagate without speculative XY moves.
+            self._zone_manual_move(
+                [None, None, sequence.clearance], self.lift_speed)
+            self._zone_manual_move([*start, None], self.home_travel_speed)
+            toolhead.wait_moves()
+
+    def _scrub_command(self):
+        return self.gcode.create_gcode_command(
+            "PRTOUCH_SCRUB_PROBE",
+            "PRTOUCH_SCRUB_PROBE",
+            {
+                "SAMPLES": "1",
+                "SAMPLES_RESULT": "median",
+                "SAMPLES_TOLERANCE": "999",
+                "SAMPLES_TOLERANCE_RETRIES": "0",
+            },
+        )
+
     cmd_PRTOUCH_SCRUB_help = (
         "Detect the flexible rear bed tab and scrub the nozzle against it."
     )
@@ -1524,16 +1629,7 @@ class PRTouchEndstopWrapper:
             raise gcmd.error("PRTOUCH_SCRUB requires [extended_zone_transform]")
         self.gcode.run_script_from_command("HOME_IF_NEEDED AXIS=XYZ")
         toolhead = self.printer.lookup_object("toolhead")
-        probe_gcmd = self.gcode.create_gcode_command(
-            "PRTOUCH_SCRUB_PROBE",
-            "PRTOUCH_SCRUB_PROBE",
-            {
-                "SAMPLES": "1",
-                "SAMPLES_RESULT": "median",
-                "SAMPLES_TOLERANCE": "999",
-                "SAMPLES_TOLERANCE_RETRIES": "0",
-            },
-        )
+        probe_gcmd = self._scrub_command()
         try:
             y = random.uniform(self.scrub_y_min, self.scrub_y_max)
             start = (self.scrub_x_start, y)
