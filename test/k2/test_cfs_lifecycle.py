@@ -202,6 +202,7 @@ class CFSLifecycleTests(unittest.TestCase):
         return SimpleNamespace(errors=(), online={}, known={})
 
     def test_upstream_filament_event_reaches_cfs_without_kalico_helpers(self):
+        self.box.drivers = {1: mock.Mock()}
         printer = self.printer
         printer.objects['gcode_macro'] = mock.Mock()
         printer.objects['idle_timeout'] = mock.Mock()
@@ -311,11 +312,22 @@ class CFSLifecycleTests(unittest.TestCase):
         self.assertEqual(observed, [False])
         self.assertTrue(self.box.drivers_ready)
 
-    def install_deferred_runout_sensor(self):
+    def test_external_runout_is_not_replayed_at_infill(self):
+        self.box.last_loaded_slot = self.box.external_slot
+        helper, _ = self.install_deferred_runout_sensor(external=True)
+        self.assertFalse(self.box.runout_defer_active)
+        self.assertIsNone(self.box._deferred_runout_handler)
+        self.box._observe_sd_line(';TYPE:Internal infill')
+        self.printer.gcode.run_script.assert_called_once_with(
+            '_RUNOUT_REFILL\nM400')
+
+    def install_deferred_runout_sensor(self, external=False):
+        if not external:
+            self.box.drivers = {1: mock.Mock()}
         printer = self.printer
         macro = printer.objects['gcode_macro'] = mock.Mock()
         macro.load_template.return_value = SimpleNamespace(
-            render=lambda: 'BOX_RUNOUT_CHECK')
+            render=lambda: '_RUNOUT_REFILL' if external else 'BOX_RUNOUT_CHECK')
         printer.objects['idle_timeout'] = SimpleNamespace(
             get_status=lambda time: {'state': 'Printing'})
         printer.objects['virtual_sdcard'] = SimpleNamespace(

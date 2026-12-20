@@ -1169,11 +1169,15 @@ class Box:
             armed = (
                 sd is not None
                 and sd.is_active()
+                # External runout belongs to the switch's immediate pause.
+                # It must never schedule another swap at the next infill.
+                and bool(self.drivers)
+                and self.last_loaded_slot != self.external_slot
                 and self.filament_sensor_enabled()
             )
             self._sensor_runout_taken = False
+            self.runout_defer_active = armed
             if armed:
-                self.runout_defer_active = True
                 if self.runout_defer_distance > 0.:
                     try:
                         self._deferred_runout_origin = (
