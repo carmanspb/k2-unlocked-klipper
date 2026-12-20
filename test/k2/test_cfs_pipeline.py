@@ -228,6 +228,10 @@ class CFSPipelineTests(unittest.TestCase):
         extruder = self.printer.objects['toolhead'].get_extruder()
         extruder.find_past_position.return_value = 0.
         snapshot = self.box.read_live_state(include_topology=False)
+        self.assertFalse(self.box.clog_detection)
+        self.box._poll_clog(99., snapshot)
+        self.assertIsNone(self.box.clog_baseline)
+        self.box.clog_detection = True
         self.box._poll_clog(100., snapshot)
         extruder.find_past_position.return_value = 100.
         self.box._poll_clog(101., snapshot)
