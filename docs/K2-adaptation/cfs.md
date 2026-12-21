@@ -85,8 +85,17 @@ path uses `purge_same`, `purge_color`, or `purge_unknown` according to the
 persisted `hotend_filament` identity and the target slot profile. A valid
 slicer flush matrix or explicit `CFS_SELECT_TOOL FLUSH_VOLUME` takes precedence
 for a print transition; both specify volume in mm³. `flush_multiplier` scales
-the selected chute purge. `LOAD_FILAMENT SLOT=... PURGE=<mm>` overrides the
+the selected chute purge. G-code metadata normalizes Creality Print's raw
+matrix with the file's slicer multiplier. OrcaSlicer exports the matrix with its
+multiplier already applied. `LOAD_FILAMENT SLOT=... PURGE=<mm>` overrides the
 chute length for a manual load.
+
+When an OrcaSlicer or Creality Print file enables tower purging, the change
+engine checks the generated purge moves around each mapped tool change.
+A transition with its own tower purge skips the additional chute flush.
+The chute policy still applies at print start and when the file has no tower
+purge for the transition. Hotend feeding and priming follow the usual CFS
+routine.
 
 An external spool can be changed by hand while Klipper is stopped. After a
 restart its identity is unconfirmed, so its first print uses `purge_unknown`.

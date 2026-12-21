@@ -3746,6 +3746,7 @@ class Box:
         synchronous=False,
         skip_retract_wipe=False,
         release_extruder=False,
+        after_pause=None,
     ):
         if synchronous:
             if not self.pause_resume.is_paused:
@@ -3755,6 +3756,8 @@ class Box:
                     else "PAUSE"
                 )
                 self.gcode.run_script_from_command(command)
+            if self.pause_resume.is_paused and after_pause is not None:
+                after_pause()
             return self.pause_resume.is_paused
         if self.pause_resume.is_paused or self.pause_resume.pause_command_sent:
             return False
@@ -3767,9 +3770,12 @@ class Box:
                 "PAUSE SKIP_RETRACT_WIPE=1\n"
                 "SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0"
             )
-        self.reactor.register_async_callback(
-            lambda _eventtime: self.gcode.run_script(script)
-        )
+        def pause_and_notify(_eventtime):
+            self.gcode.run_script(script)
+            if after_pause is not None:
+                after_pause()
+
+        self.reactor.register_async_callback(pause_and_notify)
         return True
 
     def _clear_runout_state(self):

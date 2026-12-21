@@ -88,21 +88,23 @@ class ServiceMotionTests(unittest.TestCase):
         engine._prepare_filament.assert_not_called()
 
     def test_zero_chute_flush_uses_target_temperature(self):
-        from extras.box_change import BoxChangeEngine
+        from extras.box_change import BoxChangeEngine, ChangeRequest
 
         engine = BoxChangeEngine.__new__(BoxChangeEngine)
+        engine.flush_multiplier = 1.
         engine._effective_temp = lambda slot: {0: 240., 1: 210.}[slot]
         engine._purge_plan = lambda *args: (100., 'fallback')
         engine.box = SimpleNamespace(
             is_valid_slot=lambda slot: slot in (0, 1),
             hotend_filament=lambda: None)
-        request = SimpleNamespace(chute_flush_volume=0.)
+        request = ChangeRequest(1, 0, True, True, chute_flush_volume=0.)
         self.assertEqual(engine._flush_temperature(0, 1, request), 210.)
 
     def test_purge_temperature_survives_hotend_record_update(self):
         from extras.box_change import BoxChangeEngine, ChangeRequest
 
         engine = BoxChangeEngine.__new__(BoxChangeEngine)
+        engine.flush_multiplier = 1.
         recorded = {'temperature': 240.}
         engine.box = mock.Mock()
         engine.box.is_valid_slot.return_value = True

@@ -22,7 +22,9 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 
 from extras import box_protocol
-from extras.box_gcode import STOCK_CFS_ERROR, read_metadata
+from extras.box_gcode import (
+    STOCK_CFS_ERROR, read_metadata, tool_change_has_tower_purge,
+)
 from extras.motion_limits import saved_motion, service_extrude
 
 FILAMENT_AREA = math.pi * (1.75 / 2.0) ** 2
@@ -60,13 +62,15 @@ class UserStep(Exception):
     """
 
     def __init__(
-        self, reason, action, idle_message=None, release_extruder=False
+        self, reason, action, idle_message=None, release_extruder=False,
+        show_filament_prompt=False,
     ):
         Exception.__init__(self, reason)
         self.reason = reason
         self.action = action
         self.idle_message = idle_message
         self.release_extruder = release_extruder
+        self.show_filament_prompt = show_filament_prompt
 
 
 @dataclass
@@ -93,6 +97,7 @@ class ChangeRequest:
     rebase_pause: bool = False
     settled_temperature: object = None
     chute_flush_volume: object = None
+    purge_in_prime_tower: bool = False
 
 
 class Operation:
@@ -332,6 +337,7 @@ class BoxChangeEngine:
         self.operation = None
         self.pending = None
         self.matrix = None
+        self.purge_in_prime_tower = False
         self.temp_print = None
         self.temp_initial_layer = None
         self.single_print_tool = None
@@ -345,6 +351,7 @@ class BoxChangeEngine:
         self.pause_retract = None
         self.pause_prime_completed = False
         self.resume_recovery = None
+        self.filament_prompt_open = False
         self.resume_prepared = False
         self.pause_thermal = None
         self.reset_print_mapping()
@@ -430,7 +437,27 @@ class BoxChangeEngine:
         return self.change(
             gcmd, self.tool_map[tool], flush, logical_tool=tool,
             chute_flush_volume=chute_flush_volume,
+            purge_in_prime_tower=self._file_tool_change_purges_in_tower(
+                gcmd, tool
+            ),
         )
+
+    def _file_tool_change_purges_in_tower(self, gcmd, tool):
+        if (not self.purge_in_prime_tower
+                or self.active_tool is None or self.active_tool == tool
+                or not self._parsed_is_current() or self._print_needs_prime()):
+            return False
+        sd = self.printer.lookup_object("virtual_sdcard")
+        if (not sd.is_cmd_from_sd() or not sd.dispatch_line
+                or sd.dispatch_line.strip() != gcmd.get_commandline()):
+            return False
+        try:
+            return tool_change_has_tower_purge(
+                sd.current_file.name, sd.file_position, tool
+            )
+        except OSError:
+            logging.warning("CFS could not read the purge tower moves", exc_info=True)
+            return False
 
     def select_slot(self, gcmd, slot, flush=True, chute_flush_volume=None):
         """Load a physical slot, whatever the print's map says."""
@@ -537,7 +564,7 @@ class BoxChangeEngine:
 
     def change(
         self, gcmd, target, flush=True, within_resume=False, logical_tool=None,
-        chute_flush_volume=None,
+        chute_flush_volume=None, purge_in_prime_tower=False,
     ):
         if not self.box.is_valid_slot(target):
             raise gcmd.error(
@@ -625,6 +652,7 @@ class BoxChangeEngine:
                 ),
                 flush=bool(flush),
                 chute_flush_volume=chute_flush_volume,
+                purge_in_prime_tower=purge_in_prime_tower,
                 print_context=(
                     inherited_recovery.print_context
                     if inherited_recovery
@@ -1036,6 +1064,7 @@ class BoxChangeEngine:
             raise gcmd.error(STOCK_CFS_ERROR)
 
         self.matrix = metadata["matrix"]
+        self.purge_in_prime_tower = metadata["purge_in_prime_tower"]
         self.temp_print = metadata["temp_print"]
         self.temp_initial_layer = metadata["temp_initial_layer"]
         if len(metadata["tools"]) == 1:
@@ -1276,6 +1305,9 @@ class BoxChangeEngine:
 
     def clear_resume_recovery(self):
         self.resume_recovery = None
+        if self.filament_prompt_open:
+            self.filament_prompt_open = False
+            self.gcode.respond_raw("// action:prompt_end")
         if self.operation is not None and self.operation.state != "running":
             self.operation = None
 
@@ -1575,6 +1607,7 @@ class BoxChangeEngine:
                     "Remove the old filament, insert the new filament,"
                     " then resume.",
                     release_extruder=True,
+                    show_filament_prompt=True,
                 )
             if self.external_released or not live.filament_detected:
                 raise UserStep(
@@ -1582,6 +1615,7 @@ class BoxChangeEngine:
                     "Remove the old filament, insert the new filament,"
                     " then resume.",
                     release_extruder=True,
+                    show_filament_prompt=True,
                 )
         ready = self._target_ready(target, live)
         # Sensed External filament still has to be fed in: just inserted
@@ -2118,17 +2152,25 @@ class BoxChangeEngine:
     # ------------------------------------------------------------------
 
     def _flush_temperature(self, source, target, request=None):
-        purging = (self._will_purge(request, source, target)
-                   if request is not None else
-                   self._purge_plan(source, target, True)[0] > 0.0)
-        if not purging:
+        if not self._will_purge(request, source, target):
             return self._effective_temp(target)
         return self._purge_temperature(source, target)
 
     def _will_purge(self, request, source, target):
-        if request.chute_flush_volume is not None:
-            return request.chute_flush_volume > 0.0
-        return self._purge_plan(source, target, True)[0] > 0.0
+        return self._chute_purge_plan(source, target, True, request)[0] > 0.0
+
+    def _chute_purge_plan(self, source, target, allow_purge, request=None):
+        if not allow_purge:
+            return 0.0, None
+        if request is not None and request.chute_flush_volume is not None:
+            volume = request.chute_flush_volume * self.flush_multiplier
+            return volume / FILAMENT_AREA, "slicer chute volume"
+        if (request is not None and request.purge_in_prime_tower
+                and request.source_tool is not None
+                and request.source_tool != request.target_tool):
+            return 0.0, None
+        purge, reason = self._purge_plan(source, target, True)
+        return purge * self.flush_multiplier, reason
 
     def _purge_temperature(self, source, target):
         source_temp = (
@@ -2238,13 +2280,9 @@ class BoxChangeEngine:
         )
         # A slicer can assign only part of the flush to the chute. An
         # explicit zero still permits the short prime for a newly fed path.
-        if (allow_purge and request is not None
-                and request.chute_flush_volume is not None):
-            purge = request.chute_flush_volume / FILAMENT_AREA
-            purge_reason = "slicer chute volume"
-        else:
-            purge, purge_reason = self._purge_plan(source, target, allow_purge)
-        purge *= self.flush_multiplier
+        purge, purge_reason = self._chute_purge_plan(
+            source, target, allow_purge, request
+        )
         prime = 0.0
         print_start = self._print_needs_prime()
         if purge <= 0.0 and (feed > 0.0 or force_prime or print_start):
@@ -2657,6 +2695,7 @@ class BoxChangeEngine:
 
     def _clear_parsed_data(self):
         self.matrix = None
+        self.purge_in_prime_tower = False
         self.temp_print = None
         self.temp_initial_layer = None
         self.single_print_tool = None
@@ -2834,22 +2873,27 @@ class BoxChangeEngine:
         if request.print_context:
             self.block_resume(step.reason, action=step.action)
             self._op_stop("waiting")
+            after_pause = (
+                (lambda: self._show_filament_prompt(request, step.action))
+                if step.show_filament_prompt else None
+            )
             paused = self._is_print_paused()
             if paused:
                 # PAUSE cools the nozzle for a wait; this pause is older.
                 self.gcode.run_script_from_command(
                     "M104 S%g" % self.box.pause_standby_temperature
                 )
-            if (
-                paused
-                or not self.box.pause_print(
-                    release_extruder=step.release_extruder
-                )
-            ) and step.release_extruder:
-                self._release_extruder()
+            if paused or not self.box.pause_print(
+                release_extruder=step.release_extruder, after_pause=after_pause
+            ):
+                if step.release_extruder:
+                    self._release_extruder()
+                if after_pause is not None:
+                    after_pause()
             if raise_error:
                 raise gcmd.error("[CFS]: " + self.recovery_instruction())
-            self._warn(self.recovery_notice())
+            if not step.show_filament_prompt:
+                self._warn(self.recovery_notice())
             return False
         # Nothing to resume outside a print: the change ends here, and
         # selecting the slot again carries on.
@@ -2861,6 +2905,19 @@ class BoxChangeEngine:
             self._release_extruder()
         self._info(gcmd, step.idle_message)
         return False
+
+    def _show_filament_prompt(self, request, instruction):
+        if request is not self.pending or not self._is_print_paused():
+            return
+        self.filament_prompt_open = True
+        for action in (
+            "prompt_begin Change filament",
+            "prompt_text " + instruction,
+            "prompt_button Resume print|RESUME|primary",
+            "prompt_button Cancel print|CANCEL_PRINT|error",
+            "prompt_show",
+        ):
+            self.gcode.respond_raw("// action:" + action)
 
     def _release_extruder(self):
         # Lets the user pull the filament through; the next extruder move

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import test_managed_homing  # Initializes the Klipper test path.
+from extras.box import Box
 from extras.box_change import (
     BoxChangeEngine, ChangeRequest, UserStep, FILAMENT_AREA)
 
@@ -47,6 +48,63 @@ class ExternalColorChangeTest(unittest.TestCase):
         length, reason = self.engine._purge_plan(0, 0, True)
         self.assertAlmostEqual(length, 130.0 / FILAMENT_AREA)
         self.assertIn("T0 -> T1", reason)
+
+    def test_external_swap_opens_dialog_after_parking_and_closes_on_reset(self):
+        engine = self.engine
+        engine.pending = self.request
+        engine.gcode = mock.Mock()
+        engine.operation = None
+        engine.filament_prompt_open = False
+        engine.block_resume = mock.Mock()
+        engine._op_stop = mock.Mock()
+        paused = False
+        engine._is_print_paused = lambda: paused
+        with self.assertRaises(UserStep) as step:
+            engine._execute(None, self.request, self.live, 0, False)
+        engine._stop_for_user(None, self.request, step.exception)
+        after_pause = engine.box.pause_print.call_args.kwargs["after_pause"]
+        engine.gcode.respond_raw.assert_not_called()
+        paused = True
+        after_pause()
+        self.assertEqual(engine.gcode.respond_raw.call_args_list, [
+            mock.call("// action:prompt_begin Change filament"),
+            mock.call("// action:prompt_text Remove the old filament, insert "
+                      "the new filament, then resume."),
+            mock.call("// action:prompt_button Resume print|RESUME|primary"),
+            mock.call("// action:prompt_button Cancel print|CANCEL_PRINT|error"),
+            mock.call("// action:prompt_show"),
+        ])
+        engine.reset_print_mapping = mock.Mock()
+        engine.reset_print_recovery()
+        engine.gcode.respond_raw.assert_called_with("// action:prompt_end")
+        engine.gcode.respond_raw.reset_mock()
+        after_pause()
+        engine.gcode.respond_raw.assert_not_called()
+
+    def test_pause_completes_service_moves_before_showing_dialog(self):
+        box = Box.__new__(Box)
+        box.pause_resume = SimpleNamespace(
+            is_paused=False, pause_command_sent=False,
+            send_pause_command=mock.Mock(),
+        )
+        box.gcode = mock.Mock()
+        box.reactor = mock.Mock()
+        after_pause = mock.Mock()
+        calls = mock.Mock()
+        calls.attach_mock(box.gcode.run_script, "run_script")
+        calls.attach_mock(after_pause, "after_pause")
+        self.assertTrue(box.pause_print(
+            release_extruder=True, after_pause=after_pause
+        ))
+        calls.assert_not_called()
+        box.reactor.register_async_callback.call_args.args[0](0.)
+        self.assertEqual(calls.mock_calls, [
+            mock.call.run_script(
+                "PAUSE SKIP_RETRACT_WIPE=1\n"
+                "SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0"
+            ),
+            mock.call.after_pause(),
+        ])
 
     def test_print_source_selection_across_discovery_topologies(self):
         with TemporaryDirectory() as folder:
