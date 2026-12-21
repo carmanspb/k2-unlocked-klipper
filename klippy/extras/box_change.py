@@ -414,7 +414,8 @@ class BoxChangeEngine:
     def set_openklipper_purge(self, gcmd):
         if gcmd.get("VARIABLE") != "next_purge":
             raise gcmd.error("_CFS_TC only accepts the next_purge variable")
-        length = gcmd.get_float("VALUE", minval=0.)
+        # The OpenKlipper tool-change command bounds this input at 360 mm.
+        length = gcmd.get_float("VALUE", minval=0., maxval=360.)
         volume = length * FILAMENT_AREA
         if not math.isfinite(volume):
             raise gcmd.error("CFS purge length must be finite")

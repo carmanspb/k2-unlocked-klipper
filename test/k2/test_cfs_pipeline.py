@@ -527,6 +527,9 @@ class CFSPipelineTests(unittest.TestCase):
         with self.assertRaisesRegex(CommandError, 'print files only'):
             setter(hint)
         sd.is_cmd_from_sd = lambda: True
+        with self.assertRaises(CommandError):
+            setter(command('SET_GCODE_VARIABLE',
+                           VARIABLE='next_purge', VALUE='361'))
         setter(hint)
         t2 = command('T2')
         engine.select_tool(t2, 2)
@@ -549,12 +552,13 @@ class CFSPipelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'stock.gcode'
             path.write_text('; M8200 P S0\nSTART_PRINT\nT0\n')
-            self.assertFalse(box_gcode.read_metadata(path)['stock_cfs_commands'])
+            metadata = box_gcode.read_metadata(path)
+            self.assertFalse(metadata['stock_cfs_commands'])
             path.write_text('START_PRINT\nM8200 P S0\nT0\n')
             sd = self.printer.objects['virtual_sdcard']
             sd.get_status = lambda now: {'file_path': str(path)}
-            command = GCodeCommand(self.printer.gcode, 'CFS_READ_PRINT_SETTINGS',
-                                   'CFS_READ_PRINT_SETTINGS', {}, False)
+            name = 'CFS_READ_PRINT_SETTINGS'
+            command = GCodeCommand(self.printer.gcode, name, name, {}, False)
             with self.assertRaisesRegex(CommandError, 'stock Creality M8200'):
                 engine.parse_flush_volumes(command)
 
