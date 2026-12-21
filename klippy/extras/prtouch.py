@@ -9,6 +9,7 @@
 import logging
 import math
 from contextlib import contextmanager
+from functools import partial
 import random
 from statistics import median
 
@@ -1265,31 +1266,44 @@ class PRTouchEndstopWrapper:
                     and box.change_engine.can_wipe_loaded_print_filament()):
                 clean_temp = self.touch_temperature
 
-        def prepare(wait_at_wastebin=None):
-            with self._nozzle_ready_for_touch(
-                    clean_temp=clean_temp, wait_at_wastebin=wait_at_wastebin):
-                if bed_temp is not None:
-                    gcmd.respond_info(
-                        "Waiting for the bed to reach %g C." % bed_temp)
-                    self.gcode.run_script_from_command("M190 S%g" % bed_temp)
-                if tilt:
-                    params = gcmd.get_command_parameters()
-                    args = ["%s=%s" % (key, value)
-                            for key, value in params.items()
-                            if key not in ("TILT", "CLEAN_TEMP", "BED_TEMP",
-                                           "CHAMBER_TEMP", "SCAN_REFERENCE")]
-                    if "SAMPLES" not in params:
-                        args.append("SAMPLES=3")
-                    self.gcode.run_script_from_command(
-                        "Z_TILT_ADJUST_BASE " + " ".join(args))
-                if print_warmup or scan_reference or tilt:
-                    self._auto_scrub(gcmd)
-                self.gcode.run_script_from_command("HOME_Z_PRECISE CLEAN=0")
-
+        # Resolve the operation's policy once. Warmup and standalone
+        # callers execute the same prepared-reference sequence.
+        prepare = partial(
+            self._complete_z_preparation, gcmd, clean_temp=clean_temp,
+            bed_temp=bed_temp, tilt=bool(tilt),
+            inspect_pad=bool(print_warmup or scan_reference or tilt))
         if print_warmup:
             warmup.warmup(gcmd, print_bed_temp, chamber_temp, True, prepare)
         else:
             prepare()
+
+    def _complete_z_preparation(self, gcmd, wait_at_wastebin=None, *,
+                                clean_temp, bed_temp, tilt, inspect_pad):
+        """Prepare the nozzle and establish one final Z reference."""
+        with self._nozzle_ready_for_touch(
+                clean_temp=clean_temp, wait_at_wastebin=wait_at_wastebin):
+            if bed_temp is not None:
+                gcmd.respond_info(
+                    "Waiting for the bed to reach %g C." % bed_temp)
+                self.gcode.run_script_from_command("M190 S%g" % bed_temp)
+            if tilt:
+                self._run_native_z_tilt(gcmd)
+            if inspect_pad:
+                self._auto_scrub(gcmd)
+            # The nozzle is already prepared. Never start a second clean.
+            self.gcode.run_script_from_command("HOME_Z_PRECISE CLEAN=0")
+
+    def _run_native_z_tilt(self, gcmd):
+        """Correct mechanical tilt without entering the public Z macro."""
+        params = gcmd.get_command_parameters()
+        args = ["%s=%s" % (key, value)
+                for key, value in params.items()
+                if key not in ("TILT", "CLEAN_TEMP", "BED_TEMP",
+                               "CHAMBER_TEMP", "SCAN_REFERENCE")]
+        if "SAMPLES" not in params:
+            args.append("SAMPLES=3")
+        self.gcode.run_script_from_command(
+            "Z_TILT_ADJUST_BASE " + " ".join(args))
 
     def cmd_HOME_Z_PRECISE(self, gcmd):
         require_z_homing_allowed(self.printer, gcmd)
