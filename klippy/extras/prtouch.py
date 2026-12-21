@@ -1282,7 +1282,7 @@ class PRTouchEndstopWrapper:
                         args.append("SAMPLES=3")
                     self.gcode.run_script_from_command(
                         "Z_TILT_ADJUST_BASE " + " ".join(args))
-                if print_warmup or scan_reference:
+                if print_warmup or scan_reference or tilt:
                     self._auto_scrub(gcmd)
                 self.gcode.run_script_from_command("HOME_Z_PRECISE CLEAN=0")
 
