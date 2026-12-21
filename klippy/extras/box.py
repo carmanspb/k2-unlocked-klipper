@@ -328,6 +328,7 @@ class BoxStore:
                 },
                 "slots": {},
                 "rfid_mappings": {},
+                "rfid_percentages": {},
                 "runtime": {},
                 "addresses": {},
             }
@@ -344,6 +345,7 @@ class BoxStore:
                 "materials",
                 "slots",
                 "rfid_mappings",
+                "rfid_percentages",
                 "runtime",
                 "addresses",
             )
@@ -549,6 +551,26 @@ class BoxStore:
             changed |= self.data["runtime"].pop(name, None) is not None
         if changed:
             self.save()
+
+    def rfid_percentage(self, key):
+        value = self.data["rfid_percentages"].get(key)
+        return value if type(value) is int and 0 <= value <= 100 else None
+
+    def set_rfid_percentage(self, key, value):
+        previous = self.data["rfid_percentages"]
+        if previous.get(key) == value:
+            return
+        updated = dict(previous)
+        if value is None:
+            updated.pop(key, None)
+        else:
+            updated[key] = value
+        self.data["rfid_percentages"] = updated
+        try:
+            self.save()
+        except OSError:
+            self.data["rfid_percentages"] = previous
+            raise
 
     def rfid_mapping(self, code):
         normalized = self.catalog.normalize_code(code)
@@ -2522,7 +2544,7 @@ class Box:
     def _initialize_rfid(self):
         """Apply persisted reader policy and establish presence baselines.
 
-        With startup reading on, unread spools are then read, but only when
+        With startup reading on, present spools are read, but only when
         no box's hub and not the printhead hold filament: a read spins
         filament out toward the shared path, and CFS boxes don't know about
         each other, so it could hit what another box or the External spool
@@ -2531,7 +2553,7 @@ class Box:
         self.rfid_identified.clear()
         self.rfid_percent.clear()
         reading = self.rfid_startup_reading_enabled
-        unread = {}
+        startup_masks = {}
         clear = True
         for address, driver in sorted(self.drivers.items()):
             try:
@@ -2543,7 +2565,7 @@ class Box:
                     )
                     clear = clear and not hub.value & 0x0F
                     if local_mask:
-                        unread[address] = self._unread_rfid(
+                        startup_masks[address] = self._startup_rfid_mask(
                             address, driver, local_mask
                         )
             except Exception as exc:
@@ -2551,8 +2573,10 @@ class Box:
                 self._warn(
                     "RFID initialization failed on box %d: %s" % (address, exc)
                 )
-        unread = {address: mask for address, mask in unread.items() if mask}
-        if unread:
+        startup_masks = {
+            address: mask for address, mask in startup_masks.items() if mask
+        }
+        if startup_masks:
             detected, error = self.get_filament_sensor_state()
             if not clear or detected is not False or error:
                 _klog(
@@ -2563,8 +2587,8 @@ class Box:
                     error or "",
                     level=logging.info,
                 )
-                unread = {}
-        for address, mask in sorted(unread.items()):
+                startup_masks = {}
+        for address, mask in sorted(startup_masks.items()):
             try:
                 self._force_rfid_results(
                     address, self.drivers[address], mask, "startup"
@@ -2587,25 +2611,45 @@ class Box:
         )
         local_mask = slots.value & 0x0F
         self.rfid_presence[address] = local_mask
+        self._restore_rfid_percentages(address, local_mask)
         return local_mask
 
-    def _unread_rfid(self, address, driver, local_mask):
-        """Present slots the CFS holds no RFID record for."""
+    def _restore_rfid_percentages(self, address, present):
+        # Publish the last reading without trusting the controller's cache
+        # for live percentage updates until a new scan identifies the slot.
+        for local in range(SLOTS_PER_BOX):
+            slot = self._global_slot(address, local)
+            if not present & (1 << local):
+                self._save_rfid_percentage(slot, None)
+                continue
+            value = self.store.rfid_percentage(self._profile_key(slot))
+            if value is not None:
+                self.rfid_percent[slot] = value
+
+    def _save_rfid_percentage(self, slot, value):
+        key = self._profile_key(slot)
+        # Only identified CFS units have a stable key across restarts.
+        if not isinstance(key, str) or key == EXTERNAL_PROFILE_KEY:
+            return
+        try:
+            self.store.set_rfid_percentage(key, value)
+        except OSError as exc:
+            self._warn("Unable to save RFID status for %s: %s"
+                       % (self.slot_label(slot), exc))
+
+    def _startup_rfid_mask(self, address, driver, local_mask):
+        """Present slots with no RFID read already in progress."""
         cached = self._require_reply(
             driver.query_rfid_records(local_mask, timeout=0.5),
             "box %d cached RFID query" % address,
         )
-        unread = 0
+        mask = local_mask
+        # A complete cached record can belong to a previous spool.
         for local, name in enumerate(box_protocol.RFID_SLOT_NAMES):
-            bit = 1 << local
-            if not local_mask & bit:
-                continue
             record = cached.records.get(name, "").strip("\x00")
-            if record.lower() != "busy" and not self._rfid_record_ready(
-                (record, cached.fields.get(name))
-            ):
-                unread |= bit
-        return unread
+            if record.lower() == "busy":
+                mask &= ~(1 << local)
+        return mask
 
     def _presence_mask(self):
         mask = 0
@@ -2634,8 +2678,12 @@ class Box:
         self.rfid_identified.discard(slot)
         self.rfid_percent.pop(slot, None)
 
-    def _rfid_inserted(self, slot):
+    def _invalidate_rfid_identity(self, slot):
         self._forget_rfid_identity(slot)
+        self._save_rfid_percentage(slot, None)
+
+    def _rfid_inserted(self, slot):
+        self._invalidate_rfid_identity(slot)
         self._invalidate_spoolman(slot)
         self._clear_rfid_watch(slot)
         # Keep the outgoing profile through runout for matching. A new
@@ -2648,7 +2696,7 @@ class Box:
 
     def _rfid_removed(self, slot):
         self._clear_rfid_watch(slot)
-        self._forget_rfid_identity(slot)
+        self._invalidate_rfid_identity(slot)
         self._invalidate_spoolman(slot)
 
     def _reconcile_presence(self, address, current):
@@ -2999,13 +3047,13 @@ class Box:
             return "none"
         if not self._rfid_record_ready(sample):
             self.rfid_seen_invalid.add(slot)
-            self._forget_rfid_identity(slot)
+            self._invalidate_rfid_identity(slot)
             return record.lower() or "unknown"
         if not self._rfid_should_apply(slot, sample):
             return "stale"
         self._clear_rfid_watch(slot)
         if not self._apply_rfid_record(slot, record, fields):
-            self._forget_rfid_identity(slot)
+            self._invalidate_rfid_identity(slot)
             return "invalid"
         address, local = self._address_slot(slot)
         self.rfid_identified.add(slot)
@@ -3043,7 +3091,7 @@ class Box:
         for local, slot in zip(selected, tools):
             name = box_protocol.RFID_SLOT_NAMES[local]
             record = after.records.get(name, "").strip("\x00")
-            self._forget_rfid_identity(slot)
+            self._invalidate_rfid_identity(slot)
             fields = after.fields.get(name)
             if not self._rfid_record_ready((record, fields)):
                 _klog(
@@ -3089,7 +3137,7 @@ class Box:
             for local in range(SLOTS_PER_BOX):
                 slot = self._global_slot(address, local)
                 if not present & (1 << local):
-                    self._forget_rfid_identity(slot)
+                    self._invalidate_rfid_identity(slot)
                 elif slot in self.rfid_identified:
                     identified |= 1 << local
             try:
@@ -3116,7 +3164,9 @@ class Box:
             if len(record) == 40:
                 held |= bit
             elif record.lower() != "busy":
-                self._forget_rfid_identity(self._global_slot(address, local))
+                self._invalidate_rfid_identity(
+                    self._global_slot(address, local)
+                )
         if not held:
             return
         reply = driver.query_rfid_remaining(held, timeout=0.5)
@@ -3127,10 +3177,12 @@ class Box:
                 continue
             slot = self._global_slot(address, local)
             value = reply.values.get(names[local])
-            if isinstance(value, int) and 0 <= value <= 100:
+            if type(value) is int and 0 <= value <= 100:
                 self.rfid_percent[slot] = value
+                self._save_rfid_percentage(slot, value)
             else:
                 self.rfid_percent.pop(slot, None)
+                self._save_rfid_percentage(slot, None)
 
     def _external_rfid_record(self, event):
         self._apply_rfid_record(
@@ -4685,8 +4737,8 @@ class Box:
         self._clear_tracking_owner(address)
         # The CFS restarted with its default reader policy and no RFID
         # records, so tag reads and Spoolman lookups under way are stale.
-        # It reads no tags here (reading after Klipper starts is the
-        # startup setting); the % refresh clears what it no longer holds.
+        # Reinitialize the slot baseline and restore saved percentages for
+        # occupied slots. Reconnecting does not trigger a scan.
         first = (address - 1) * SLOTS_PER_BOX
         for slot in range(first, first + SLOTS_PER_BOX):
             self._clear_rfid_watch(slot)
