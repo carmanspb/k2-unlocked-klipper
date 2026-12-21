@@ -81,56 +81,44 @@ alignment before its fast contact home; K2 Pro takes an initial contact to
 establish safe Z travel. Failure invalidates homing state and runs coordinated
 cleanup.
 
-`PRTOUCH_SCRUB` retains Jacob's contact-based scrub implementation. It requires
-an `[extended_zone_transform]` profile section, loaded during configuration.
-The companion helper routes service travel through the configured X corridor
-before crossing the standard Y boundary; unsafe targets and unsafe extruding
-crossings are rejected. The helper also retains Jacob's service-position,
-mesh/skew-aware travel and temporary cutter-envelope interfaces. Its contact
-thresholds, tab geometry and allowed deflection require physical qualification.
-It must not be invoked by an unqualified update or startup hook.
-
 The driver retains pressure diagnostics and packed-frame decoding. Runtime
 calibration, printer identity and measured values are not supplied by the port.
 
-## Automatic rear cleaning before precise Z
+## Rear cleaning pad
 
-The Plus and Pro profiles set `auto_scrub: True` in `[prtouch]`. The option
-defaults to false when omitted. Print startup and standalone
-`Z_TILT_ADJUST` enter the same driver sequence through `PREPARE_PRINT_Z`
-and `PREPARE_Z TILT=1`, respectively. The driver resolves whether tilt
-and pad inspection are needed before running the shared sequence:
+The Plus and Pro profiles enable `auto_scrub` in `[prtouch]`.
+Set `scrub_pad_side` to the pad's actual location as viewed from the
+front of the printer. The default is `right`. For a pad on the left,
+use this local override:
 
-1. Prepare the nozzle at the chute and finish any bed warmup.
-2. Run native `Z_TILT_ADJUST_BASE` if tilt is requested. It does not
-   invoke the public macro or repeat preparation.
-3. Detect and scrub the rear pad once if requested and enabled.
-4. Run `HOME_Z_PRECISE CLEAN=0` to establish the final Z reference without
-   repeating nozzle preparation.
+```ini
+[prtouch]
+scrub_pad_side: left
+```
 
-Print startup, tilt preparation and standalone Cartographer scans request
-pad inspection. Cartographer passes `SCAN_REFERENCE=1` to `PREPARE_Z` for
-standalone scans or to `HOME_Z_PRECISE CURRENT_XY=1 CLEAN=1` for direct
-commissioning. A plain `PREPARE_Z TILT=0` without a scan request, prepared
-scans and ordinary G28 skip detection.
+Set `auto_scrub: False` when using a plate without a rear cleaning pad.
+`PRTOUCH_SCRUB` runs an explicit wipe on the configured pad.
 
-`prtouch_pad.plan` mirrors the configured strip about the bed center and
-keeps each stroke inside its exclusive footprint and the service corridor.
-At each endpoint and midpoint, PRTouch repeats contacts on two bare rows
-inside the mesh rectangle and on the strip. Equal row spacing gives an
-expected surface height of twice the near reading minus the far reading.
-A recess must exceed the propagated contact tolerance at all three points.
-The opposite site must be flat.
+Print startup, standalone Z tilt and standalone Cartographer scan
+preparation can each run one wipe before setting the final Z reference.
+The driver prepares the nozzle at the chute and finishes any requested
+bed warmup and tilt first. Ordinary G28 and scans that already have a
+prepared reference skip the rear wipe.
 
-The driver rechecks the selected recess, runs one round trip at the
-shallower configured depth and returns to the reference XY. Unreachable
-geometry or inconclusive readings leave the chute wipe as the only cleaning.
-Probe and motion errors propagate. Each call discards its measurements.
+The right pad uses the configured `scrub_x_start`, `scrub_x_end` and
+the midpoint of `scrub_y_min` and `scrub_y_max`. The left pad uses the
+same strip mirrored in X about `home_xy`. The wipe stays within the
+`[extended_zone_transform]` service corridor on either side. Three
+contacts on the selected strip establish the wiping height. The
+driver makes one round trip at `scrub_depth`, which defaults to
+0.05 mm, then returns to the starting XY at clearance. Existing
+`scrub_no_tab_depth` values remain the fallback when `scrub_depth`
+is omitted.
 
-`test/k2/test_prtouch_pad.py` exercises both orientations, route limits,
-tilt, ambiguous readings, drift and faults with simulated contacts.
-Set `K2_CONFIG_DIR` to the installed profile directory to run the same
-tests against Config defaults.
+`test/k2/test_prtouch_pad.py` covers either side on both models, the
+three-point wipe, disabled scrubbing and the route and contact guards
+with simulated hardware. Set `K2_CONFIG_DIR` to the installed model
+profile directory to run those checks against Config defaults.
 
 ## Validation
 
