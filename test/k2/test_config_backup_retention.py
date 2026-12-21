@@ -84,6 +84,40 @@ class ConfigBackupRetentionTest(unittest.TestCase):
             request_restart = printer.lookup_object.return_value.request_restart
             request_restart.assert_not_called()
 
+    def test_shared_backups_keep_only_native_configs_within_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / 'printer.cfg'
+            config.write_text('[box]\ncut_pos_x: -5\n')
+            backups = config.parent / 'backups'
+            backups.mkdir()
+            legacy = config.parent / 'printer-20261201_120000.cfg'
+            legacy.write_text('legacy')
+            older = backups / 'printer-20261202_120000.cfg'
+            older.write_text('previous')
+            archive = backups / 'config-firmware-20261201.tar.gz'
+            archive.write_text('archive')
+            moonraker = backups / '.moonraker.conf.bkp'
+            moonraker.write_text('moonraker')
+            printer = mock.Mock()
+            printer.get_start_args.return_value = {'config_file': str(config)}
+            autosave = ConfigAutoSave(printer)
+            autosave.fileconfig = configparser.RawConfigParser()
+            autosave.set('box', 'cut_pos_x', '-6.0000')
+            gcmd = mock.Mock()
+            gcmd.get_int.return_value = 0
+
+            with mock.patch('configfile.time.strftime',
+                            return_value='-20261203_120000'):
+                autosave.cmd_SAVE_CONFIG(gcmd)
+
+            self.assertFalse(legacy.exists())
+            self.assertEqual(older.read_text(), 'previous')
+            current_backup = backups / 'printer-20261203_120000.cfg'
+            self.assertEqual(current_backup.read_text(), '[box]\ncut_pos_x: -5\n')
+            self.assertEqual(archive.read_text(), 'archive')
+            self.assertEqual(moonraker.read_text(), 'moonraker')
+            self.assertIn('cut_pos_x = -6.0000', config.read_text())
+
     def test_custom_config_is_not_pruned(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / 'custom.cfg'

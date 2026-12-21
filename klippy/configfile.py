@@ -4,26 +4,48 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import sys, os, glob, re, time, logging, configparser, io
+import shutil, tempfile
 
 error = configparser.Error
+
+def save_config_backup(cfgname, backup_name):
+    # Publish a complete copy before replacing the live config.
+    temp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                dir=os.path.dirname(backup_name) or '.', delete=False) as backup:
+            temp_name = backup.name
+            with open(cfgname, 'rb') as source:
+                shutil.copyfileobj(source, backup)
+            os.fchmod(backup.fileno(), 0o640)
+        os.replace(temp_name, backup_name)
+    finally:
+        if temp_name is not None and os.path.exists(temp_name):
+            os.unlink(temp_name)
 
 def prune_printer_config_backups(cfgname, backup_count, new_backup):
     # K2 SAVE_CONFIG backups use sortable timestamps. Run on every save,
     # including RESTART=0, so long-running printers do not accumulate copies.
     if os.path.basename(cfgname) != 'printer.cfg':
         return
-    directory = os.path.dirname(cfgname)
+    directories = {os.path.dirname(cfgname), os.path.dirname(new_backup)}
     try:
         backups = sorted(
-            path for path in glob.glob(os.path.join(directory, 'printer-*.cfg'))
-            if re.fullmatch(r'printer-[0-9]{8}_[0-9]{6}\.cfg',
-                            os.path.basename(path))
-            and os.path.isfile(path) and not os.path.islink(path))
+            (path for directory in directories
+             for path in glob.glob(os.path.join(directory, 'printer-*.cfg'))
+             if re.fullmatch(r'printer-[0-9]{8}_[0-9]{6}\.cfg',
+                             os.path.basename(path))
+             and os.path.isfile(path) and not os.path.islink(path)),
+            key=os.path.basename)
         if new_backup not in backups:
             return
         older = [path for path in backups if path != new_backup]
         for path in older[:max(0, len(backups) - backup_count)]:
-            os.unlink(path)
+            try:
+                os.unlink(path)
+            except OSError:
+                logging.exception('Unable to remove old config backup %s',
+                                  path)
     except OSError:
         logging.exception('Unable to prune old printer config backups')
 
@@ -407,15 +429,19 @@ class ConfigAutoSave:
         if cfgname.endswith(".cfg"):
             backup_name = cfgname[:-4] + datestr + ".cfg"
             temp_name = cfgname[:-4] + "_autosave.cfg"
-        # Create new config file with temporary name and swap with main config
+        backup_dir = os.path.join(os.path.dirname(cfgname), 'backups')
+        if (not os.path.islink(backup_dir) and os.path.isdir(backup_dir)
+                and os.access(backup_dir, os.W_OK | os.X_OK)):
+            backup_name = os.path.join(backup_dir, os.path.basename(backup_name))
+        # Write the backup before atomically replacing the main config.
         logging.info("SAVE_CONFIG to '%s' (backup in '%s')",
                      cfgname, backup_name)
         try:
             f = open(temp_name, 'w')
             f.write(data)
             f.close()
-            os.rename(cfgname, backup_name)
-            os.rename(temp_name, cfgname)
+            save_config_backup(cfgname, backup_name)
+            os.replace(temp_name, cfgname)
         except:
             msg = "Unable to write config file during SAVE_CONFIG"
             logging.exception(msg)
