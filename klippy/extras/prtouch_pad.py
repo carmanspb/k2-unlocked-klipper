@@ -15,9 +15,9 @@ class Line(NamedTuple):
         return (self.left, (self.left + self.right) / 2., self.right)
 
 
-def plan(probe, sequence, limits):
+def plan(probe, clearance, limits):
     zone = probe._extended_zone
-    if zone is None or sequence is None or not probe.register_as_probe:
+    if zone is None:
         return None
     width, length = (2. * v for v in probe.home_xy)
     start, end = probe.scrub_x_start, probe.scrub_x_end
@@ -26,7 +26,7 @@ def plan(probe, sequence, limits):
     if not (0 < start < end < width
             and length < low <= y <= high <= zone.extended_y_max
             and limits[1][0] <= min(y, limits[1][1])
-            and limits[2][0] <= probe.z_position < sequence.clearance
+            and limits[2][0] <= probe.z_position < clearance
             <= limits[2][1] and probe.scrub_depth > 0.):
         return None
     # Use the same fraction of the strip on either side. Some corridors

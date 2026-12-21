@@ -186,6 +186,12 @@ class PadTests(unittest.TestCase):
         self.assertEqual(self.position, self.origin)
         self.assertNotIn('final', self.events)
 
+    def test_manual_scrub_works_without_k2_homing_sequence(self):
+        del self.printer.objects['k2_homing_sequence']
+        self.invoke('PRTOUCH_SCRUB')
+        self.assertEqual(len(self.contacts), 3)
+        self.assertEqual(len(self.strokes()), 4)
+
     def test_invalid_routes_never_probe_the_pad(self):
         for bound in ('corridor', 'extension', 'z'):
             with self.subTest(bound=bound):
