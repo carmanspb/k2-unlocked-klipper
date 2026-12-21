@@ -1549,10 +1549,14 @@ class PRTouchEndstopWrapper:
                 "and travel limits.")
             return
         self._check_pad_contact(gcmd, toolhead, max_temperature)
-        start = toolhead.get_position()[:2]
+        start_x, start_y, start_z = toolhead.get_position()[:3]
+        travel_z = max(clearance, start_z)
         gcmd.respond_info("Wiping the nozzle on the rear %s pad."
                           % (self.scrub_pad_side,))
         with self._probe_fan_scope():
+            self._zone_manual_move([None, None, travel_z], self.lift_speed)
+            self._zone_manual_move(
+                [line.left, line.y, None], self.home_travel_speed)
             self._zone_manual_move(
                 [None, None, clearance], self.lift_speed)
             heights = self._measure_scrub_height(
@@ -1563,9 +1567,9 @@ class PRTouchEndstopWrapper:
             self._scrub_round_trip(
                 toolhead, (line.left, line.y), (line.right, line.y),
                 *heights, self.scrub_depth)
+            self._zone_manual_move([None, None, travel_z], self.lift_speed)
             self._zone_manual_move(
-                [None, None, clearance], self.lift_speed)
-            self._zone_manual_move([*start, None], self.home_travel_speed)
+                [start_x, start_y, None], self.home_travel_speed)
             toolhead.wait_moves()
         gcmd.respond_info("Rear pad wipe complete.")
 

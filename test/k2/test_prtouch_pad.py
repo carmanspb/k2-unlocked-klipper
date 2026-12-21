@@ -51,6 +51,7 @@ class PadTests(unittest.TestCase):
         self.probe = p = fixture.wrapper
         self.printer = printer = fixture.printer
         self.events = []
+        self.moves = []
         self.position = [center - 4., center, 5., 0.]
         self.origin = list(self.position)
         self.tool = t = printer.objects['toolhead']
@@ -88,6 +89,7 @@ class PadTests(unittest.TestCase):
             if value is not None:
                 self.position[axis] = value
         x, y, z = self.position[:3]
+        self.moves.append((x, y, z))
         zone = self.probe._extended_zone
         self.assertGreaterEqual(z, -3)
         self.assertLessEqual(y, zone.extended_y_max)
@@ -191,6 +193,16 @@ class PadTests(unittest.TestCase):
         self.invoke('PRTOUCH_SCRUB')
         self.assertEqual(len(self.contacts), 3)
         self.assertEqual(len(self.strokes()), 4)
+
+    def test_manual_scrub_keeps_starting_height_until_reaching_pad(self):
+        self.position[2] = 100.
+        start = tuple(self.position[:3])
+        self.invoke('PRTOUCH_SCRUB')
+        first_descent = next(i for i, move in enumerate(self.moves)
+                             if move[2] < start[2])
+        self.assertEqual(self.moves[first_descent][:2], self.contacts[0])
+        self.assertEqual(self.moves[-2], (*self.contacts[0], start[2]))
+        self.assertEqual(self.moves[-1], start)
 
     def test_invalid_routes_never_probe_the_pad(self):
         for bound in ('corridor', 'extension', 'z'):
