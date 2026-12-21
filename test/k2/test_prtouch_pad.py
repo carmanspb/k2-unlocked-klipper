@@ -186,12 +186,45 @@ class PadTests(unittest.TestCase):
             self.assertEqual(self.events.count('final'), 1)
 
     def test_print_tilt_checks_pad_only_once(self):
+        for scan_reference in ('0', '1'):
+            self.build(175)
+            self.printer.objects['z_tilt'] = mock.Mock()
+            self.invoke(TILT='1', SCAN_REFERENCE=scan_reference)
+            self.assertLess(
+                self.events.index('Z_TILT_ADJUST_BASE SAMPLES=3'),
+                self.events.index('tap'))
+            self.assertEqual(self.taps, 42)
+            self.assertEqual(len(self.strokes()), 4)
+            self.assertEqual(self.events.count('final'), 1)
+            self.assertFalse(any(
+                isinstance(event, str) and event.startswith('Z_TILT_ADJUST ')
+                for event in self.events))
+
+    def test_tilt_failure_does_not_probe_pad_or_set_reference(self):
         self.printer.objects['z_tilt'] = mock.Mock()
-        self.invoke(TILT='1')
-        self.assertLess(self.events.index('Z_TILT_ADJUST_BASE SAMPLES=3'),
-                        self.events.index('tap'))
+
+        def fail_tilt(line):
+            if line.startswith('Z_TILT_ADJUST_BASE '):
+                raise CommandError('tilt failed')
+            self.run_script(line)
+
+        self.printer.gcode.run_script_from_command.side_effect = fail_tilt
+        with self.assertRaisesRegex(CommandError, 'tilt failed'):
+            self.invoke('PREPARE_Z', TILT='1')
+        self.assertFalse(self.taps)
+        self.assertNotIn('final', self.events)
+        self.assertEqual(self.events[-1], 'M104 S140')
+
+    def test_explicit_no_tilt_skips_pad_unless_scan_requested(self):
+        self.printer.objects['z_tilt'] = mock.Mock()
+        self.invoke('PREPARE_Z', TILT='0')
+        self.assertFalse(self.taps)
+        self.events.clear()
+        self.invoke('PREPARE_Z', TILT='0', SCAN_REFERENCE='1')
+        self.assertFalse(any(
+            isinstance(event, str) and event.startswith('Z_TILT_ADJUST_BASE ')
+            for event in self.events))
         self.assertEqual(self.taps, 42)
-        self.assertEqual(len(self.strokes()), 4)
         self.assertEqual(self.events.count('final'), 1)
 
     def test_disabled_auto_scrub_skips_standalone_tilt(self):
