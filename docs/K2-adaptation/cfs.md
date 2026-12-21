@@ -85,8 +85,17 @@ path uses `purge_same`, `purge_color`, or `purge_unknown` according to the
 persisted `hotend_filament` identity and the target slot profile. A valid
 slicer flush matrix or explicit `CFS_SELECT_TOOL FLUSH_VOLUME` takes precedence
 for a print transition; both specify volume in mm³. `flush_multiplier` scales
-the selected chute purge. `LOAD_FILAMENT SLOT=... PURGE=<mm>` overrides the
+the selected chute purge. G-code metadata normalizes Creality Print's raw
+matrix with the file's slicer multiplier. OrcaSlicer exports the matrix with its
+multiplier already applied. `LOAD_FILAMENT SLOT=... PURGE=<mm>` overrides the
 chute length for a manual load.
+
+When an OrcaSlicer or Creality Print file enables tower purging, the change
+engine checks the generated purge moves around each mapped tool change.
+A transition with its own tower purge skips the additional chute flush.
+The chute policy still applies at print start and when the file has no tower
+purge for the transition. Hotend feeding and priming follow the usual CFS
+routine.
 
 An external spool can be changed by hand while Klipper is stopped. After a
 restart its identity is unconfirmed, so its first print uses `purge_unknown`.
@@ -100,6 +109,24 @@ conflict and reject operations. Successful final state is required before
 committing the active slot or clearing a recovery checkpoint. A cutter that
 fails to return to standby after its bounded retries fails the operation; a
 failed Z return is also propagated.
+
+## Slicer compatibility
+
+The CFS uses standard `T0`, `T1` and subsequent tool commands. The print's
+tool-to-slot map determines which spool each command selects. OrcaSlicer's
+generic Moonraker agent reads the K2-compatible `T1`–`T4` tray fields in
+`/printer/objects/query?box` for inventory. Pick the physical slots in the
+printer's print dialog when starting an uploaded file through Moonraker.
+
+K2 Unlocked handles the unload, load and chute purge when the file
+selects a tool. Set the slicer to use numbered `T` commands. The default
+purge routine uses the file's flush matrix where available.
+
+Creality Print's stock custom multicolor path interleaves `M8200` with
+motion, cutting, retraction and extrusion. Use a profile with standard
+`T` commands for K2 Unlocked. When `M8200` appears in the metadata samples
+or executes without a locally configured handler, Klipper reports that
+the file must be resliced.
 
 ## Upstream lifecycle adaptations
 

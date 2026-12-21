@@ -1,6 +1,8 @@
 # Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -11,6 +13,7 @@ from extras.box_change import BoxChangeEngine, ChangeRequest, FILAMENT_AREA
 class PurgePolicyTest(unittest.TestCase):
     def setUp(self):
         self.engine = BoxChangeEngine.__new__(BoxChangeEngine)
+        self.engine.flush_multiplier = 1.
         self.engine.purge_loaded = 20.
         self.engine.purge_same = 25.
         self.engine.purge_color = 70.
@@ -56,6 +59,64 @@ class PurgePolicyTest(unittest.TestCase):
         self.engine.matrix = [[0., 120.], [100., 0.]]
         self.engine._parsed_is_current = lambda: True
         self.assertAlmostEqual(self.length(0, 1), 120. / FILAMENT_AREA)
+
+    def test_plain_sd_tool_change_detects_tower_purge_in_its_own_block(self):
+        engine = self.engine
+        engine.active_tool = 0
+        engine.purge_in_prime_tower = True
+        engine._parsed_is_current = lambda: True
+        engine._print_needs_prime = lambda: False
+        start = "; CP TOOLCHANGE START\n; WIPE_TOWER_START\n"
+        end = "; WIPE_TOWER_END\n; CP TOOLCHANGE END\n"
+        moves = "; CP TOOLCHANGE WIPE\nG1 X42 Y15 E0.34\n"
+        command = mock.Mock()
+        command.get_commandline.return_value = "T1"
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "print.gcode"
+            sd = SimpleNamespace(
+                current_file=SimpleNamespace(name=path), dispatch_line="T1",
+                file_position=len(start), is_cmd_from_sd=lambda: True,
+            )
+            engine.printer = SimpleNamespace(lookup_object=lambda name: sd)
+            for code, expected in (
+                (start + "T1\n" + moves + end, True),
+                (start + "T1\n" + end, False),
+                (start + "T1\n; CP TOOLCHANGE WIPE\nG1 X42 E-0.3\n" + end,
+                 False),
+                (start + "T1\nT0\n" + moves + end, False),
+                (start + "T1\n" + end + start + moves + end, False),
+            ):
+                with self.subTest(code=code):
+                    path.write_text(code)
+                    self.assertEqual(
+                        engine._file_tool_change_purges_in_tower(command, 1),
+                        expected,
+                    )
+            path.write_text(start + "T1\n" + moves + end)
+            engine._print_needs_prime = lambda: True
+            self.assertFalse(
+                engine._file_tool_change_purges_in_tower(command, 1)
+            )
+            engine._print_needs_prime = lambda: False
+            sd.is_cmd_from_sd = lambda: False
+            self.assertFalse(
+                engine._file_tool_change_purges_in_tower(command, 1)
+            )
+
+    def test_tower_purge_keeps_chute_fallback_and_explicit_volume(self):
+        engine = self.engine
+        self.previous = {'slot': 0, 'material': 'PLA', 'color': 'RED'}
+        request = ChangeRequest(1, 0, True, True, source_tool=0, target_tool=1)
+        self.assertEqual(engine._chute_purge_plan(0, 1, True, request)[0], 70.)
+        request.purge_in_prime_tower = True
+        self.assertFalse(engine._will_purge(request, 0, 1))
+        request.source_tool = None
+        self.assertEqual(engine._chute_purge_plan(0, 1, True, request)[0], 70.)
+        request.source_tool = 0
+        request.chute_flush_volume = 30.
+        engine.flush_multiplier = 1.25
+        length, _ = engine._chute_purge_plan(0, 1, True, request)
+        self.assertAlmostEqual(length * FILAMENT_AREA, 37.5)
 
     def test_external_spool_is_unconfirmed_after_restart(self):
         self.previous = {'slot': 3, 'material': 'PLA', 'color': 'RED'}

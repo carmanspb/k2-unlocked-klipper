@@ -33,7 +33,7 @@ from extras.box_change import (
     UNLOAD_ESTIMATE_RATE,
     BoxChangeEngine,
 )
-from extras.box_gcode import read_metadata
+from extras.box_gcode import STOCK_CFS_ERROR, read_metadata
 from extras.box_api import CFSAPI
 from extras.filament_catalog import FilamentCatalog
 from extras.motion_limits import saved_motion, set_service_motion
@@ -818,6 +818,14 @@ class Box:
         self.finish_unload_job = None
         self.finish_unload_ready = False
         self._register_commands()
+        self.has_stock_cfs_macro = any(
+            section.get_name().upper() == "GCODE_MACRO M8200"
+            for section in config.get_prefix_sections("gcode_macro "))
+        if not self.has_stock_cfs_macro:
+            self.gcode.register_command(
+                "M8200", self.cmd_unsupported_stock_cfs,
+                desc="Report unsupported stock Creality CFS choreography",
+            )
         self.printer.register_event_handler(
             "serial_485:ready", self._serial_ready
         )
@@ -1335,6 +1343,8 @@ class Box:
         """
         try:
             status = self._status(eventtime)
+            inventory = (self._slicer_inventory(status)
+                         if status["data_ready"] else {})
         except Exception as exc:
             # Served several times a second: log once until it recovers.
             self._log_contained("status", exc, repeat=False)
@@ -1343,7 +1353,36 @@ class Box:
             return self._empty_status()
         self._clear_contained("status")
         self.last_status = status
-        return status
+        return {**status, **inventory}
+
+    @staticmethod
+    def _slicer_inventory(status):
+        # Orca's generic Moonraker agent reads the stock K2 projection.
+        # Native clients still receive the full boxes and slots above.
+        slots = {slot["index"]: slot for slot in status["slots"]}
+        inventory = {}
+        materials = {}
+        for unit in status["boxes"]:
+            address = unit["address"]
+            if not unit["online"] or not 1 <= address <= 4:
+                continue
+            types, colors = [], []
+            for local, index in enumerate(unit["slots"]):
+                slot = slots[index]
+                material = slot["material"] if slot["present"] else ""
+                color = slot["color"].lstrip("#")[-6:] if material else ""
+                types.append(material)
+                colors.append(color)
+                if material:
+                    group = materials.setdefault(
+                        material, [material, color, [], material])
+                    group[2].append("T%d%s" % (address, "ABCD"[local]))
+            inventory["T%d" % address] = {
+                "state": "connect", "material_type": types,
+                "color_value": colors,
+            }
+        inventory["same_material"] = list(materials.values())
+        return inventory
 
     def _empty_status(self):
         """Every field clients read unconditionally, nothing to show.
@@ -1962,6 +2001,8 @@ class Box:
             metadata = read_metadata(path)
         except OSError as exc:
             raise gcmd.error("[CFS]: Unable to inspect print: %s" % exc)
+        if metadata["stock_cfs_commands"] and not self.has_stock_cfs_macro:
+            raise gcmd.error(STOCK_CFS_ERROR)
         self.print_info = {"filename": filename, "tools": metadata["tools"]}
         return self.print_info
 
@@ -2227,6 +2268,9 @@ class Box:
         if volume is not None and not math.isfinite(volume):
             raise gcmd.error("Chute flush volume must be finite")
         self.change_engine.select_tool(gcmd, tool, chute_flush_volume=volume)
+
+    def cmd_unsupported_stock_cfs(self, gcmd):
+        raise gcmd.error(STOCK_CFS_ERROR)
 
     def cmd_cfs_purge_at_chute(self, gcmd):
         length = gcmd.get_float(
@@ -3754,6 +3798,7 @@ class Box:
         synchronous=False,
         skip_retract_wipe=False,
         release_extruder=False,
+        after_pause=None,
     ):
         if synchronous:
             if not self.pause_resume.is_paused:
@@ -3763,6 +3808,8 @@ class Box:
                     else "PAUSE"
                 )
                 self.gcode.run_script_from_command(command)
+            if self.pause_resume.is_paused and after_pause is not None:
+                after_pause()
             return self.pause_resume.is_paused
         if self.pause_resume.is_paused or self.pause_resume.pause_command_sent:
             return False
@@ -3775,9 +3822,12 @@ class Box:
                 "PAUSE SKIP_RETRACT_WIPE=1\n"
                 "SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0"
             )
-        self.reactor.register_async_callback(
-            lambda _eventtime: self.gcode.run_script(script)
-        )
+        def pause_and_notify(_eventtime):
+            self.gcode.run_script(script)
+            if after_pause is not None:
+                after_pause()
+
+        self.reactor.register_async_callback(pause_and_notify)
         return True
 
     def _clear_runout_state(self):
