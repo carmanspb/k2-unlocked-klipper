@@ -7,6 +7,10 @@ import logging
 import gcode
 
 
+DEFAULT_CLEARANCE = 5.
+DEFAULT_PROBE_MAX_TEMPERATURE = 150.
+
+
 def require_z_homing_allowed(printer, gcmd):
     pause = printer.lookup_object("pause_resume", None)
     if pause is not None and pause.is_paused:
@@ -23,7 +27,8 @@ class K2Homing:
         if config.getsection("printer").get("kinematics") != "corexy":
             raise config.error(
                 "[k2_homing_sequence] requires CoreXY kinematics")
-        self.clearance = config.getfloat("clearance", 5., above=0.)
+        self.clearance = config.getfloat(
+            "clearance", DEFAULT_CLEARANCE, above=0.)
         self.xy_backoff = config.getfloat("xy_backoff", 10., above=0.)
         self.xy_service_speed = config.getfloat(
             "xy_service_speed", 60., above=0.)
@@ -31,7 +36,7 @@ class K2Homing:
         self.xy_backoff_accel = config.getfloat(
             "xy_backoff_accel", 500., above=0.)
         self.probe_max_temperature = config.getfloat(
-            "probe_max_temperature", 150., above=0.)
+            "probe_max_temperature", DEFAULT_PROBE_MAX_TEMPERATURE, above=0.)
         self.reactor = self.printer.get_reactor()
         self.homing = self.printer.load_object(config, "homing")
         self.printer.load_object(config, "print_watch")

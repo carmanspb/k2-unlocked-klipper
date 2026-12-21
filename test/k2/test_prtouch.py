@@ -207,20 +207,18 @@ class PRTouchTests(unittest.TestCase):
         self.assertEqual(fan.fan_speed, 1.0)
         self.assertIsNone(wrapper._saved_heatbreak_fan)
 
-    def test_scrub_keeps_fan_slow_until_command_finishes(self):
+    def test_probe_fan_scope_keeps_fan_slow_across_contacts(self):
         wrapper = self.wrapper
         fan = self.printer.objects['heater_fan heatbreak_fan'] = mock.Mock(
             fan_speed=1.0, last_speed=1.0)
         wrapper.reactor.pause = mock.Mock()
 
-        def scrub(gcmd):
+        with wrapper._probe_fan_scope():
             wrapper._prepare_heatbreak_fan()
             wrapper.multi_probe_end()
             wrapper._prepare_heatbreak_fan()
             self.assertEqual(fan.fan_speed, 0.6)
 
-        wrapper._cmd_PRTOUCH_SCRUB = mock.Mock(side_effect=scrub)
-        wrapper.cmd_PRTOUCH_SCRUB(mock.Mock())
         wrapper.reactor.pause.assert_called_once()
         self.assertEqual(fan.fan_speed, 1.0)
 
