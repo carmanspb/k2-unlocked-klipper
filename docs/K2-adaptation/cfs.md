@@ -101,6 +101,28 @@ committing the active slot or clearing a recovery checkpoint. A cutter that
 fails to return to standby after its bounded retries fails the operation; a
 failed Z return is also propagated.
 
+## Slicer compatibility
+
+The CFS uses standard `T0`, `T1` and subsequent tool commands. The print's
+tool-to-slot map determines which spool each command selects. OrcaSlicer's
+generic Moonraker agent reads the K2-compatible `T1`–`T4` tray fields in
+`/printer/objects/query?box` for inventory. Pick the physical slots in the
+printer's print dialog when starting an uploaded file through Moonraker.
+
+Files sliced with a K2 OpenKlipper preset can set
+`SET_GCODE_VARIABLE MACRO=_CFS_TC VARIABLE=next_purge VALUE=<length>`.
+The value is millimetres of filament. It applies to the next file tool
+selection and uses the existing chute purge path. Explicit zero keeps the
+normal load/prime logic. Klipper clears the pending request when the job
+ends or is replaced. An explicitly configured `_CFS_TC` macro keeps
+ownership of its own variables.
+
+Creality Print's stock custom multicolor path interleaves `M8200` with
+motion, cutting, retraction and extrusion. Use a profile with standard
+`T` commands for K2 Unlocked. When `M8200` appears in the metadata samples
+or executes without a locally configured handler, Klipper reports that
+the file must be resliced.
+
 ## Upstream lifecycle adaptations
 
 The upstream filament sensor emits insert/runout events after its existing

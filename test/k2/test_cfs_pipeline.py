@@ -5,14 +5,15 @@ from contextlib import nullcontext
 from pathlib import Path
 import struct
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'klippy'))
-from extras import box, box_protocol as protocol
+from extras import box, box_gcode, box_protocol as protocol
 from extras.serial_485 import build_485_frame
-from gcode import Coord
+from gcode import CommandError, Coord, GCodeCommand
 import test_cfs_lifecycle as lifecycle
 
 
@@ -506,6 +507,73 @@ class CFSPipelineTests(unittest.TestCase):
         request.target = 3
         engine._commit_print_tool(request)
         self.assertEqual(engine.tool_map, {0: 2, 1: 1})
+
+    def test_openklipper_hint_applies_once_to_the_mapped_file_tool(self):
+        engine = self.box.change_engine
+        sd = self.printer.objects['virtual_sdcard']
+        engine.mapping_filename = 'synthetic.gcode'
+        engine.tool_map = {1: 3, 2: 0}
+        engine.change = mock.Mock(return_value=True)
+
+        def command(name, **params):
+            return GCodeCommand(self.printer.gcode, name, name, params, False)
+
+        setter = next(call.args[3] for call in
+                      self.printer.gcode.register_mux_command.call_args_list
+                      if call.args[:3] == (
+                          'SET_GCODE_VARIABLE', 'MACRO', '_CFS_TC'))
+        hint = command('SET_GCODE_VARIABLE', MACRO='_CFS_TC',
+                       VARIABLE='next_purge', VALUE='21.9517')
+        with self.assertRaisesRegex(CommandError, 'print files only'):
+            setter(hint)
+        sd.is_cmd_from_sd = lambda: True
+        setter(hint)
+        t2 = command('T2')
+        engine.select_tool(t2, 2)
+        engine.change.assert_called_once_with(
+            t2, 0, True, logical_tool=2,
+            chute_flush_volume=21.9517 * box.FILAMENT_AREA)
+        engine.select_tool(t2, 2)
+        self.assertIsNone(
+            engine.change.call_args.kwargs['chute_flush_volume'])
+        setter(command('SET_GCODE_VARIABLE', VARIABLE='next_purge', VALUE='0'))
+        engine.select_tool(command('T1'), 1)
+        self.assertEqual(
+            engine.change.call_args.kwargs['chute_flush_volume'], 0.)
+        setter(hint)
+        engine.reset_print_mapping()
+        self.assertIsNone(engine.openklipper_purge_volume)
+
+    def test_stock_m8200_prefers_an_early_profile_error(self):
+        engine = self.box.change_engine
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'stock.gcode'
+            path.write_text('; M8200 P S0\nSTART_PRINT\nT0\n')
+            self.assertFalse(box_gcode.read_metadata(path)['stock_cfs_commands'])
+            path.write_text('START_PRINT\nM8200 P S0\nT0\n')
+            sd = self.printer.objects['virtual_sdcard']
+            sd.get_status = lambda now: {'file_path': str(path)}
+            command = GCodeCommand(self.printer.gcode, 'CFS_READ_PRINT_SETTINGS',
+                                   'CFS_READ_PRINT_SETTINGS', {}, False)
+            with self.assertRaisesRegex(CommandError, 'stock Creality M8200'):
+                engine.parse_flush_volumes(command)
+
+    def test_slicer_inventory_uses_physical_slot_order_and_skips_empty(self):
+        projection = self.box._slicer_inventory({
+            'boxes': [{'address': 2, 'online': True, 'slots': [4, 5, 6, 7]}],
+            'slots': [
+                {'index': index, 'material': 'PLA Matte', 'color': '#0012AB',
+                 'present': index == 6}
+                for index in range(4, 8)
+            ],
+        })
+        self.assertEqual(projection['T2'], {
+            'state': 'connect', 'material_type': ['', '', 'PLA Matte', ''],
+            'color_value': ['', '', '0012AB', ''],
+        })
+        self.assertEqual(
+            projection['same_material'],
+            [['PLA Matte', '0012AB', ['T2C'], 'PLA Matte']])
 
     def test_external_color_change_resumes_at_incoming_temperature(self):
         from extras.box_change import ChangeRequest, PauseThermalState

@@ -12,6 +12,14 @@ import os
 import re
 
 
+STOCK_CFS_ERROR = (
+    "[CFS]: This file uses stock Creality M8200 tool changes. "
+    "Reslice with a profile that uses T commands for filament changes."
+)
+_STOCK_CFS = re.compile(rb"^[ \t]*(?:N\d+[ \t]*)?M8200(?=[ \tA-Z;*\r\n]|$)",
+                        re.IGNORECASE | re.MULTILINE)
+
+
 def read_metadata(path):
     limit = 1024 * 1024
     with open(path, "rb") as stream:
@@ -22,6 +30,7 @@ def read_metadata(path):
     if offset:
         # Ignore a partial line at the beginning of the read.
         footer = footer.partition(b"\n")[2]
+    sampled = header + b"\n" + footer
     fields = dict(
         re.findall(
             r"^;[ \t]*(filament used"
@@ -29,7 +38,7 @@ def read_metadata(path):
             r"flush_volumes_matrix|nozzle_temperature|"
             r"nozzle_temperature_initial_layer|filament_max_volumetric_speed)"
             r"[ \t]*=[ \t]*([^\r\n]*)",
-            (header + b"\n" + footer).decode("utf-8", errors="replace"),
+            sampled.decode("utf-8", errors="replace"),
             re.M,
         )
     )
@@ -78,6 +87,7 @@ def read_metadata(path):
         else None
     )
     return {
+        "stock_cfs_commands": _STOCK_CFS.search(sampled) is not None,
         "tools": tools,
         "matrix": matrix,
         "temp_print": numbers("nozzle_temperature"),
