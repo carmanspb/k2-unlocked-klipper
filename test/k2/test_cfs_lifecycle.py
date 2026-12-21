@@ -120,6 +120,36 @@ class CFSLifecycleTests(unittest.TestCase):
                 else:
                     read.assert_not_called()
 
+    def test_rfid_percentage_survives_startup_without_scanning(self):
+        driver = mock.Mock()
+        self.box.drivers = {1: driver}
+        self.box.box_ids[1] = bytes(range(1, 13))
+        self.box.rfid_presence[1] = 1
+        driver.set_rfid_insert_reading.return_value = SimpleNamespace(status=0)
+        driver.query_slot_mask.return_value = SimpleNamespace(status=0, value=1)
+        driver.force_rfid_read.return_value = SimpleNamespace(status=0)
+        driver.query_rfid_records.return_value = SimpleNamespace(
+            status=0, records={"A": "X" * 40},
+            fields={"A": {"mat_id": "101001"}})
+        driver.query_rfid_remaining.return_value = SimpleNamespace(
+            status=0, values={"A": 0})
+        with mock.patch.object(self.box, "_apply_rfid_record",
+                               return_value=True):
+            self.box._force_rfid_results(1, driver, 1, "API refresh")
+
+        def restart():
+            driver.reset_mock()
+            self.box.store = box.BoxStore(self.box.store.path)
+            self.box._initialize_rfid()
+            driver.force_rfid_read.assert_not_called()
+            driver.query_rfid_records.assert_not_called()
+            return self.box._slot_status(0, self.box.snapshot)["rfid_percent"]
+
+        self.assertEqual(restart(), 0)
+        self.box._reconcile_presence(1, 0)
+        self.box._reconcile_presence(1, 1)
+        self.assertIsNone(restart())
+
     def test_cached_percentage_cannot_identify_replacement_spool(self):
         driver = mock.Mock()
         self.box.drivers = {1: driver}
