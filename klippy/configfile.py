@@ -10,10 +10,10 @@ error = configparser.Error
 
 def save_config_backup(cfgname, backup_name):
     # Publish a complete copy before replacing the live config.
+    directory = os.path.dirname(backup_name) or '.'
     temp_name = None
     try:
-        with tempfile.NamedTemporaryFile(
-                dir=os.path.dirname(backup_name) or '.', delete=False) as backup:
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as backup:
             temp_name = backup.name
             with open(cfgname, 'rb') as source:
                 shutil.copyfileobj(source, backup)
@@ -432,7 +432,8 @@ class ConfigAutoSave:
         backup_dir = os.path.join(os.path.dirname(cfgname), 'backups')
         if (not os.path.islink(backup_dir) and os.path.isdir(backup_dir)
                 and os.access(backup_dir, os.W_OK | os.X_OK)):
-            backup_name = os.path.join(backup_dir, os.path.basename(backup_name))
+            backup_name = os.path.join(backup_dir,
+                                       os.path.basename(backup_name))
         # Write the backup before atomically replacing the main config.
         logging.info("SAVE_CONFIG to '%s' (backup in '%s')",
                      cfgname, backup_name)

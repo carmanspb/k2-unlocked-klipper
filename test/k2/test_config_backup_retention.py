@@ -113,7 +113,8 @@ class ConfigBackupRetentionTest(unittest.TestCase):
             self.assertFalse(legacy.exists())
             self.assertEqual(older.read_text(), 'previous')
             current_backup = backups / 'printer-20261203_120000.cfg'
-            self.assertEqual(current_backup.read_text(), '[box]\ncut_pos_x: -5\n')
+            self.assertEqual(current_backup.read_text(),
+                             '[box]\ncut_pos_x: -5\n')
             self.assertEqual(archive.read_text(), 'archive')
             self.assertEqual(moonraker.read_text(), 'moonraker')
             self.assertIn('cut_pos_x = -6.0000', config.read_text())
