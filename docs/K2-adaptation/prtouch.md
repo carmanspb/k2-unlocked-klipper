@@ -96,11 +96,22 @@ calibration, printer identity and measured values are not supplied by the port.
 ## Automatic rear cleaning before precise Z
 
 The Plus and Pro profiles set `auto_scrub: True` in `[prtouch]`. The option
-defaults to false when omitted. `PREPARE_PRINT_Z` runs detection after chute cleaning,
-warmup and any tilt adjustment. Standalone `Z_TILT_ADJUST` also runs
-pad detection after tilt correction and before the final precise Z reference.
-Cartographer passes `SCAN_REFERENCE=1` to `PREPARE_Z` for standalone scans
-or to `HOME_Z_PRECISE CURRENT_XY=1 CLEAN=1` for commissioning. Prepared
+defaults to false when omitted. Print startup and standalone
+`Z_TILT_ADJUST` enter the same driver sequence through `PREPARE_PRINT_Z`
+and `PREPARE_Z TILT=1`, respectively. The driver resolves whether tilt
+and pad inspection are needed before running the shared sequence:
+
+1. Prepare the nozzle at the chute and finish any bed warmup.
+2. Run native `Z_TILT_ADJUST_BASE` if tilt is requested. It does not
+   invoke the public macro or repeat preparation.
+3. Detect and scrub the rear pad once if requested and enabled.
+4. Run `HOME_Z_PRECISE CLEAN=0` to establish the final Z reference without
+   repeating nozzle preparation.
+
+Print startup, tilt preparation and standalone Cartographer scans request
+pad inspection. Cartographer passes `SCAN_REFERENCE=1` to `PREPARE_Z` for
+standalone scans or to `HOME_Z_PRECISE CURRENT_XY=1 CLEAN=1` for direct
+commissioning. A plain `PREPARE_Z TILT=0` without a scan request, prepared
 scans and ordinary G28 skip detection.
 
 `prtouch_pad.plan` mirrors the configured strip about the bed center and
