@@ -94,10 +94,14 @@ class PurgePolicyTest(unittest.TestCase):
                     )
             path.write_text(start + "T1\n" + moves + end)
             engine._print_needs_prime = lambda: True
-            self.assertFalse(engine._file_tool_change_purges_in_tower(command, 1))
+            self.assertFalse(
+                engine._file_tool_change_purges_in_tower(command, 1)
+            )
             engine._print_needs_prime = lambda: False
             sd.is_cmd_from_sd = lambda: False
-            self.assertFalse(engine._file_tool_change_purges_in_tower(command, 1))
+            self.assertFalse(
+                engine._file_tool_change_purges_in_tower(command, 1)
+            )
 
     def test_tower_purge_keeps_chute_fallback_and_explicit_volume(self):
         engine = self.engine

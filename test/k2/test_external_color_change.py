@@ -71,7 +71,9 @@ class ExternalColorChangeTest(unittest.TestCase):
             mock.call("// action:prompt_text Remove the old filament, insert "
                       "the new filament, then resume."),
             mock.call("// action:prompt_button Resume print|RESUME|primary"),
-            mock.call("// action:prompt_button Cancel print|CANCEL_PRINT|error"),
+            mock.call(
+                "// action:prompt_button Cancel print|CANCEL_PRINT|error"
+            ),
             mock.call("// action:prompt_show"),
         ])
         engine.reset_print_mapping = mock.Mock()

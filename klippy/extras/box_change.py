@@ -456,7 +456,9 @@ class BoxChangeEngine:
                 sd.current_file.name, sd.file_position, tool
             )
         except OSError:
-            logging.warning("CFS could not read the purge tower moves", exc_info=True)
+            logging.warning(
+                "CFS could not read the purge tower moves", exc_info=True
+            )
             return False
 
     def select_slot(self, gcmd, slot, flush=True, chute_flush_volume=None):
