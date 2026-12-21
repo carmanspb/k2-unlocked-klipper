@@ -170,6 +170,38 @@ class PadTests(unittest.TestCase):
                         self.events.index('tap'))
         self.assertEqual(len(self.strokes()), 4)
 
+    def test_standalone_tilt_checks_pad_before_final_reference(self):
+        for drops in ([.1, 0.], [0., .1], [0., 0.]):
+            self.build(175)
+            self.drops = drops
+            self.printer.objects['z_tilt'] = mock.Mock()
+            self.invoke('PREPARE_Z', TILT='1', SAMPLES='4')
+            tilt = self.events.index('Z_TILT_ADJUST_BASE SAMPLES=4')
+            first = self.events.index('tap')
+            final = self.events.index('HOME_Z_PRECISE CLEAN=0')
+            self.assertLess(tilt, first)
+            self.assertLess(first, final)
+            self.assertEqual(self.taps, 42 if any(drops) else 36)
+            self.assertEqual(len(self.strokes()), 4 if any(drops) else 0)
+            self.assertEqual(self.events.count('final'), 1)
+
+    def test_print_tilt_checks_pad_only_once(self):
+        self.printer.objects['z_tilt'] = mock.Mock()
+        self.invoke(TILT='1')
+        self.assertLess(self.events.index('Z_TILT_ADJUST_BASE SAMPLES=3'),
+                        self.events.index('tap'))
+        self.assertEqual(self.taps, 42)
+        self.assertEqual(len(self.strokes()), 4)
+        self.assertEqual(self.events.count('final'), 1)
+
+    def test_disabled_auto_scrub_skips_standalone_tilt(self):
+        self.printer.objects['z_tilt'] = mock.Mock()
+        self.probe.auto_scrub = False
+        self.invoke('PREPARE_Z', TILT='1')
+        self.assertIn('Z_TILT_ADJUST_BASE SAMPLES=3', self.events)
+        self.assertIn('final', self.events)
+        self.assertFalse(self.taps)
+
     def test_other_entries_and_missing_route(self):
         self.invoke('PREPARE_Z')
         self.invoke('HOME_Z_PRECISE', CURRENT_XY='1')
