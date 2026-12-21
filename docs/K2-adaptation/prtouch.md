@@ -97,10 +97,11 @@ calibration, printer identity and measured values are not supplied by the port.
 
 The Plus and Pro profiles set `auto_scrub: True` in `[prtouch]`. The option
 defaults to false when omitted. `PREPARE_PRINT_Z` runs detection after chute cleaning,
-warmup and any tilt adjustment. Cartographer passes `SCAN_REFERENCE=1`
-to `PREPARE_Z` for standalone scans or to `HOME_Z_PRECISE CURRENT_XY=1
-CLEAN=1` for commissioning. Prepared scans, ordinary G28 and standalone
-tilt skip detection.
+warmup and any tilt adjustment. Standalone `Z_TILT_ADJUST` also runs
+pad detection after tilt correction and before the final precise Z reference.
+Cartographer passes `SCAN_REFERENCE=1` to `PREPARE_Z` for standalone scans
+or to `HOME_Z_PRECISE CURRENT_XY=1 CLEAN=1` for commissioning. Prepared
+scans and ordinary G28 skip detection.
 
 `prtouch_pad.plan` mirrors the configured strip about the bed center and
 keeps each stroke inside its exclusive footprint and the service corridor.
