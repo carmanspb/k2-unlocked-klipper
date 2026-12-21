@@ -146,6 +146,21 @@ class ServiceMotionTests(unittest.TestCase):
                 pass
         self.assertIn('restore service motion', self.printer.shutdown)
 
+    def test_clean_motion_sets_and_restores_acceleration(self):
+        from extras.box import Box
+
+        box = Box.__new__(Box)
+        box.printer = self.printer
+        box.gcode = self.printer.gcode
+        run = box.gcode.run_script_from_command
+        run.side_effect = None
+
+        with box._clean_motion('test_clean'):
+            self.assertIn('ACCEL=5000', run.call_args.args[0].split())
+
+        restore_limits = run.call_args_list[-2].args[0]
+        self.assertIn('ACCEL=3000', restore_limits.split())
+
     def test_restore_failure_preserves_original_operation_error(self):
         with self.assertRaisesRegex(ValueError, 'original operation error'):
             with saved_motion(self.printer, self.printer.gcode, 'test_service'):
