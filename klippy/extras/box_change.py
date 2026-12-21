@@ -355,7 +355,6 @@ class BoxChangeEngine:
 
     def reset_print_mapping(self):
         self.purge_retract_pending = False
-        self.openklipper_purge_volume = None
         self.tool_map = {}
         self.mapping_filename = None
         self.active_tool = None
@@ -411,25 +410,8 @@ class BoxChangeEngine:
         self.box._install_print_map(mapping, state["filename"], "restored")
         self.active_tool, self.active_slot = tool, slot
 
-    def set_openklipper_purge(self, gcmd):
-        if gcmd.get("VARIABLE") != "next_purge":
-            raise gcmd.error("_CFS_TC only accepts the next_purge variable")
-        # The OpenKlipper tool-change command bounds this input at 360 mm.
-        length = gcmd.get_float("VALUE", minval=0., maxval=360.)
-        volume = length * FILAMENT_AREA
-        if not math.isfinite(volume):
-            raise gcmd.error("CFS purge length must be finite")
-        if not self._is_print_file_command():
-            raise gcmd.error("_CFS_TC next_purge applies to print files only")
-        self.openklipper_purge_volume = volume
-
     def select_tool(self, gcmd, tool, chute_flush_volume=None):
         flush = bool(gcmd.get_int("FLUSH", 1))
-        if (self.openklipper_purge_volume is not None
-                and self._is_print_file_command()):
-            if chute_flush_volume is None:
-                chute_flush_volume = self.openklipper_purge_volume
-            self.openklipper_purge_volume = None
         if self.mapping_filename is None:
             return self.change(
                 gcmd, tool, flush, chute_flush_volume=chute_flush_volume

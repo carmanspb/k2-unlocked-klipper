@@ -109,13 +109,9 @@ generic Moonraker agent reads the K2-compatible `T1`–`T4` tray fields in
 `/printer/objects/query?box` for inventory. Pick the physical slots in the
 printer's print dialog when starting an uploaded file through Moonraker.
 
-Files sliced with a K2 OpenKlipper preset can set
-`SET_GCODE_VARIABLE MACRO=_CFS_TC VARIABLE=next_purge VALUE=<length>`.
-The value is millimetres of filament. It applies to the next file tool
-selection and uses the existing chute purge path. Explicit zero keeps the
-normal load/prime logic. Klipper clears the pending request when the job
-ends or is replaced. An explicitly configured `_CFS_TC` macro keeps
-ownership of its own variables.
+K2 Unlocked handles the unload, load and chute purge when the file
+selects a tool. Set the slicer to use numbered `T` commands. The default
+purge routine uses the file's flush matrix where available.
 
 Creality Print's stock custom multicolor path interleaves `M8200` with
 motion, cutting, retraction and extrusion. Use a profile with standard

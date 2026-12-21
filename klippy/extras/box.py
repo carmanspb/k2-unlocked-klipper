@@ -804,12 +804,6 @@ class Box:
                 "M8200", self.cmd_unsupported_stock_cfs,
                 desc="Report unsupported stock Creality CFS choreography",
             )
-        if not config.has_section("gcode_macro _CFS_TC"):
-            self.gcode.register_mux_command(
-                "SET_GCODE_VARIABLE", "MACRO", "_CFS_TC",
-                self.change_engine.set_openklipper_purge,
-                desc="Set the value of a G-Code macro variable",
-            )
         self.printer.register_event_handler(
             "serial_485:ready", self._serial_ready
         )
