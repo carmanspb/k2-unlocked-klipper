@@ -16,11 +16,11 @@ Use a separate section to set the number of timestamped
 backup_count: 2
 ```
 
-The default is `2`; the minimum is `1`.
-Klipper prunes older backups after each successful `SAVE_CONFIG`, including
-`SAVE_CONFIG RESTART=0`. It leaves the active `printer.cfg`, unrelated config
-files and symlinks untouched. Existing backups are pruned on the next save;
-starting Klipper alone does not remove them.
+The default is `2` and the minimum is `1`. On images that provide a writable
+`config/backups/` directory, Klipper writes new copies there. After each
+successful `SAVE_CONFIG`, including `SAVE_CONFIG RESTART=0`, it counts
+timestamped printer backups in both the new location and the legacy config
+directory. It prunes only regular files with the generated backup names.
 
 ## Components
 
