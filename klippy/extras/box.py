@@ -664,9 +664,12 @@ class Box:
         self.clean_brush_y = config.getfloat(
             "clean_brush_y", None, below=self.wastebin_y
         )
+        self.clean_chute_right_x = config.getfloat(
+            "clean_chute_right_x", self.clean_pad_left_x, above=self.wastebin_x
+        )
         self.clean_chute_left_x = config.getfloat(
             "clean_chute_left_x", self.wastebin_x,
-            minval=self.wastebin_x, below=self.clean_pad_left_x,
+            minval=self.wastebin_x, below=self.clean_chute_right_x,
         )
         self.service_park_lift = config.getfloat(
             "service_park_lift", 5., above=0.)
@@ -3625,8 +3628,7 @@ class Box:
             toolhead.wait_moves()
 
     def _wipe_chute_and_brush(self, zone, scrub_pad):
-        # The left brush start is also the right end of the chute stroke.
-        right = self.clean_pad_left_x
+        right = self.clean_chute_right_x
         velocity = self.clean_velocity
         zone.service_move(x=right, y=self.wastebin_y, velocity=velocity)
         zone.service_move(x=self.clean_chute_left_x, velocity=velocity)
@@ -3634,7 +3636,9 @@ class Box:
             # Creality Print uses two 4 mm radius circles in opposite
             # directions. Segment them through service_move so they use
             # the same rear-zone routing as the rest of the wipe.
-            for start_x, inward in ((right, 1), (self.clean_pad_right_x, -1)):
+            for start_x, inward in (
+                (self.clean_pad_left_x, 1), (self.clean_pad_right_x, -1)
+            ):
                 zone.service_move(
                     x=start_x, y=self.clean_brush_y, velocity=velocity
                 )
