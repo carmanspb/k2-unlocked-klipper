@@ -1335,6 +1335,26 @@ class Box:
         self.reactor.update_timer(self.poll_timer, self.reactor.NEVER)
         self.printer.send_event("box:telemetry_disconnected")
 
+    def get_activity(self):
+        operation = self.change_engine.running_operation()
+        if operation is None:
+            return None
+        if operation.active is None:
+            return {'runout': 'changing_filament',
+                    'resume': 'resuming_print',
+                    'unload': 'unloading_filament'}.get(
+                        operation.kind, 'loading_filament')
+        step = operation.steps[operation.active]['name']
+        if step in ('heat', 'temperature') and operation.kind == 'resume':
+            return 'reheating_to_resume'
+        return {
+            'heat': 'heating_nozzle', 'temperature': 'waiting_for_nozzle',
+            'cut': 'cutting_filament', 'unload': 'unloading_filament',
+            'pull': 'unloading_filament', 'insert': 'inserting_filament',
+            'load': 'loading_filament', 'purge': 'purging_filament',
+            'return': 'returning_to_print',
+        }.get(step, 'changing_filament')
+
     def get_status(self, eventtime):
         """printer.box status; documented in docs/K2-adaptation/cfs.md.
 

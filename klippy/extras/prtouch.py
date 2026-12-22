@@ -13,6 +13,7 @@ from functools import partial
 from statistics import median
 
 from . import probe, manual_probe, prtouch_pad
+from .display_status import activity
 from .k2_homing_sequence import (
     DEFAULT_CLEARANCE, DEFAULT_PROBE_MAX_TEMPERATURE, require_z_homing_allowed,
 )
@@ -1197,7 +1198,9 @@ class PRTouchEndstopWrapper:
             if clean_temp > touch_temp:
                 self.gcode.respond_info(
                     "Cooling the nozzle to %g C before probing." % touch_temp)
-                self.gcode.run_script_from_command("M109 S%g" % touch_temp)
+                with activity(self.printer, 'cooling_nozzle_to_probe'):
+                    self.gcode.run_script_from_command(
+                        "M109 S%g" % touch_temp)
                 # Remove anything deposited while cooling.
                 self.gcode.run_script_from_command(
                     "NOZZLE_CLEAN RETURN=0 SCRUB=0")
