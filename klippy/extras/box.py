@@ -2401,6 +2401,9 @@ class Box:
         engine = self.change_engine
         if not engine._is_print_active():
             return []
+        if engine.mapping_filename is None:
+            # Tool commands can still select physical slots by index.
+            return None
         slots = set(engine.tool_map.values())
         slots.update((engine.active_slot, self.snapshot.loaded_slot,
                       self.path_owner))
@@ -2413,7 +2416,10 @@ class Box:
     def _check_slot_edit(self, gcmd, slot):
         if not gcmd.get_int("GUARD_PRINT", 0, minval=0, maxval=1):
             return
-        if slot in self._print_locked_slots():
+        locked = self._print_locked_slots()
+        if locked is None:
+            raise gcmd.error("[CFS]: The current print has no confirmed slot assignments")
+        if slot in locked:
             raise gcmd.error("[CFS]: This slot is assigned to the current print")
         if self.operation_depth or self.change_engine.running_operation():
             raise gcmd.error("[CFS]: Wait for the filament operation to finish")

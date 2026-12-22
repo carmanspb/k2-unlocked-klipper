@@ -87,6 +87,7 @@ class CFSAPITests(unittest.TestCase):
         self.box.box_ids[4] = bytes(range(12, 24))
         stats.state = "printing"
         self.engine.tool_map = {0: 0, 1: 12}
+        self.engine.mapping_filename = "mapped.gcode"
         self.engine.active_slot = 0
         self.box.path_owner = 3
         fields = {"GUARD_PRINT": "1", "MATERIAL": "PLA", "COLOR": "112233"}
@@ -126,6 +127,7 @@ class CFSAPITests(unittest.TestCase):
         self.box.box_ids[4] = bytes(range(12, 24))
         self.printer.objects["print_stats"].state = "paused"
         self.engine.tool_map = {0: 0}
+        self.engine.mapping_filename = "mapped.gcode"
         self.engine.pending = SimpleNamespace(print_context=True, source=0, target=13)
         self.assertEqual(self.box.get_status(0.)["print_locked_slots"], [0, 13])
         command = GCodeCommand(self.printer.gcode, "", "", {
@@ -137,6 +139,24 @@ class CFSAPITests(unittest.TestCase):
         self.engine.block_resume("Runout", target=13, automatic=True)
         with self.assertRaisesRegex(CommandError, "assigned"):
             self.box.cmd_slot_clear(command)
+
+    def test_implicit_tool_assignments_block_guarded_slot_edits(self):
+        stats = self.printer.objects["print_stats"]
+        self.engine.active_slot = 0
+        self.box.set_profile(1, dict(material="PLA", color="#112233"))
+        command = GCodeCommand(self.printer.gcode, "", "", {
+            "SLOT": "1", "GUARD_PRINT": "1",
+        }, False)
+        for state in ("printing", "paused"):
+            with self.subTest(state=state):
+                stats.state = state
+                self.assertIsNone(self.box.get_status(0.)["print_locked_slots"])
+                with self.assertRaisesRegex(CommandError, "no confirmed slot assignments"):
+                    self.box.cmd_slot_clear(command)
+                self.assertEqual(self.box.profile(1)["material"], "PLA")
+        stats.state = "complete"
+        self.box.cmd_slot_clear(command)
+        self.assertFalse(self.box.profile(1)["material"])
 
     def test_real_webhooks_list_endpoints_and_envelopes(self):
         hooks = WebHooks.__new__(WebHooks)
