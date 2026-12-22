@@ -91,6 +91,33 @@ class CFSLifecycleTests(unittest.TestCase):
             self.box.cmd_rfid_insert(cmd)
         self.assertFalse(self.box.rfid_insert_reading_enabled)
 
+    def test_rfid_insertion_on_a_spare_unit_during_printing(self):
+        first, spare = mock.Mock(), mock.Mock()
+        self.box.drivers = {1: first, 4: spare}
+        self.printer.objects["print_stats"] = SimpleNamespace(state="printing")
+        self.box.change_engine.tool_map = {0: 0}
+        self.box.path_owner = 0
+        self.box.set_profile(0, dict(material="PLA", color="#FFFF00"))
+        first.set_rfid_insert_reading.return_value = SimpleNamespace(status=0)
+        spare.set_rfid_insert_reading.return_value = SimpleNamespace(status=0)
+        cmd = mock.Mock()
+        cmd.get_int.return_value = 1
+        self.box.cmd_rfid_insert(cmd)
+        for driver in (first, spare):
+            driver.set_rfid_insert_reading.assert_called_once_with(True, timeout=1.0)
+            driver.force_rfid_read.assert_not_called()
+
+        spare.query_rfid_records.return_value = SimpleNamespace(
+            status=0, records={"B": "none"}, fields={})
+        self.box._handle_slot_events(4, (0, 1, 0, 0))
+        self.assertEqual(self.box.rfid_pending, {13})
+        self.box._handle_slot_events(4, (0, 3, 0, 0))
+        self.assertFalse(self.box.rfid_pending)
+        first.query_rfid_records.assert_not_called()
+        spare.query_rfid_records.assert_called()
+        spare.force_rfid_read.assert_not_called()
+        self.assertEqual(self.box.profile(0)["material"], "PLA")
+
     def test_startup_rechecks_cached_rfid_only_when_allowed(self):
         driver = mock.Mock()
         self.box.drivers = {1: driver}

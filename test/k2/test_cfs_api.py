@@ -83,12 +83,14 @@ class CFSAPITests(unittest.TestCase):
 
     def test_guarded_slot_writes_follow_the_live_print_assignment(self):
         stats = self.printer.objects["print_stats"]
+        self.box.drivers[4] = mock.Mock()
+        self.box.box_ids[4] = bytes(range(12, 24))
         stats.state = "printing"
-        self.engine.tool_map = {0: 0, 1: 1}
+        self.engine.tool_map = {0: 0, 1: 12}
         self.engine.active_slot = 0
         self.box.path_owner = 3
         fields = {"GUARD_PRINT": "1", "MATERIAL": "PLA", "COLOR": "112233"}
-        for slot, allowed in ((0, False), (1, False), (3, False), (2, True)):
+        for slot, allowed in ((0, False), (12, False), (3, False), (13, True)):
             with self.subTest(slot=slot):
                 gcmd = GCodeCommand(self.printer.gcode, "", "", {
                     **fields, "SLOT": str(slot),
@@ -105,12 +107,19 @@ class CFSAPITests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(CommandError, "assigned"):
                         self.box.cmd_slot_clear(gcmd)
-        self.assertEqual(self.box.get_status(0.)["print_locked_slots"], [0, 1, 3])
+        self.assertEqual(self.box.get_status(0.)["print_locked_slots"], [0, 3, 12])
         stats.state = "paused"
-        self.engine.tool_map[1] = 2
+        self.engine.tool_map[1] = 13
         with self.assertRaisesRegex(CommandError, "assigned"):
             self.box.cmd_slot_set(gcmd)
-        self.assertFalse(self.box.profile(2)["material"])
+        self.assertFalse(self.box.profile(13)["material"])
+        stats.state = "printing"
+        self.engine.active_slot = 13
+        self.assertEqual(self.box.get_status(0.)["print_locked_slots"], [0, 3, 13])
+        stats.state = "complete"
+        self.assertEqual(self.box.get_status(0.)["print_locked_slots"], [])
+        self.box.cmd_slot_set(gcmd)
+        self.assertEqual(self.box.profile(13)["material"], "PLA")
 
     def test_real_webhooks_list_endpoints_and_envelopes(self):
         hooks = WebHooks.__new__(WebHooks)
@@ -478,21 +487,46 @@ class CFSAPITests(unittest.TestCase):
         self.mutex.busy = True
         self.assert_error("busy", self.update_profile, {"name": "New"})
 
-    def prepare_rfid(self, outcome="applied", asynchronous=False):
+    def prepare_rfid(self, outcome="applied", asynchronous=False, slot=0):
+        unit, channel = self.box._address_slot(slot)
         self.box.read_live_state = mock.Mock()
-        self.box.box_replies = {1: SimpleNamespace(box_state=0)}
+        self.box.box_replies = {unit: SimpleNamespace(box_state=0)}
         self.resolved = None
 
         def force(address, driver, mask, reason, on_result, validate):
             validate()
-            self.assertEqual((address, mask), (1, 1))
+            self.assertEqual((address, mask), (unit, 1 << channel))
             if asynchronous:
-                on_result(0, "pending")
+                on_result(slot, "pending")
                 self.resolved = on_result
             else:
-                on_result(0, outcome)
+                on_result(slot, outcome)
 
         self.box._force_rfid_results = mock.Mock(side_effect=force)
+
+    def test_service_requests_across_print_stages_use_the_selected_unit(self):
+        slot = 5
+        self.box.drivers[2] = mock.Mock()
+        self.box.box_ids[2] = bytes(range(12, 24))
+        self.prepare_rfid(slot=slot)
+        self.box.box_replies[1] = SimpleNamespace(box_state=2, downstream_mask=1)
+        stats = self.printer.objects["print_stats"]
+        for stage, state in (("standby", "standby"), ("printing", "printing"),
+                             ("paused", "paused"), ("resumed", "printing"),
+                             ("complete", "complete")):
+            stats.state = state
+            for action in ("load", "unload", "rfid_refresh"):
+                with self.subTest(stage=stage, action=action):
+                    request = self.request(action, slot)
+                    if state == "printing":
+                        self.assert_error("printing", self.api.submit, request)
+                    else:
+                        self.assertEqual(self.run_request(request)["state"], "succeeded")
+        self.assertEqual(self.engine.select_slot.call_count, 3)
+        self.assertEqual(self.engine.select_slot.call_args.args[1], slot)
+        self.assertEqual(self.engine.unload.call_count, 3)
+        self.assertEqual(self.engine.unload.call_args.kwargs["expected_slot"], slot)
+        self.assertEqual(self.box._force_rfid_results.call_count, 3)
 
     def test_explicit_rfid_terminal_outcomes(self):
         for outcome, state in (
