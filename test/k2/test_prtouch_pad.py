@@ -143,7 +143,7 @@ class PadTests(unittest.TestCase):
                     self.assertEqual(self.contacts, [(x, self.pad_y)])
                     self.assertEqual(self.strokes(), [
                         ('stroke', at, self.pad_y)
-                        for at in (left, right, left, right, left, right, left)])
+                        for at in (left,) + (right, left) * 3])
                     wipe_z = self.contact_z - self.probe.scrub_depth
                     self.assertEqual(self.moves[self.contact_move_index],
                                      (x, self.pad_y, wipe_z))
