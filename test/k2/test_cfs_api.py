@@ -11,6 +11,7 @@ from unittest import mock
 import test_cfs_lifecycle as lifecycle
 import test_cfs_pipeline as pipeline
 from extras import box_api
+from gcode import CommandError, GCodeCommand
 from webhooks import WebHooks, WebRequest
 
 
@@ -79,6 +80,37 @@ class CFSAPITests(unittest.TestCase):
         with self.assertRaises(box_api.APIError) as caught:
             function(*args, **kwargs)
         self.assertEqual(caught.exception.code, code)
+
+    def test_guarded_slot_writes_follow_the_live_print_assignment(self):
+        stats = self.printer.objects["print_stats"]
+        stats.state = "printing"
+        self.engine.tool_map = {0: 0, 1: 1}
+        self.engine.active_slot = 0
+        self.box.path_owner = 3
+        fields = {"GUARD_PRINT": "1", "MATERIAL": "PLA", "COLOR": "112233"}
+        for slot, allowed in ((0, False), (1, False), (3, False), (2, True)):
+            with self.subTest(slot=slot):
+                gcmd = GCodeCommand(self.printer.gcode, "", "", {
+                    **fields, "SLOT": str(slot),
+                }, False)
+                if allowed:
+                    self.box.cmd_slot_set(gcmd)
+                    self.assertEqual(self.box.profile(slot)["material"], "PLA")
+                else:
+                    with self.assertRaisesRegex(CommandError, "assigned"):
+                        self.box.cmd_slot_set(gcmd)
+                if allowed:
+                    self.box.cmd_slot_clear(gcmd)
+                    self.assertFalse(self.box.profile(slot)["material"])
+                else:
+                    with self.assertRaisesRegex(CommandError, "assigned"):
+                        self.box.cmd_slot_clear(gcmd)
+        self.assertEqual(self.box.get_status(0.)["print_locked_slots"], [0, 1, 3])
+        stats.state = "paused"
+        self.engine.tool_map[1] = 2
+        with self.assertRaisesRegex(CommandError, "assigned"):
+            self.box.cmd_slot_set(gcmd)
+        self.assertFalse(self.box.profile(2)["material"])
 
     def test_real_webhooks_list_endpoints_and_envelopes(self):
         hooks = WebHooks.__new__(WebHooks)
