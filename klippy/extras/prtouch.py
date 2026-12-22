@@ -1259,6 +1259,7 @@ class PRTouchEndstopWrapper:
         prepare = partial(
             self._complete_z_preparation, gcmd, clean_temp=clean_temp,
             bed_temp=bed_temp, tilt=bool(tilt),
+            reuse_tilt=print_warmup,
             scrub_pad=bool(print_warmup or scan_reference or tilt))
         if print_warmup:
             warmup.warmup(gcmd, print_bed_temp, chamber_temp, True, prepare)
@@ -1266,7 +1267,8 @@ class PRTouchEndstopWrapper:
             prepare()
 
     def _complete_z_preparation(self, gcmd, wait_at_wastebin=None, *,
-                                clean_temp, bed_temp, tilt, scrub_pad):
+                                clean_temp, bed_temp, tilt, scrub_pad,
+                                reuse_tilt):
         """Prepare the nozzle and establish one final Z reference."""
         with self._nozzle_ready_for_touch(
                 clean_temp=clean_temp, wait_at_wastebin=wait_at_wastebin):
@@ -1275,11 +1277,22 @@ class PRTouchEndstopWrapper:
                     "Waiting for the bed to reach %g C." % bed_temp)
                 self.gcode.run_script_from_command("M190 S%g" % bed_temp)
             if tilt:
-                self._run_native_z_tilt(gcmd)
+                self._prepare_z_tilt(gcmd, reuse_tilt)
             if scrub_pad:
                 self._auto_scrub(gcmd)
             # The nozzle is already prepared. Never start a second clean.
             self.gcode.run_script_from_command("HOME_Z_PRECISE CLEAN=0")
+
+    def _prepare_z_tilt(self, gcmd, reuse_tilt):
+        if reuse_tilt and gcmd.get_command_parameters().keys() <= {
+                "BED_TEMP", "CHAMBER_TEMP", "CLEAN_TEMP", "SCAN_REFERENCE"}:
+            status = self.printer.lookup_object("z_tilt").z_status
+            toolhead = self.printer.lookup_object("toolhead")
+            homed = toolhead.get_status(self.reactor.monotonic())["homed_axes"]
+            if status.applied and "z" in homed:
+                gcmd.respond_info("Reusing the applied Z tilt correction.")
+                return
+        self._run_native_z_tilt(gcmd)
 
     def _run_native_z_tilt(self, gcmd):
         """Correct mechanical tilt without entering the public Z macro."""

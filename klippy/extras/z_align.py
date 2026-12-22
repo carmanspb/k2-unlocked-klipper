@@ -92,7 +92,7 @@ class ZAlign:
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
         self.gcode = self.printer.lookup_object("gcode")
-        self._tilt_bias = config.getfloat("tilt_bias", 0.0,
+        self._tilt_bias = config.getfloat("tilt_bias", None,
                                           minval=-MAX_TILT_BIAS,
                                           maxval=MAX_TILT_BIAS)
         self.endstop_pin_z = config.getlist("endstop_pin_z", ("PA15", "PA8"))
@@ -377,7 +377,7 @@ class ZAlign:
                 self._learn_delta = None
                 raise
             if self._learn_delta is not None and z_tilt.z_status.applied:
-                learned = self._tilt_bias + self._learn_delta
+                learned = (self._tilt_bias or 0.0) + self._learn_delta
                 self._learn_delta = None
                 self._save_tilt_bias(learned)
             return result
@@ -442,7 +442,7 @@ class ZAlign:
             )
             self._toolhead.wait_moves()
         self._learn_delta = 0.0
-        return bool(self._tilt_bias)
+        return self._tilt_bias is not None
 
     def _handle_z_align_status(self, params, source="callback"):
         self._z_align_status = dict(params)
@@ -859,9 +859,7 @@ class ZAlign:
             raise self.printer.command_error("Z motors are not ready")
         self._toolhead.wait_moves()
         homing._check_homing_cancelled()
-        self._toolhead.get_kinematics().clear_homing_state("z")
-        self._learn_delta = None
-        self._bottom_anchor = None
+        self.invalidate_homing_state()
         self._reset_runtime()
         start_time = self._enable_z_align_steppers()
         if self._homing_session_aborted():
@@ -1056,7 +1054,8 @@ class ZAlign:
         margin = (
             max(frame) - min(frame)
             if frame is not None
-            else abs(self._tilt_bias) if self._z_tilt is not None else 0.0
+            else abs(self._tilt_bias or 0.0)
+            if self._z_tilt is not None else 0.0
         )
         # Rising from the bottom: the target must be above it. A restored frame
         # puts the bottom at its measured switch, which may sit past zmax.
@@ -1209,6 +1208,8 @@ class ZAlign:
             if frame is not None:
                 # A restored frame (power-loss resume) is the homed frame.
                 self.apply_measured_z_limit()
+            elif adjusted:
+                self._z_tilt.z_status.applied = True
             self._state = "idle"
             return True
         except Exception:
@@ -1227,6 +1228,8 @@ class ZAlign:
     def invalidate_homing_state(self):
         if self._toolhead is not None:
             self._toolhead.get_kinematics().clear_homing_state("z")
+        if self._z_tilt is not None:
+            self._z_tilt.z_status.reset()
         self._logical_z_applied = False
         self._prepared_zmax = None
         self._target_z = None
