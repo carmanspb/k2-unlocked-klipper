@@ -29,6 +29,41 @@ class NozzleCleanCommandTests(unittest.TestCase):
 
         box.nozzle_clean.assert_called_once_with(scrub_pad=False)
 
+    def test_k2_plus_returns_to_chute_row_before_final_scraper_strokes(self):
+        from extras.box import Box
+
+        box = Box.__new__(Box)
+        box.service_zone = mock.Mock()
+        box.clean_pad_left_x = 160.
+        box.clean_pad_right_x = 170.
+        box.clean_brush_y = 374.
+        box.clean_chute_left_x = 135.
+        box.clean_velocity = 9000.
+        box.wastebin_x = 133.
+        box.wastebin_y = 378.
+        sweep = [
+            mock.call(x=160., y=378., velocity=9000.),
+            mock.call(x=133., velocity=9000.),
+        ]
+        for scrub_pad in (True, False):
+            with self.subTest(scrub_pad=scrub_pad):
+                box.service_zone.reset_mock()
+                box._wipe_chute_and_brush(box.service_zone, scrub_pad)
+                moves = box.service_zone.service_move.call_args_list
+                self.assertEqual(moves[:2], [
+                    sweep[0], mock.call(x=135., velocity=9000.),
+                ])
+                self.assertEqual(moves[-6:], sweep * 3)
+                if scrub_pad:
+                    self.assertEqual(moves[2], mock.call(
+                        x=160., y=374., velocity=9000.,
+                    ))
+                    self.assertIn(mock.call(
+                        x=170., y=374., velocity=9000.,
+                    ), moves[3:-6])
+                else:
+                    self.assertEqual(len(moves), 8)
+
 
 class ServiceMotionTests(unittest.TestCase):
     def setUp(self):
