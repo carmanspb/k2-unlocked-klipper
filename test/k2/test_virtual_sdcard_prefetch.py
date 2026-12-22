@@ -50,7 +50,9 @@ class PrefetchTest(unittest.TestCase):
         sd.current_file = sd.work_timer = None
         sd.file_error_pending = False
         sd.gcode = mock.Mock()
-        sd.gcode.get_status.return_value = {"commands": {"_PREPARE_PRINT_MESH": {}}}
+        sd.gcode.get_status.return_value = {
+            "commands": {"_PREPARE_PRINT_MESH": {}}
+        }
         sd.reactor = mock.Mock()
         sd.printer = mock.Mock()
         sd.print_stats = mock.Mock()
@@ -62,7 +64,8 @@ class PrefetchTest(unittest.TestCase):
         command = mock.Mock()
         command.get.side_effect = ["checked.gcode", "unchecked.gcode"]
         command.get_int.side_effect = [1, 0]
-        text = "; MINX = 10\n; MINY = 20\n; MAXX = 90\n; MAXY = 110\nSTART_PRINT\n"
+        text = ("; MINX = 10\n; MINY = 20\n"
+                "; MAXX = 90\n; MAXY = 110\nSTART_PRINT\n")
         with tempfile.TemporaryDirectory() as directory:
             sd.sdcard_dirname = directory
             for name in ("checked.gcode", "unchecked.gcode"):
@@ -71,7 +74,8 @@ class PrefetchTest(unittest.TestCase):
             try:
                 sd.cmd_SDCARD_PRINT_FILE(command)
                 self.assertTrue(sd.get_status(0)["calibrate"])
-                self.assertEqual(sd.get_status(0)["print_bounds"], (10, 20, 90, 110))
+                self.assertEqual(sd.get_status(0)["print_bounds"],
+                                 (10, 20, 90, 110))
                 self.assertEqual(sd.current_file.readline(), "; MINX = 10\n")
                 sd.cmd_SDCARD_PRINT_FILE(command)
                 self.assertFalse(sd.get_status(0)["calibrate"])

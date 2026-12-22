@@ -252,9 +252,13 @@ class VirtualSD:
     def requested_calibration(self, gcmd):
         calibrate = gcmd.get_int("CALIBRATE", 0, minval=0, maxval=1)
         if calibrate:
-            commands = self.gcode.get_status(self.reactor.monotonic())["commands"]
+            status = self.gcode.get_status(self.reactor.monotonic())
+            commands = status["commands"]
             if "_PREPARE_PRINT_MESH" not in commands:
-                raise gcmd.error("Update the printer configuration to calibrate before printing")
+                raise gcmd.error(
+                    "Update the printer configuration "
+                    "to calibrate before printing"
+                )
         return bool(calibrate)
     def cmd_M20(self, gcmd):
         # List SD card
