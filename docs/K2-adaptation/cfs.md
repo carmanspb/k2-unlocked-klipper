@@ -17,6 +17,19 @@ Restart Klipper to apply catalog changes.
 The [shared CFS API](cfs-api.md) exposes versioned requests and bounded
 results for Moonraker clients without duplicating native execution.
 
+## Side-panel RFID reader
+
+On a K2 Pro equipped with the side-panel reader, add an
+`[external_rfid_reader]` section to the local Klipper configuration and
+restart Klipper. It uses the main MCU's active-low PA5 notification and the
+profile's existing `[serial_485 serial485]` transport. Keep `[box]` enabled
+to apply scans to the external spool profile. A CFS unit is optional.
+
+Hold a tagged spool against the marked area on the side panel to scan it.
+`RFID_READER_READ` can fetch the reader's cached record for diagnostics.
+A successful read feeds the same material mapping as CFS tags. Check the
+external spool profile to verify the applied result.
+
 ## Controller and profile contract
 
 `[box]` requires the shared `serial_485 serial485` transport and compatible
