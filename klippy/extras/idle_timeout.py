@@ -4,6 +4,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging
+from .display_status import get_display
 
 DEFAULT_IDLE_GCODE = """
 {% if 'heaters' in printer %}
@@ -14,6 +15,11 @@ M84
 
 PIN_MIN_TIME = 0.100
 READY_TIMEOUT = .500
+IDLE_ACTIONS = {
+    'idle_shutdown': "Disabled motors and turned off any configured heaters.",
+    'idle_paused': "Turned off the nozzle heater. It will reheat on resume.",
+    'idle_custom': "Ran configured idle actions.",
+}
 
 class IdleTimeout:
     def __init__(self, config):
@@ -23,12 +29,17 @@ class IdleTimeout:
         self.toolhead = self.timeout_timer = None
         self.printer.register_event_handler("klippy:ready", self.handle_ready)
         self.idle_timeout = config.getfloat('timeout', 600., above=0.)
+        self.uses_default_gcode = (config.get('gcode', None,
+                                             note_valid=False) is None)
         gcode_macro = self.printer.load_object(config, 'gcode_macro')
         self.idle_gcode = gcode_macro.load_template(config, 'gcode',
                                                     DEFAULT_IDLE_GCODE)
         self.gcode.register_command('SET_IDLE_TIMEOUT',
                                     self.cmd_SET_IDLE_TIMEOUT,
                                     desc=self.cmd_SET_IDLE_TIMEOUT_help)
+        self.gcode.register_command('REPORT_IDLE_TIMEOUT',
+                                    self.cmd_REPORT_IDLE_TIMEOUT)
+        self.idle_action = None
         self.state = "Idle"
         self.last_print_start_systime = 0.
     def get_status(self, eventtime):
@@ -44,7 +55,10 @@ class IdleTimeout:
         self.printer.register_event_handler("toolhead:sync_print_time",
                                             self.handle_sync_print_time)
     def transition_idle_state(self, eventtime):
+        timeout = self.idle_timeout
         self.state = "Printing"
+        self.idle_action = ('idle_shutdown' if self.uses_default_gcode
+                            else 'idle_custom')
         try:
             script = self.idle_gcode.render()
             self.gcode.run_script(script)
@@ -52,10 +66,24 @@ class IdleTimeout:
             logging.exception("idle timeout gcode execution")
             self.state = "Ready"
             return eventtime + 1.
+        finally:
+            action, self.idle_action = self.idle_action, None
         print_time = self.toolhead.get_last_move_time()
         self.state = "Idle"
         self.printer.send_event("idle_timeout:idle", print_time)
+        self.gcode.respond_info(
+            "Printer idle timeout reached (%g seconds). %s"
+            % (timeout, IDLE_ACTIONS[action]))
+        display = get_display(self.printer)
+        if display is not None:
+            display.show_notice(action, self.reactor.monotonic())
         return self.reactor.NEVER
+    def cmd_REPORT_IDLE_TIMEOUT(self, gcmd):
+        action = gcmd.get('ACTION').lower()
+        if action not in IDLE_ACTIONS:
+            raise gcmd.error("Unknown idle timeout action '%s'" % action)
+        if self.idle_action is not None:
+            self.idle_action = action
     def check_idle_timeout(self, eventtime):
         # Make sure toolhead class isn't busy
         print_time, est_print_time, lookahead_empty = self.toolhead.check_busy(

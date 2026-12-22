@@ -4,6 +4,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import os, logging, threading
+from .display_status import activity, get_display
 
 
 ######################################################################
@@ -371,7 +372,21 @@ class PrinterHeaters:
         toolhead.register_lookahead_callback((lambda pt: None))
         heater.set_temp(temp)
         if wait and temp:
-            self._wait_for_temperature(heater)
+            display = get_display(self.printer)
+            if display is None:
+                self._wait_for_temperature(heater)
+                return
+            reactor = self.printer.get_reactor()
+            measured, _ = heater.get_temp(reactor.monotonic())
+            name = heater.get_name()
+            phase = 'waiting_for_temperature'
+            if name == 'heater_bed':
+                phase = 'cooling_bed' if measured > temp else 'heating_bed'
+            elif name.startswith('extruder'):
+                phase = ('cooling_nozzle' if measured > temp
+                         else 'heating_nozzle')
+            with display.track_activity(phase):
+                self._wait_for_temperature(heater)
     cmd_TEMPERATURE_WAIT_help = "Wait for a temperature on a sensor"
     def cmd_TEMPERATURE_WAIT(self, gcmd):
         sensor_name = gcmd.get('SENSOR')
@@ -389,13 +404,24 @@ class PrinterHeaters:
         toolhead = self.printer.lookup_object("toolhead")
         reactor = self.printer.get_reactor()
         eventtime = reactor.monotonic()
-        while not self.printer.is_shutdown():
-            temp, target = sensor.get_temp(eventtime)
-            if temp >= min_temp and temp <= max_temp:
-                return
-            print_time = toolhead.get_last_move_time()
-            gcmd.respond_raw(self._get_temp(eventtime))
-            eventtime = reactor.pause(eventtime + 1.)
+        phase = gcmd.get('ACTIVITY', 'waiting_for_temperature')
+        if phase not in ('waiting_for_temperature', 'cooling_nozzle_to_probe'):
+            raise gcmd.error("Invalid TEMPERATURE_WAIT activity '%s'" % phase)
+        with activity(self.printer, phase) as current:
+            while not self.printer.is_shutdown():
+                temp, target = sensor.get_temp(eventtime)
+                if min_temp <= temp <= max_temp:
+                    return
+                if phase == 'waiting_for_temperature':
+                    if sensor_name == 'heater_bed':
+                        current.set('cooling_bed' if temp > max_temp
+                                    else 'heating_bed')
+                    elif sensor_name == 'extruder':
+                        current.set('cooling_nozzle' if temp > max_temp
+                                    else 'heating_nozzle')
+                toolhead.get_last_move_time()
+                gcmd.respond_raw(self._get_temp(eventtime))
+                eventtime = reactor.pause(eventtime + 1.)
 
 def load_config(config):
     return PrinterHeaters(config)

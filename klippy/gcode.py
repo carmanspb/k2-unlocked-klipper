@@ -4,6 +4,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import os, re, logging, collections, shlex, operator
+from extras.display_status import ACTIVITY_COMMANDS, activity
 
 # Only plain, uppercase moves take this path; all other syntax uses the
 # general parser. Adapted from Jacob10383/kalico c92284b.
@@ -243,7 +244,12 @@ class GCodeDispatch:
             # Invoke handler for command
             handler = self.gcode_handlers.get(cmd, self.cmd_default)
             try:
-                handler(gcmd)
+                phase = ACTIVITY_COMMANDS.get(cmd)
+                if phase is None:
+                    handler(gcmd)
+                else:
+                    with activity(self.printer, phase):
+                        handler(gcmd)
             except self.error as e:
                 if not isinstance(e, SilentCommandError):
                     self._respond_error(str(e))

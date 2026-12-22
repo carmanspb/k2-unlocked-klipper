@@ -88,6 +88,11 @@ The following information is available in the `display_status` object
 - `progress`: The progress value of the last `M73` G-Code command (or
   `virtual_sdcard.progress` if no recent `M73` received).
 - `message`: The message contained in the last `M117` G-Code command.
+- `activity`: The current printer activity or recent idle timeout notice.
+  This is `null` when there is no activity. Otherwise `phase` is a
+  stable identifier, such as `cooling_nozzle_to_probe` or `soaking_bed`.
+  `duration` is the configured hold time in seconds for a timed phase,
+  or `null` for other phases.
 
 ## endstop_phase
 

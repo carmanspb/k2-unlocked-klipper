@@ -8,7 +8,8 @@ from unittest import mock
 from test_thermal_supervision import config_for
 from test_managed_homing import EventPrinter
 from extras.k2_print_warmup import load_config, load_config_prefix
-from extras.heaters import ControlPID
+from extras.heaters import ControlPID, PrinterHeaters
+from extras.display_status import DisplayStatus
 from gcode import CommandError, GCodeDispatch, PrintCancelled
 
 
@@ -79,6 +80,66 @@ class PrintWarmupTest(unittest.TestCase):
         command.get_int.side_effect = lambda key, *args, **kwargs: park
         command.error.side_effect = lambda message: RuntimeError(message)
         self.warmup.cmd_PRINT_WARMUP(command)
+
+    def display_activity(self):
+        display = DisplayStatus(config_for(self.printer, "display_status"))
+        self.printer.objects["display_status"] = display
+        return display
+
+    def test_reports_only_the_current_warmup_phase(self):
+        display = self.display_activity()
+        seen = []
+
+        def observe(now):
+            state = display.get_status(self.now)["activity"]
+            if not seen or seen[-1] != state:
+                seen.append(state)
+            return self.advance(now)
+
+        self.reactor.pause.side_effect = observe
+        self.bed.get_temp.side_effect = (
+            lambda now: (70. if now < 2. else 80., self.target))
+        self.run_warmup(80.)
+        self.assertEqual(seen, [
+            {"phase": "heating_bed", "duration": None},
+            {"phase": "soaking_bed", "duration": 300.},
+        ])
+        self.assertIsNone(display.get_status(self.now)["activity"])
+
+    def test_nested_command_activity_restores_parent_on_failure(self):
+        display = self.display_activity()
+        gcode = GCodeDispatch.__new__(GCodeDispatch)
+        gcode.printer = self.printer
+        gcode.respond_raw = mock.Mock()
+        gcode.is_fileinput = False
+
+        def resume(command):
+            self.assertEqual(display.get_activity(self.now)["phase"],
+                             "resuming_print")
+            with self.assertRaises(CommandError):
+                gcode.run_script_from_command("M109 S220")
+            self.assertEqual(display.get_activity(self.now)["phase"],
+                             "resuming_print")
+
+        heaters = PrinterHeaters.__new__(PrinterHeaters)
+        heaters.printer = self.printer
+        heater = mock.Mock()
+        heater.get_name.return_value = "extruder"
+        heater.get_temp.return_value = (20., 0.)
+
+        def wait(heater):
+            self.assertEqual(display.get_activity(self.now)["phase"],
+                             "reheating_to_resume")
+            raise CommandError("Failed to reheat")
+
+        heaters._wait_for_temperature = wait
+
+        def heat(command):
+            heaters.set_temperature(heater, 220., wait=True)
+
+        gcode.gcode_handlers = {"RESUME": resume, "M109": heat}
+        gcode.run_script_from_command("RESUME")
+        self.assertIsNone(display.get_activity(self.now))
 
     def test_soak_starts_when_bed_is_stable(self):
         self.bed.get_temp.side_effect = (
