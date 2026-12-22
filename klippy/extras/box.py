@@ -2418,9 +2418,13 @@ class Box:
             return
         locked = self._print_locked_slots()
         if locked is None:
-            raise gcmd.error("[CFS]: The current print has no confirmed slot assignments")
+            raise gcmd.error(
+                "[CFS]: The current print has no confirmed slot assignments"
+            )
         if slot in locked:
-            raise gcmd.error("[CFS]: This slot is assigned to the current print")
+            raise gcmd.error(
+                "[CFS]: This slot is assigned to the current print"
+            )
         if self.operation_depth or self.change_engine.running_operation():
             raise gcmd.error("[CFS]: Wait for the filament operation to finish")
 

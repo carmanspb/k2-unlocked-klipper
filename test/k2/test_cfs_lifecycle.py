@@ -104,7 +104,9 @@ class CFSLifecycleTests(unittest.TestCase):
         cmd.get_int.return_value = 1
         self.box.cmd_rfid_insert(cmd)
         for driver in (first, spare):
-            driver.set_rfid_insert_reading.assert_called_once_with(True, timeout=1.0)
+            driver.set_rfid_insert_reading.assert_called_once_with(
+                True, timeout=1.0
+            )
             driver.force_rfid_read.assert_not_called()
 
         spare.query_rfid_records.return_value = SimpleNamespace(

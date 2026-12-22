@@ -108,7 +108,9 @@ class CFSAPITests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(CommandError, "assigned"):
                         self.box.cmd_slot_clear(gcmd)
-        self.assertEqual(self.box.get_status(0.)["print_locked_slots"], [0, 3, 12])
+        self.assertEqual(
+            self.box.get_status(0.)["print_locked_slots"], [0, 3, 12]
+        )
         stats.state = "paused"
         self.engine.tool_map[1] = 13
         with self.assertRaisesRegex(CommandError, "assigned"):
@@ -116,7 +118,9 @@ class CFSAPITests(unittest.TestCase):
         self.assertFalse(self.box.profile(13)["material"])
         stats.state = "printing"
         self.engine.active_slot = 13
-        self.assertEqual(self.box.get_status(0.)["print_locked_slots"], [0, 3, 13])
+        self.assertEqual(
+            self.box.get_status(0.)["print_locked_slots"], [0, 3, 13]
+        )
         stats.state = "complete"
         self.assertEqual(self.box.get_status(0.)["print_locked_slots"], [])
         self.box.cmd_slot_set(gcmd)
@@ -128,7 +132,9 @@ class CFSAPITests(unittest.TestCase):
         self.printer.objects["print_stats"].state = "paused"
         self.engine.tool_map = {0: 0}
         self.engine.mapping_filename = "mapped.gcode"
-        self.engine.pending = SimpleNamespace(print_context=True, source=0, target=13)
+        self.engine.pending = SimpleNamespace(
+            print_context=True, source=0, target=13
+        )
         self.assertEqual(self.box.get_status(0.)["print_locked_slots"], [0, 13])
         command = GCodeCommand(self.printer.gcode, "", "", {
             "SLOT": "13", "GUARD_PRINT": "1",
@@ -151,7 +157,9 @@ class CFSAPITests(unittest.TestCase):
             with self.subTest(state=state):
                 stats.state = state
                 self.assertIsNone(self.box.get_status(0.)["print_locked_slots"])
-                with self.assertRaisesRegex(CommandError, "no confirmed slot assignments"):
+                with self.assertRaisesRegex(
+                    CommandError, "no confirmed slot assignments"
+                ):
                     self.box.cmd_slot_clear(command)
                 self.assertEqual(self.box.profile(1)["material"], "PLA")
         stats.state = "complete"
@@ -546,7 +554,9 @@ class CFSAPITests(unittest.TestCase):
         self.box.drivers[2] = mock.Mock()
         self.box.box_ids[2] = bytes(range(12, 24))
         self.prepare_rfid(slot=slot)
-        self.box.box_replies[1] = SimpleNamespace(box_state=2, downstream_mask=1)
+        self.box.box_replies[1] = SimpleNamespace(
+            box_state=2, downstream_mask=1
+        )
         stats = self.printer.objects["print_stats"]
         for stage, state in (("standby", "standby"), ("printing", "printing"),
                              ("paused", "paused"), ("resumed", "printing"),
@@ -558,11 +568,15 @@ class CFSAPITests(unittest.TestCase):
                     if state == "printing":
                         self.assert_error("printing", self.api.submit, request)
                     else:
-                        self.assertEqual(self.run_request(request)["state"], "succeeded")
+                        self.assertEqual(
+                            self.run_request(request)["state"], "succeeded"
+                        )
         self.assertEqual(self.engine.select_slot.call_count, 3)
         self.assertEqual(self.engine.select_slot.call_args.args[1], slot)
         self.assertEqual(self.engine.unload.call_count, 3)
-        self.assertEqual(self.engine.unload.call_args.kwargs["expected_slot"], slot)
+        self.assertEqual(
+            self.engine.unload.call_args.kwargs["expected_slot"], slot
+        )
         self.assertEqual(self.box._force_rfid_results.call_count, 3)
 
     def test_explicit_rfid_terminal_outcomes(self):
