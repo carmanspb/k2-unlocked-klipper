@@ -107,16 +107,17 @@ prepared reference skip the rear wipe.
 
 The right pad uses the configured `scrub_x_start`, `scrub_x_end` and
 the midpoint of `scrub_y_min` and `scrub_y_max`. The left pad uses the
-same strip mirrored in X about `home_xy`. The wipe stays within the
-`[extended_zone_transform]` service corridor on either side. Three
-contacts on the selected strip establish the wiping height. The
-driver makes one round trip at `scrub_depth`, which defaults to
-0.05 mm, then returns to the starting XY at clearance. Existing
-`scrub_no_tab_depth` values remain the fallback when `scrub_depth`
-is omitted.
+same strip mirrored in X about `home_xy`. The toolhead taps once at the
+center of the strip. At that XY it moves directly to the contact height
+minus `scrub_depth` (0.05 mm by default), then scrubs back and forth three
+times at `scrub_speed` (100 mm/s by default). The stroke is at most 10 mm
+wide and stays inside the pad and service corridor. The toolhead lifts to
+the configured clearance or its entry height, whichever is higher, and
+finishes lifting before it travels back across the bed. Existing
+`scrub_no_tab_depth` values supply the default when `scrub_depth` is omitted.
 
 `test/k2/test_prtouch_pad.py` covers either side on both models, the
-three-point wipe, disabled scrubbing and the route and contact guards
+single-tap wipe, exit lift, disabled scrubbing and the route and contact guards
 with simulated hardware. Set `K2_CONFIG_DIR` to the installed model
 profile directory to run those checks against Config defaults.
 

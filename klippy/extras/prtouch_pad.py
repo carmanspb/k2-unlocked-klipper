@@ -3,7 +3,7 @@
 from typing import NamedTuple
 
 
-MAX_SPREAD = .5
+WIPE_HALF_WIDTH = 5.0
 
 
 class Line(NamedTuple):
@@ -11,8 +11,9 @@ class Line(NamedTuple):
     right: float
     y: float
 
-    def points(self):
-        return (self.left, (self.left + self.right) / 2., self.right)
+    @property
+    def center(self):
+        return (self.left + self.right) / 2.
 
 
 def plan(probe, clearance, limits):
@@ -35,8 +36,11 @@ def plan(probe, clearance, limits):
     corridor_max = min(zone.safe_x_max, limits[0][1])
     left = max(start, corridor_min, width - corridor_max)
     right = min(end, corridor_max, width - corridor_min)
-    if not left < (start + end) / 2. < right:
+    center = (start + end) / 2.
+    half_width = min(WIPE_HALF_WIDTH, center - left, right - center)
+    if half_width <= 0.:
         return None
+    left, right = center - half_width, center + half_width
     if probe.scrub_pad_side == "left":
         left, right = width - right, width - left
     return Line(left, right, y)

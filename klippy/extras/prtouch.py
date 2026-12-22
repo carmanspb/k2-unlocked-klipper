@@ -19,6 +19,7 @@ from .k2_homing_sequence import (
 )
 
 _POST_HOME_LIFT = 3.0
+_SCRUB_ROUND_TRIPS = 3
 _PRE_TOUCH_SLOW_START = 15.0
 
 
@@ -267,7 +268,7 @@ class PRTouchEndstopWrapper:
         self.scrub_depth = config.getfloat(
             "scrub_depth", shallow_depth, minval=0.0, maxval=0.20
         )
-        self.scrub_speed = config.getfloat("scrub_speed", 10.0, above=0.0)
+        self.scrub_speed = config.getfloat("scrub_speed", 100.0, above=0.0)
 
         if config.has_section("stepper_z"):
             zconfig = config.getsection("stepper_z")
@@ -1458,34 +1459,13 @@ class PRTouchEndstopWrapper:
         self._check_operation()
         self._extended_zone.manual_move(coord, speed)
 
-    def _scrub_round_trip(
-        self, toolhead, start, end, z_start, z_center, z_end, depth
-    ):
-        center = [
-            0.5 * (start[0] + end[0]),
-            0.5 * (start[1] + end[1]),
-        ]
-        clear_z = max(z_start, z_center, z_end) + self.sample_retract_dist
-        self._zone_manual_move([None, None, clear_z], self.lift_speed)
-        self._zone_manual_move(
-            [start[0], start[1], None], self.home_travel_speed
-        )
-        self._zone_manual_move([None, None, z_start - depth], self.lift_speed)
+    def _scrub_strokes(self, toolhead, line, wipe_z):
+        self._zone_manual_move([None, None, wipe_z], self.lift_speed)
         toolhead.wait_moves()
-        self._zone_manual_move(
-            [center[0], center[1], z_center - depth], self.scrub_speed
-        )
-        self._zone_manual_move(
-            [end[0], end[1], z_end - depth], self.scrub_speed
-        )
-        self._zone_manual_move(
-            [center[0], center[1], z_center - depth], self.scrub_speed
-        )
-        self._zone_manual_move(
-            [start[0], start[1], z_start - depth], self.scrub_speed
-        )
-        toolhead.wait_moves()
-        self._zone_manual_move([None, None, clear_z], self.lift_speed)
+        self._zone_manual_move([line.left, None, None], self.scrub_speed)
+        for _ in range(_SCRUB_ROUND_TRIPS):
+            self._zone_manual_move([line.right, None, None], self.scrub_speed)
+            self._zone_manual_move([line.left, None, None], self.scrub_speed)
         toolhead.wait_moves()
 
     def _check_pad_contact(self, gcmd, toolhead, max_temperature):
@@ -1500,28 +1480,6 @@ class PRTouchEndstopWrapper:
         if not all(math.isfinite(t) and t <= max_temperature
                    for t in heater.get_temp(now)):
             raise gcmd.error("Cool the nozzle before scrubbing.")
-
-    def _measure_scrub_height(self, gcmd, toolhead, line, clearance,
-                              max_temperature):
-        probe_gcmd = self._scrub_command()
-        heights = []
-        for x in line.points():
-            self._zone_manual_move([x, line.y, None], self.home_travel_speed)
-            toolhead.wait_moves()
-            self._check_pad_contact(gcmd, toolhead, max_temperature)
-            z = self._probe_one(probe_gcmd)[2]
-            self._zone_manual_move(
-                [None, None, clearance], self.lift_speed)
-            toolhead.wait_moves()
-            if not (self.z_position < z - self.scrub_depth
-                    and abs(z - self.position_endstop)
-                    <= self.home_contact_max_deviation
-                    and z + self.sample_retract_dist <= clearance):
-                raise gcmd.error("Rear cleaning pad contact is out of range.")
-            heights.append(z)
-        if _sample_range(heights) > prtouch_pad.MAX_SPREAD:
-            raise gcmd.error("Rear cleaning pad heights differ by over 0.5 mm.")
-        return heights
 
     def _auto_scrub(self, gcmd):
         if not self.auto_scrub or not self.register_as_probe:
@@ -1548,18 +1506,27 @@ class PRTouchEndstopWrapper:
         with self._probe_fan_scope():
             self._zone_manual_move([None, None, travel_z], self.lift_speed)
             self._zone_manual_move(
-                [line.left, line.y, None], self.home_travel_speed)
+                [line.center, line.y, None], self.home_travel_speed)
             self._zone_manual_move(
                 [None, None, clearance], self.lift_speed)
-            heights = self._measure_scrub_height(
-                gcmd, toolhead, line, clearance, max_temperature)
+            toolhead.wait_moves()
+            self._check_pad_contact(gcmd, toolhead, max_temperature)
+            z = self._probe_one(self._scrub_command())[2]
             self._check_pad_contact(gcmd, toolhead, max_temperature)
             if prtouch_pad.plan(self, clearance, kin.limits) != line:
                 raise gcmd.error("Travel limits changed during the pad wipe.")
-            self._scrub_round_trip(
-                toolhead, (line.left, line.y), (line.right, line.y),
-                *heights, self.scrub_depth)
+            wipe_z = z - self.scrub_depth
+            if not (self.z_position < wipe_z
+                    and abs(z - self.position_endstop)
+                    <= self.home_contact_max_deviation
+                    and z + self.sample_retract_dist <= clearance):
+                self._zone_manual_move(
+                    [None, None, travel_z], self.lift_speed)
+                toolhead.wait_moves()
+                raise gcmd.error("Rear cleaning pad contact is out of range.")
+            self._scrub_strokes(toolhead, line, wipe_z)
             self._zone_manual_move([None, None, travel_z], self.lift_speed)
+            toolhead.wait_moves()
             self._zone_manual_move(
                 [start_x, start_y, None], self.home_travel_speed)
             toolhead.wait_moves()

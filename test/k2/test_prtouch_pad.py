@@ -52,11 +52,14 @@ class PadTests(unittest.TestCase):
         self.printer = printer = fixture.printer
         self.events = []
         self.moves = []
+        self.motion = []
         self.position = [center - 4., center, 5., 0.]
         self.origin = list(self.position)
         self.tool = t = printer.objects['toolhead']
         t.get_position.side_effect = lambda: list(self.position)
         t.manual_move.side_effect = self.move
+        t.wait_moves.side_effect = lambda: self.motion.append(
+            ('wait', tuple(self.position[:3])))
         t.get_status.return_value = {'homed_axes': 'xyz'}
         t.Coord = tuple
         t.kin = t.get_kinematics()
@@ -90,6 +93,7 @@ class PadTests(unittest.TestCase):
                 self.position[axis] = value
         x, y, z = self.position[:3]
         self.moves.append((x, y, z))
+        self.motion.append(('move', (x, y, z)))
         zone = self.probe._extended_zone
         self.assertGreaterEqual(z, -3)
         self.assertLessEqual(y, zone.extended_y_max)
@@ -106,6 +110,8 @@ class PadTests(unittest.TestCase):
         z = .002 * (x - 150.) + .001 * (y - 300.)
         self.contacts.append((x, y))
         self.position[2] = z
+        self.contact_move_index = len(self.moves)
+        self.contact_z = z
         return [x, y, z]
 
     def command(self, name, line, params):
@@ -126,20 +132,26 @@ class PadTests(unittest.TestCase):
         return [e for e in self.events if isinstance(e, tuple)]
 
     def test_uses_only_the_configured_pad_and_mirrors_the_wipe(self):
-        for center, right_points in (
-                (175, (173., 195.5, 218.)), (150, (145., 161., 177.))):
+        for center, pad_x in ((175, 198.), (150, 170.)):
             for side in (None, 'left'):
                 with self.subTest(center=center, side=side):
                     self.build(center, side)
                     self.assertEqual(self.probe.scrub_pad_side, side or 'right')
                     self.invoke()
-                    points = right_points if side is None else tuple(
-                        2 * center - x for x in reversed(right_points))
-                    a, b, c = points
-                    self.assertEqual(self.contacts, [(x, self.pad_y)
-                                                     for x in points])
+                    x = pad_x if side is None else 2 * center - pad_x
+                    left, right = x - 5., x + 5.
+                    self.assertEqual(self.contacts, [(x, self.pad_y)])
                     self.assertEqual(self.strokes(), [
-                        ('stroke', x, self.pad_y) for x in (b, c, b, a)])
+                        ('stroke', at, self.pad_y)
+                        for at in (left,) + (right, left) * 3])
+                    wipe_z = self.contact_z - self.probe.scrub_depth
+                    self.assertEqual(self.moves[self.contact_move_index],
+                                     (x, self.pad_y, wipe_z))
+                    self.assertEqual(self.motion[-4:], [
+                        ('move', (left, self.pad_y, 5.)),
+                        ('wait', (left, self.pad_y, 5.)),
+                        ('move', tuple(self.origin[:3])),
+                        ('wait', tuple(self.origin[:3]))])
                     self.assertEqual(self.events[-3:], [
                         'HOME_Z_PRECISE CLEAN=0', 'final', 'M104 S140'])
                     self.printer.gcode.respond_info.assert_any_call(
@@ -159,8 +171,8 @@ class PadTests(unittest.TestCase):
                 self.build(175)
                 self.printer.objects['z_tilt'] = mock.Mock()
                 self.invoke(command, **params)
-                self.assertEqual(len(self.contacts), 3)
-                self.assertEqual(len(self.strokes()), 4)
+                self.assertEqual(len(self.contacts), 1)
+                self.assertEqual(len(self.strokes()), 7)
                 self.assertEqual(self.events.count('final'), 1)
                 if params.get('TILT') == '1':
                     tilt = 'Z_TILT_ADJUST_BASE SAMPLES=' + params.get(
@@ -182,17 +194,16 @@ class PadTests(unittest.TestCase):
         self.build(175, 'left')
         self.probe.auto_scrub = False
         self.invoke('PRTOUCH_SCRUB')
-        self.assertEqual(self.contacts, [(x, self.pad_y)
-                                         for x in (132., 154.5, 177.)])
-        self.assertEqual(len(self.strokes()), 4)
+        self.assertEqual(self.contacts, [(152., self.pad_y)])
+        self.assertEqual(len(self.strokes()), 7)
         self.assertEqual(self.position, self.origin)
         self.assertNotIn('final', self.events)
 
     def test_manual_scrub_works_without_k2_homing_sequence(self):
         del self.printer.objects['k2_homing_sequence']
         self.invoke('PRTOUCH_SCRUB')
-        self.assertEqual(len(self.contacts), 3)
-        self.assertEqual(len(self.strokes()), 4)
+        self.assertEqual(len(self.contacts), 1)
+        self.assertEqual(len(self.strokes()), 7)
 
     def test_manual_scrub_keeps_starting_height_until_reaching_pad(self):
         self.position[2] = 100.
@@ -201,8 +212,21 @@ class PadTests(unittest.TestCase):
         first_descent = next(i for i, move in enumerate(self.moves)
                              if move[2] < start[2])
         self.assertEqual(self.moves[first_descent][:2], self.contacts[0])
-        self.assertEqual(self.moves[-2], (*self.contacts[0], start[2]))
+        self.assertEqual(self.moves[-2], (193., self.pad_y, start[2]))
         self.assertEqual(self.moves[-1], start)
+
+    def test_failed_exit_lift_prevents_travel_across_the_bed(self):
+        def move(point, speed):
+            if self.strokes() and point[2] >= self.origin[2]:
+                raise CommandError('exit lift failed')
+            self.move(point, speed)
+
+        self.tool.manual_move.side_effect = move
+        with self.assertRaisesRegex(CommandError, 'exit lift failed'):
+            self.invoke()
+        self.assertEqual(len(self.strokes()), 7)
+        self.assertEqual(self.position[:2], [193., self.pad_y])
+        self.assertNotIn('final', self.events)
 
     def test_invalid_routes_never_probe_the_pad(self):
         for bound in ('corridor', 'extension', 'z'):
@@ -220,15 +244,23 @@ class PadTests(unittest.TestCase):
                 self.assertFalse(self.strokes())
                 self.assertIn('final', self.events)
 
+    def test_shortens_strokes_to_fit_safe_corridor(self):
+        self.probe._extended_zone.safe_x_min = 148.
+        self.invoke()
+        self.assertEqual(self.contacts, [(198., self.pad_y)])
+        self.assertEqual({stroke[1] for stroke in self.strokes()}, {194., 202.})
+
     def test_height_and_motion_faults_prevent_wipe_and_final_contact(self):
-        for fault in ('height', 'spread', 'probe', 'temperature', 'motion'):
+        for fault in ('height', 'limits', 'probe', 'temperature', 'motion'):
             with self.subTest(fault=fault):
                 self.build(175)
-                if fault in ('height', 'spread'):
+                if fault in ('height', 'limits'):
                     def contact(*args):
                         result = self.contact(*args)
-                        if len(self.contacts) == 2:
-                            result[2] = -2.99 if fault == 'height' else .9
+                        if fault == 'height':
+                            result[2] = -2.99
+                        else:
+                            self.tool.kin.limits[0] = (0., 200.)
                         return result
                     self.probe.probing_move.side_effect = contact
                 elif fault == 'probe':
