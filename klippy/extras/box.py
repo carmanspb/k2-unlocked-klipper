@@ -2099,6 +2099,7 @@ class Box:
         # merged.
         self.discard_next_print_map("cleared by BOX_PRINT_START")
         sd = self._print_idle(gcmd)
+        calibrate = sd.requested_calibration(gcmd)
         info = self._inspect_print(gcmd, sd)
         used = self._used_tools(gcmd.error, info["tools"])
         mapping = self._parse_print_map(gcmd)
@@ -2112,7 +2113,9 @@ class Box:
         # after those events and before Virtual SD schedules its first command.
         sd._reset_file()
         try:
-            sd._load_file(gcmd, info["filename"], check_subdirs=True)
+            sd._load_file(
+                gcmd, info["filename"], check_subdirs=True, calibrate=calibrate
+            )
             self._install_print_map(mapping, info["filename"])
             sd.do_resume()
         except Exception as exc:

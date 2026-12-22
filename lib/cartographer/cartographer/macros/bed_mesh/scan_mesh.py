@@ -187,7 +187,8 @@ class MeshScanParams:
         else:
             mesh_bounds = base_bounds
             resolution = base_resolution
-            profile = params.get("PROFILE", default="default")
+            save_profile = params.get_int("SAVE_PROFILE", default=1, minval=0, maxval=1)
+            profile = params.get("PROFILE", default="default") if save_profile else None
 
         # Create path generator
         direction: str = get_choice(params, "DIRECTION", _directions, default=config.direction)
