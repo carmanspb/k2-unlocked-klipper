@@ -2404,6 +2404,10 @@ class Box:
         slots = set(engine.tool_map.values())
         slots.update((engine.active_slot, self.snapshot.loaded_slot,
                       self.path_owner))
+        if engine.pending is not None and engine.pending.print_context:
+            slots.update((engine.pending.source, engine.pending.target))
+        if engine.resume_recovery is not None:
+            slots.add(engine.resume_recovery.target)
         return sorted(slot for slot in slots if slot is not None and slot >= 0)
 
     def _check_slot_edit(self, gcmd, slot):

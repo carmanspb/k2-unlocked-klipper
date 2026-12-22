@@ -121,6 +121,23 @@ class CFSAPITests(unittest.TestCase):
         self.box.cmd_slot_set(gcmd)
         self.assertEqual(self.box.profile(13)["material"], "PLA")
 
+    def test_paused_runout_reserves_the_recovery_slot_on_another_unit(self):
+        self.box.drivers[4] = mock.Mock()
+        self.box.box_ids[4] = bytes(range(12, 24))
+        self.printer.objects["print_stats"].state = "paused"
+        self.engine.tool_map = {0: 0}
+        self.engine.pending = SimpleNamespace(print_context=True, source=0, target=13)
+        self.assertEqual(self.box.get_status(0.)["print_locked_slots"], [0, 13])
+        command = GCodeCommand(self.printer.gcode, "", "", {
+            "SLOT": "13", "GUARD_PRINT": "1",
+        }, False)
+        with self.assertRaisesRegex(CommandError, "assigned"):
+            self.box.cmd_slot_clear(command)
+        self.engine.pending = None
+        self.engine.block_resume("Runout", target=13, automatic=True)
+        with self.assertRaisesRegex(CommandError, "assigned"):
+            self.box.cmd_slot_clear(command)
+
     def test_real_webhooks_list_endpoints_and_envelopes(self):
         hooks = WebHooks.__new__(WebHooks)
         hooks._endpoints = {}

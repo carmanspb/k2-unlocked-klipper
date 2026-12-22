@@ -104,8 +104,9 @@ until its native worker callback drains, bounding concurrent workers.
 
 ## Print assignments and slot edits
 
-`box.print_locked_slots` lists the slot indices assigned to or loaded by
-the active print, including while paused. It is `null` when assignment
+`box.print_locked_slots` lists the slots the current print has mapped,
+loaded, or reserved for filament recovery, including while paused. It is
+`null` when assignment
 status is unavailable. Clients can make these slots read-only and include
 `GUARD_PRINT=1` on `_BOX_SLOT_SET` and `_BOX_SLOT_CLEAR`. The commands
 recheck the assignment and reject a conflicting filament operation when
