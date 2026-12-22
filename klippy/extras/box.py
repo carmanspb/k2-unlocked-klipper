@@ -656,10 +656,21 @@ class Box:
                 "wastebin_approach_x must be greater than wastebin_pos_x and "
                 "wastebin_approach_y less than wastebin_pos_y"
             )
-        # The pad's back edge is the wastebin row the scraper passes run on.
+        # The serpentine pad wipe ends on the wastebin row. A brush row
+        # selects the Creality Print circular wipe with separate chute passes.
         self.clean_pad_left_x = config.getfloat("clean_pad_left_x", 154.0)
         self.clean_pad_right_x = config.getfloat("clean_pad_right_x", 166.0)
         self.clean_pad_front_y = config.getfloat("clean_pad_front_y", 367.0)
+        self.clean_brush_y = config.getfloat(
+            "clean_brush_y", None, below=self.wastebin_y
+        )
+        self.clean_chute_right_x = config.getfloat(
+            "clean_chute_right_x", self.clean_pad_left_x, above=self.wastebin_x
+        )
+        self.clean_chute_left_x = config.getfloat(
+            "clean_chute_left_x", self.wastebin_x,
+            minval=self.wastebin_x, below=self.clean_chute_right_x,
+        )
         self.service_park_lift = config.getfloat(
             "service_park_lift", 5., above=0.)
         self.service_park_z_speed = config.getfloat(
@@ -3606,6 +3617,10 @@ class Box:
         with self._clean_motion("_box_clean_limits"):
             self.move_to_wastebin()
             self.gcode.respond_info("Cleaning the nozzle.")
+            if self.clean_brush_y is not None:
+                self._wipe_chute_and_brush(zone, scrub_pad)
+                toolhead.wait_moves()
+                return
             left = self.clean_pad_left_x
             right = self.clean_pad_right_x
             front = self.clean_pad_front_y
@@ -3647,6 +3662,32 @@ class Box:
                 zone.service_move(y=back, velocity=self.clean_velocity)
             self.move_to_wastebin(announce=False)
             toolhead.wait_moves()
+
+    def _wipe_chute_and_brush(self, zone, scrub_pad):
+        right = self.clean_chute_right_x
+        velocity = self.clean_velocity
+        zone.service_move(x=right, y=self.wastebin_y, velocity=velocity)
+        zone.service_move(x=self.clean_chute_left_x, velocity=velocity)
+        if scrub_pad:
+            # Creality Print uses two 4 mm radius circles in opposite
+            # directions. Segment them through service_move so they use
+            # the same rear-zone routing as the rest of the wipe.
+            for start_x, inward in (
+                (self.clean_pad_left_x, 1), (self.clean_pad_right_x, -1)
+            ):
+                zone.service_move(
+                    x=start_x, y=self.clean_brush_y, velocity=velocity
+                )
+                for step in range(1, 25):
+                    angle = math.tau * step / 24
+                    zone.service_move(
+                        x=start_x + inward * 4.0 * (1.0 - math.cos(angle)),
+                        y=self.clean_brush_y + 4.0 * math.sin(angle),
+                        velocity=velocity,
+                    )
+        for _index in range(CLEAN_SCRAPER_PASSES):
+            zone.service_move(x=right, y=self.wastebin_y, velocity=velocity)
+            zone.service_move(x=self.wastebin_x, velocity=velocity)
 
     def flush_clean_snap(
         self, fan_after=None, final_chunk=True, scrub_intermediate=True
