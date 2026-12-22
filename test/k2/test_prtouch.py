@@ -16,19 +16,18 @@ from test_managed_homing import EventPrinter
 
 class PRTouchTests(unittest.TestCase):
     TOUCH_CLEAN = [
-        'BOX_GO_TO_WASTEBIN', 'M109 S220', 'NOZZLE_CLEAN RETURN=0',
-        'M109 S140', 'NOZZLE_CLEAN RETURN=0 SCRUB=0', 'M104 S0']
+        'BOX_GO_TO_WASTEBIN', 'M109 S140', 'NOZZLE_CLEAN RETURN=0', 'M104 S0']
 
     def setUp(self):
         self.build()
 
-    def build(self, primary=False):
+    def build(self, primary=False, **probe_options):
         self.printer = printer = EventPrinter()
         printer.objects["pause_resume"].is_paused = False
         printer.config_error = RuntimeError
         parser = configparser.RawConfigParser()
         parser.read_dict({
-            'prtouch': {'register_as_probe': str(primary)},
+            'prtouch': {'register_as_probe': str(primary), **probe_options},
             'printer': {'kinematics': 'corexy'},
             'stepper_z': {'position_min': '-2.', 'position_max': '350.'}})
         self.config = ConfigWrapper(printer, parser, {}, 'prtouch')
@@ -49,8 +48,6 @@ class PRTouchTests(unittest.TestCase):
         self.heater.lookup_heater.return_value.get_temp.return_value = (
             25., 0.)
         self.box = printer.objects['box'] = mock.Mock()
-        self.box.change_engine.can_wipe_loaded_print_filament.return_value = (
-            False)
         self.box.hotend_filament.return_value = None
         self.box.get_filament_sensor_state.return_value = (None, None)
         self.box.travel_velocity = 1800.
@@ -459,7 +456,7 @@ class PRTouchTests(unittest.TestCase):
                     self.printer.gcode.run_script_from_command.call_args_list]
         self.assertEqual(commands, self.TOUCH_CLEAN)
 
-    def test_precise_clean_uses_previous_material_even_without_filament(self):
+    def test_precise_clean_uses_touch_temperature_with_filament_history(self):
         self.box.get_filament_sensor_state.return_value = (False, None)
         self.box.hotend_filament.return_value = {
             'temperature': 245, 'material': 'PETG'}
@@ -472,18 +469,20 @@ class PRTouchTests(unittest.TestCase):
 
         self.wrapper.cmd_HOME_Z_PRECISE(command)
 
+        self.box.hotend_filament.assert_not_called()
         commands = [call.args[0] for call in
                     self.printer.gcode.run_script_from_command.call_args_list]
-        self.assertEqual(commands[1], 'M109 S245')
-        self.assertEqual(commands[-1], 'M104 S0')
+        self.assertEqual(commands, [
+            'BOX_GO_TO_WASTEBIN', 'M109 S140', 'NOZZLE_CLEAN RETURN=0',
+            'M104 S0'])
 
-    def test_touch_temperature_override_does_not_heat_twice(self):
+    def test_hot_clean_override_cools_to_touch_temperature(self):
         self.printer.objects['toolhead'].get_status.return_value = {
             'homed_axes': 'xyz'}
         command = mock.Mock()
         command.get_int.side_effect = lambda key, default=0, **kw: default
         command.get_float.side_effect = (
-            lambda key, default=None, **kw: 140.
+            lambda key, default=None, **kw: 175.
             if key == 'CLEAN_TEMP' else default)
         self.wrapper._managed_home = mock.Mock()
 
@@ -491,8 +490,9 @@ class PRTouchTests(unittest.TestCase):
 
         commands = [call.args[0] for call in
                     self.printer.gcode.run_script_from_command.call_args_list]
-        self.assertEqual([c for c in commands if c.startswith('M109')],
-                         ['M109 S140'])
+        self.assertEqual(commands, [
+            'BOX_GO_TO_WASTEBIN', 'M109 S175', 'NOZZLE_CLEAN RETURN=0',
+            'M109 S140', 'NOZZLE_CLEAN RETURN=0 SCRUB=0', 'M104 S0'])
 
     def test_precise_clean_restores_nozzle_target_after_failure(self):
         self.printer.objects['toolhead'].get_status.return_value = {
@@ -535,9 +535,8 @@ class PRTouchTests(unittest.TestCase):
         self.assertEqual(self.printer.objects['toolhead'].dwell.call_args,
                          mock.call(2.0))
 
-    def test_prepare_z_wipes_repeat_filament_at_touch_temp(self):
-        self.box.change_engine.can_wipe_loaded_print_filament.return_value = (
-            True)
+    def test_prepare_z_wipes_at_touch_temp_with_legacy_fallback(self):
+        self.build(clean_fallback_temperature='220')
         command = mock.Mock()
         command.get_int.side_effect = lambda key, default=0, **kw: default
         command.get_float.side_effect = lambda key, default=None, **kw: default
@@ -552,8 +551,6 @@ class PRTouchTests(unittest.TestCase):
             'HOME_Z_PRECISE CLEAN=0', 'M104 S0'])
 
     def test_print_z_waits_at_wastebin_then_wipes_before_probing(self):
-        self.box.change_engine.can_wipe_loaded_print_filament.return_value = (
-            True)
         warmup = self.printer.objects['k2_print_warmup'] = mock.Mock()
         warmup.max_chamber_target = 60.
         command = mock.Mock()

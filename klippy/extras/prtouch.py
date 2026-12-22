@@ -159,9 +159,8 @@ class PRTouchEndstopWrapper:
         self.sample_count = config.getint("samples", 1, minval=1)
         self.touch_temperature = config.getfloat(
             "touch_temperature", 140.0, above=0.0, maxval=150.0)
-        self.clean_fallback_temperature = config.getfloat(
-            "clean_fallback_temperature", 220.0,
-            minval=self.touch_temperature)
+        # Accept this option in previously installed profiles.
+        config.get("clean_fallback_temperature", None)
         self.samples_result = config.getchoice(
             "samples_result", ["median", "average"], "average"
         )
@@ -1168,13 +1167,9 @@ class PRTouchEndstopWrapper:
             raise self.printer.command_error(
                 "Precise Z cleaning requires the nozzle service area")
         detected, sensor_error = box.get_filament_sensor_state()
-        previous = box.hotend_filament()
-        if clean_temp is None:
-            clean_temp = (previous.get("temperature") if previous else None)
-        if clean_temp is None:
-            clean_temp = self.clean_fallback_temperature
-        clean_temp = float(clean_temp)
         touch_temp = self.touch_temperature
+        if clean_temp is None:
+            clean_temp = touch_temp
         if clean_temp < touch_temp:
             clean_temp = touch_temp
         if not math.isfinite(clean_temp):
@@ -1258,12 +1253,6 @@ class PRTouchEndstopWrapper:
         if bed_temp is not None:
             self.gcode.run_script_from_command("M140 S%g" % bed_temp)
         self.gcode.run_script_from_command("HOME_IF_NEEDED AXIS=XYZ")
-        if clean_temp is None:
-            box = self.printer.lookup_object("box", None)
-            if (box is not None
-                    and box.change_engine.can_wipe_loaded_print_filament()):
-                clean_temp = self.touch_temperature
-
         # Resolve the operation's policy once. Warmup and standalone
         # callers execute the same prepared-reference sequence.
         prepare = partial(
