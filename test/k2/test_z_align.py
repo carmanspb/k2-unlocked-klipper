@@ -10,7 +10,7 @@ from unittest import mock
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'klippy'))
-from extras import z_align, probe
+from extras import z_align, probe, z_tilt
 from configfile import ConfigWrapper
 from pins import PrinterPins
 from test_motor_control import Printer, Reactor
@@ -24,6 +24,7 @@ class ZAlignTests(unittest.TestCase):
         align.reactor = Reactor()
         align.gcode = mock.Mock()
         align._toolhead = None
+        align._z_tilt = None
         align._ensure_ready = mock.Mock()
         align._homing_session_aborted = lambda: False
         align._step_distance = .01
@@ -191,7 +192,17 @@ class ZConfigTests(unittest.TestCase):
             align._handle_connect()
             subscription.unregister.assert_called_once()
             self.assertEqual(align._read_toggles_per_step(), 2)
-            self.assertEqual(align._tilt_bias, 0.0)
+            self.assertIsNone(align._tilt_bias)
+
+    def test_first_learned_zero_bias_is_saved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            align, printer = self.build(directory)
+            configfile = printer.objects['configfile'] = mock.Mock()
+            configfile.get_status.return_value = {
+                'save_config_pending_items': {}}
+            align._save_tilt_bias(0.)
+            configfile.set.assert_called_once_with(
+                'z_align', 'tilt_bias', '0.000000')
 
     def test_learned_bias_saves_only_when_changed_without_restart(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -359,6 +370,24 @@ class ZRiseTests(unittest.TestCase):
         ])
         kin = self.align._toolhead.get_kinematics()
         self.assertEqual((kin.max_z_velocity, kin.max_z_accel), (20., 50.))
+
+    def test_monitored_rise_makes_saved_bias_available_for_prints(self):
+        align = self.align
+        del align._apply_tilt_bias
+        status = z_tilt.ZAdjustStatus(align.printer)
+        align._z_tilt = mock.Mock(z_status=status)
+        align.settle_drop_speed = 10.
+        move = mock.Mock(triggered_endstops=())
+        for bias in (None, 0., .125):
+            with self.subTest(bias=bias):
+                align._state = 'prepared'
+                status.reset()
+                align._tilt_bias = bias
+                with mock.patch('extras.homing.HomingMove', return_value=move):
+                    self.assertTrue(align.perform_blocking_rise())
+                self.assertEqual(status.applied, bias is not None)
+        align._z_tilt.z_helper.adjust_steppers.assert_called_once_with(
+            [0., .125], 10.)
 
     def test_monitored_rise_blows_side_fan_and_slows_near_bed(self):
         align = self.align

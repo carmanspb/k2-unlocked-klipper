@@ -68,7 +68,7 @@ class ZAdjustHelper:
 
 class ZAdjustStatus:
     def __init__(self, printer):
-        self.reset()
+        self.applied = False
         printer.register_event_handler("stepper_enable:motor_off",
                                         self._motor_off)
     def check_retry_result(self, retry_result):
@@ -77,7 +77,6 @@ class ZAdjustStatus:
         return retry_result
     def reset(self):
         self.applied = False
-        self.print_temperatures = None
     def get_status(self, eventtime):
         return {'applied': self.applied}
     def _motor_off(self):

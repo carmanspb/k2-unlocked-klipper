@@ -584,7 +584,7 @@ class PRTouchTests(unittest.TestCase):
             'TEST_FINISH_WARMUP', 'NOZZLE_CLEAN RETURN=0 SCRUB=0',
             'HOME_Z_PRECISE CLEAN=0', 'M104 S0'])
 
-    def test_print_z_reuses_only_verified_tilt_for_matching_targets(self):
+    def test_print_z_reuses_applied_tilt_even_when_targets_change(self):
         printer = self.printer
         status = z_tilt.ZAdjustStatus(printer)
         printer.objects['z_tilt'] = mock.Mock(z_status=status)
@@ -615,9 +615,8 @@ class PRTouchTests(unittest.TestCase):
 
         prepare(True)
         prepare(False)
-        prepare(True, bed='70')
         prepare(False, bed='70')
-        prepare(True, bed='70', chamber='40')
+        prepare(False, bed='70', chamber='40')
         printer.send_event('stepper_enable:motor_off')
         prepare(True, bed='70', chamber='40')
         status.stepper_enable_changed(0., False)
