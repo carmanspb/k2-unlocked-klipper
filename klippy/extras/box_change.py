@@ -2696,12 +2696,11 @@ class BoxChangeEngine:
         return self.printer.lookup_object("virtual_sdcard").is_cmd_from_sd()
 
     def _is_print_active(self):
-        if self.printer.lookup_object("print_stats").state in (
-            "printing",
-            "paused",
-        ):
+        stats = self.printer.lookup_object("print_stats", None)
+        if stats is not None and stats.state in ("printing", "paused"):
             return True
-        return self.printer.lookup_object("virtual_sdcard").is_active()
+        sd = self.printer.lookup_object("virtual_sdcard", None)
+        return sd is not None and sd.is_active()
 
     def _is_print_paused(self):
         if self.pause_resume.is_paused:

@@ -1369,7 +1369,8 @@ class Box:
             # Served several times a second: log once until it recovers.
             self._log_contained("status", exc, repeat=False)
             if self.last_status is not None:
-                return dict(self.last_status, data_ready=False)
+                return dict(self.last_status, data_ready=False,
+                            print_locked_slots=None)
             return self._empty_status()
         self._clear_contained("status")
         self.last_status = status
@@ -1420,6 +1421,7 @@ class Box:
                 "active_tool": None,
                 "active_slot": None,
             },
+            "print_locked_slots": None,
             "data_ready": False,
             "temp_c": None,
             "humidity_pct": None,
@@ -1470,6 +1472,7 @@ class Box:
             "print_mapping_version": 1,
             "print_info": self.print_info,
             "print_mapping": self.change_engine.mapping_status(),
+            "print_locked_slots": self._print_locked_slots(),
             "data_ready": snap.data_ready,
             # Legacy, see docs/K2-adaptation/cfs.md: per-box data is in boxes.
             "temp_c": snap.temp_c,
@@ -2394,6 +2397,37 @@ class Box:
     def cmd_wastebin(self, gcmd):
         self.move_to_wastebin()
 
+    def _print_locked_slots(self):
+        engine = self.change_engine
+        if not engine._is_print_active():
+            return []
+        if engine.mapping_filename is None:
+            # Tool commands can still select physical slots by index.
+            return None
+        slots = set(engine.tool_map.values())
+        slots.update((engine.active_slot, self.snapshot.loaded_slot,
+                      self.path_owner))
+        if engine.pending is not None and engine.pending.print_context:
+            slots.update((engine.pending.source, engine.pending.target))
+        if engine.resume_recovery is not None:
+            slots.add(engine.resume_recovery.target)
+        return sorted(slot for slot in slots if slot is not None and slot >= 0)
+
+    def _check_slot_edit(self, gcmd, slot):
+        if not gcmd.get_int("GUARD_PRINT", 0, minval=0, maxval=1):
+            return
+        locked = self._print_locked_slots()
+        if locked is None:
+            raise gcmd.error(
+                "[CFS]: The current print has no confirmed slot assignments"
+            )
+        if slot in locked:
+            raise gcmd.error(
+                "[CFS]: This slot is assigned to the current print"
+            )
+        if self.operation_depth or self.change_engine.running_operation():
+            raise gcmd.error("[CFS]: Wait for the filament operation to finish")
+
     def cmd_slot_set(self, gcmd):
         slot = gcmd.get_int(
             "SLOT", None, minval=0, maxval=MAX_ADDRESSES * SLOTS_PER_BOX
@@ -2402,6 +2436,7 @@ class Box:
             raise gcmd.error("[CFS]: SLOT is required")
         if not self.is_valid_slot(slot):
             raise gcmd.error("[CFS]: %s is not online" % self.slot_label(slot))
+        self._check_slot_edit(gcmd, slot)
         material = self._param(gcmd, "MATERIAL")
         if not material:
             raise gcmd.error("[CFS]: MATERIAL is required")
@@ -2439,6 +2474,7 @@ class Box:
             raise gcmd.error("[CFS]: SLOT is required")
         if not self.is_valid_slot(slot):
             raise gcmd.error("[CFS]: %s is not online" % self.slot_label(slot))
+        self._check_slot_edit(gcmd, slot)
         self.clear_profile(slot)
         self._info(gcmd, "Cleared %s profile" % self.slot_label(slot))
 
