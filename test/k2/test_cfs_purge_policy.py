@@ -59,6 +59,7 @@ class PurgePolicyTest(unittest.TestCase):
         self.engine.matrix = [[0., 120.], [100., 0.]]
         self.engine._parsed_is_current = lambda: True
         self.assertAlmostEqual(self.length(0, 1), 120. / FILAMENT_AREA)
+        self.assertAlmostEqual(self.length(1, 0), 100. / FILAMENT_AREA)
 
     def test_plain_sd_tool_change_detects_tower_purge_in_its_own_block(self):
         engine = self.engine

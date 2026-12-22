@@ -63,15 +63,15 @@ configured thermal-expansion compensation. The K2 `G28 Z` sequence still uses
 the probe for a single-contact home.
 
 The precision mode defaults to three accepted contacts. Shared `PREPARE_Z`
-clears the mesh, homes missing axes, moves the nozzle to the waste area,
-heats it to the last known material temperature (or the 220 C fallback),
-scrubs it, cools it to the configured touch temperature (140 C by default),
-and gives it a final scraper pass. It holds that temperature during the
-pause, Z motor alignment when present, and
+clears the mesh, homes missing axes, and wipes the nozzle at the waste area
+at the configured touch temperature (140 C by default). It holds that
+temperature through the pause, Z motor alignment when present, and
 `HOME_Z_PRECISE CLEAN=0`. The original nozzle target is restored even if
 preparation or probing fails. `CLEAN_TEMP` overrides the cleaning temperature
-for a standalone command or `PREPARE_Z`. No filament is extruded, and a clear
-filament sensor does not skip cleaning because residue may remain on the tip.
+for a standalone command or `PREPARE_Z`. A hotter override gets a final
+scraper pass after cooling back to the touch temperature. The wipe runs
+without extrusion and with either filament sensor state, since residue may
+remain on the tip.
 `START_PRINT` and the K2 Plus `Z_TILT_ADJUST` use this same path.
 Standalone `Z_TILT_ADJUST` starts heating the bed to its configured target
 (40 C by default) before homing. It waits for the bed after the nozzle wipe
