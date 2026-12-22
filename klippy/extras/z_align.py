@@ -860,6 +860,8 @@ class ZAlign:
         self._toolhead.wait_moves()
         homing._check_homing_cancelled()
         self._toolhead.get_kinematics().clear_homing_state("z")
+        if self._z_tilt is not None:
+            self._z_tilt.z_status.reset()
         self._learn_delta = None
         self._bottom_anchor = None
         self._reset_runtime()

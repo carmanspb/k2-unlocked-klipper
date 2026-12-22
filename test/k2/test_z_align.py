@@ -332,6 +332,21 @@ class ZRiseTests(unittest.TestCase):
         align._tilt_bias = 0.
         align._z_tilt = None
 
+    def test_bottom_alignment_invalidates_previously_verified_tilt(self):
+        align = self.align
+        align._state = 'idle'
+        align._z_tilt = mock.Mock()
+        align._timer = object()
+        align._enable_z_align_steppers = mock.Mock(return_value=12.)
+        align.printer.objects['homing'] = mock.Mock(
+            has_active_homing_session=mock.Mock(return_value=True))
+        align.printer.objects['motor_control'].is_ready = True
+
+        self.assertTrue(align.start_prepare())
+
+        align._z_tilt.z_status.reset.assert_called_once_with()
+        self.assertEqual(align._state, 'mcu_start')
+
     def test_monitored_rise_restores_limits(self):
         move = mock.Mock(triggered_endstops=())
         with mock.patch('extras.homing.HomingMove', return_value=move):

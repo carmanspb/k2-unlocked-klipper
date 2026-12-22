@@ -9,8 +9,9 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'klippy'))
 from configfile import ConfigWrapper
+from gcode import GCodeCommand
 from pins import PrinterPins
-from extras import prtouch, homing
+from extras import prtouch, homing, z_tilt
 from test_managed_homing import EventPrinter
 
 
@@ -582,6 +583,46 @@ class PRTouchTests(unittest.TestCase):
             'BOX_GO_TO_WASTEBIN', 'M109 S140', 'NOZZLE_CLEAN RETURN=0',
             'TEST_FINISH_WARMUP', 'NOZZLE_CLEAN RETURN=0 SCRUB=0',
             'HOME_Z_PRECISE CLEAN=0', 'M104 S0'])
+
+    def test_print_z_reuses_only_verified_tilt_for_matching_targets(self):
+        printer = self.printer
+        status = z_tilt.ZAdjustStatus(printer)
+        printer.objects['z_tilt'] = mock.Mock(z_status=status)
+        printer.objects['toolhead'].get_status.return_value = {
+            'homed_axes': 'xyz'}
+        warmup = printer.objects['k2_print_warmup'] = mock.Mock(
+            max_chamber_target=60.)
+        warmup.warmup.side_effect = lambda *args: args[-1]()
+        run_script = printer.gcode.run_script_from_command
+
+        def run(script):
+            if script == 'Z_TILT_ADJUST_BASE SAMPLES=3':
+                status.reset()
+                status.check_retry_result('done')
+
+        run_script.side_effect = run
+
+        def prepare(should_probe, bed='60', chamber='0', **params):
+            run_script.reset_mock()
+            command = GCodeCommand(printer.gcode, 'PREPARE_PRINT_Z', '',
+                                   dict(params, BED_TEMP=bed,
+                                        CHAMBER_TEMP=chamber), False)
+            self.wrapper.cmd_PREPARE_PRINT_Z(command)
+            scripts = [call.args[0] for call in run_script.call_args_list]
+            self.assertEqual('Z_TILT_ADJUST_BASE SAMPLES=3' in scripts,
+                             should_probe)
+            self.assertIn('HOME_Z_PRECISE CLEAN=0', scripts)
+
+        prepare(True)
+        prepare(False)
+        prepare(True, bed='70')
+        prepare(False, bed='70')
+        prepare(True, bed='70', chamber='40')
+        printer.send_event('stepper_enable:motor_off')
+        prepare(True, bed='70', chamber='40')
+        status.stepper_enable_changed(0., False)
+        prepare(True, bed='70', chamber='40')
+        prepare(True, bed='70', chamber='40', TILT='1')
 
     def test_current_xy_requires_known_xyz_before_cleaning(self):
         self.printer.objects['toolhead'].get_status.return_value = {

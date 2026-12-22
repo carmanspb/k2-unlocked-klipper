@@ -68,7 +68,7 @@ class ZAdjustHelper:
 
 class ZAdjustStatus:
     def __init__(self, printer):
-        self.applied = False
+        self.reset()
         printer.register_event_handler("stepper_enable:motor_off",
                                         self._motor_off)
     def check_retry_result(self, retry_result):
@@ -77,10 +77,15 @@ class ZAdjustStatus:
         return retry_result
     def reset(self):
         self.applied = False
+        self.print_temperatures = None
     def get_status(self, eventtime):
         return {'applied': self.applied}
     def _motor_off(self):
         self.reset()
+
+    def stepper_enable_changed(self, print_time, enabled):
+        if not enabled:
+            self.reset()
 
 class RetryHelper:
     def __init__(self, config, error_msg_extra = ""):
@@ -134,11 +139,19 @@ class ZTilt:
         self.probe_helper.minimum_points(2)
         self.z_status = ZAdjustStatus(self.printer)
         self.z_helper = ZAdjustHelper(config, len(self.z_positions))
+        self.printer.register_event_handler("klippy:connect",
+                                            self._watch_z_stepper_enables)
         # Register Z_TILT_ADJUST command
         gcode = self.printer.lookup_object('gcode')
         gcode.register_command('Z_TILT_ADJUST', self.cmd_Z_TILT_ADJUST,
                                desc=self.cmd_Z_TILT_ADJUST_help)
     cmd_Z_TILT_ADJUST_help = "Adjust the Z tilt"
+    def _watch_z_stepper_enables(self):
+        enable = self.printer.lookup_object('stepper_enable')
+        for stepper in self.z_helper.z_steppers:
+            enable.lookup_enable(stepper.get_name()).register_state_callback(
+                self.z_status.stepper_enable_changed)
+
     def cmd_Z_TILT_ADJUST(self, gcmd):
         self.z_status.reset()
         self.retry_helper.start(gcmd)
