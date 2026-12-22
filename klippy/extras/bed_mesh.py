@@ -663,6 +663,8 @@ class BedMeshCalibrate:
         self._profile_name = gcmd.get('PROFILE', "default")
         if not self._profile_name.strip():
             raise gcmd.error("Value for parameter 'PROFILE' must be specified")
+        if not gcmd.get_int("SAVE_PROFILE", 1, minval=0, maxval=1):
+            self._profile_name = None
         self.bedmesh.set_mesh(None)
         try:
             self.update_config(gcmd)

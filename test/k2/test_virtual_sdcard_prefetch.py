@@ -35,6 +35,54 @@ class PrefetchTest(unittest.TestCase):
             self.assertTrue(stop.is_set())
             prefetch_file.close()
 
+    def test_read_calibration_bounds_from_the_print_header(self):
+        header = b"; MINX = 10.5\r\n; MINY = 20\n; MAXX = 90\n; MAXY = 110\n"
+        start = b"START_PRINT BED_TEMP=60 EXTRUDER_TEMP=220\n"
+        self.assertEqual(virtual_sdcard.read_print_bounds(header + start),
+                         (10.5, 20., 90., 110.))
+        for invalid in (header, start + header,
+                        header.replace(b"MAXY = 110", b"MAXY = 10") + start,
+                        b"; MINX = 10\n" + header + start):
+            self.assertIsNone(virtual_sdcard.read_print_bounds(invalid))
+
+    def test_calibration_stays_with_the_file_that_requested_it(self):
+        sd = virtual_sdcard.VirtualSD.__new__(virtual_sdcard.VirtualSD)
+        sd.current_file = sd.work_timer = None
+        sd.file_error_pending = False
+        sd.gcode = mock.Mock()
+        sd.gcode.get_status.return_value = {
+            "commands": {"_PREPARE_PRINT_MESH": {}}
+        }
+        sd.reactor = mock.Mock()
+        sd.printer = mock.Mock()
+        sd.print_stats = mock.Mock()
+        sd.do_resume = mock.Mock()
+        sd.executor = SimpleNamespace(
+            submit=lambda function, *args, **kwargs: function(*args, **kwargs),
+            wrap_obj=lambda file: file,
+        )
+        command = mock.Mock()
+        command.get.side_effect = ["checked.gcode", "unchecked.gcode"]
+        command.get_int.side_effect = [1, 0]
+        text = ("; MINX = 10\n; MINY = 20\n"
+                "; MAXX = 90\n; MAXY = 110\nSTART_PRINT\n")
+        with tempfile.TemporaryDirectory() as directory:
+            sd.sdcard_dirname = directory
+            for name in ("checked.gcode", "unchecked.gcode"):
+                with open(os.path.join(directory, name), "w") as file:
+                    file.write(text)
+            try:
+                sd.cmd_SDCARD_PRINT_FILE(command)
+                self.assertTrue(sd.get_status(0)["calibrate"])
+                self.assertEqual(sd.get_status(0)["print_bounds"],
+                                 (10, 20, 90, 110))
+                self.assertEqual(sd.current_file.readline(), "; MINX = 10\n")
+                sd.cmd_SDCARD_PRINT_FILE(command)
+                self.assertFalse(sd.get_status(0)["calibrate"])
+                self.assertIsNone(sd.get_status(0)["print_bounds"])
+            finally:
+                sd._reset_file()
+
 
 class BedInspectionRetryTest(unittest.TestCase):
     def setUp(self):
@@ -251,7 +299,8 @@ class BedInspectionRetryTest(unittest.TestCase):
                 sd._load_file = lambda *a, **kw: setattr(
                     sd, "current_file", io.StringIO("END_PRINT\n"))
                 sd.cmd_SDCARD_PRINT_FILE(mock.Mock(
-                    get=mock.Mock(return_value="next.gcode")))
+                    get=mock.Mock(return_value="next.gcode"),
+                    get_int=mock.Mock(return_value=0)))
                 sd.work_handler(0.)
                 sd.gcode.run_script.assert_called_with("END_PRINT")
                 sd.print_stats.note_complete.assert_called_once()

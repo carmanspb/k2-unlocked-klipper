@@ -6,7 +6,9 @@
 import _thread
 import io
 import logging
+import math
 import os
+import re
 import sys
 import threading
 
@@ -19,6 +21,35 @@ VALID_GCODE_EXTS = ["gcode", "g", "gco"]
 # writes keep it busy.
 PREFETCH_AHEAD = 1 << 20
 PREFETCH_CHUNK = 64 << 10
+
+# Creality K2 slicer profiles can declare first-layer bounds, including the
+# prime tower, before START_PRINT. Object polygons alone can omit the tower.
+PRINT_HEADER_SIZE = 512 << 10
+PRINT_BOUND = re.compile(
+    rb"^;[ \t]*(MINX|MINY|MAXX|MAXY)[ \t]*=[ \t]*"
+    rb"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)[ \t]*$"
+)
+
+
+def read_print_bounds(header):
+    bounds = {}
+    for line in header.splitlines():
+        if line.lstrip().upper().split(None, 1)[:1] == [b"START_PRINT"]:
+            break
+        match = PRINT_BOUND.fullmatch(line)
+        if match is None:
+            continue
+        axis, value = match.groups()
+        if axis in bounds:
+            return None
+        bounds[axis] = float(value)
+    else:
+        return None
+    if len(bounds) != 4 or not all(map(math.isfinite, bounds.values())):
+        return None
+    if bounds[b"MINX"] >= bounds[b"MAXX"] or bounds[b"MINY"] >= bounds[b"MAXY"]:
+        return None
+    return tuple(bounds[axis] for axis in (b"MINX", b"MINY", b"MAXX", b"MAXY"))
 
 DEFAULT_ERROR_GCODE = """
 {% if 'heaters' in printer %}
@@ -33,6 +64,8 @@ class VirtualSD:
         sd = config.get('path')
         self.sdcard_dirname = os.path.normpath(os.path.expanduser(sd))
         self.current_file = None
+        self.calibrate = False
+        self.print_bounds = None
         self.file_position = self.file_size = 0
         # Print Stat Tracking
         self.print_stats = self.printer.load_object(config, 'print_stats')
@@ -126,6 +159,8 @@ class VirtualSD:
             'is_active': self.is_active(),
             'file_position': self.file_position,
             'file_size': self.file_size,
+            'calibrate': self.current_file is not None and self.calibrate,
+            'print_bounds': self.print_bounds if self.current_file else None,
         }
     def file_path(self):
         if self.current_file:
@@ -207,12 +242,24 @@ class VirtualSD:
     def cmd_SDCARD_PRINT_FILE(self, gcmd):
         if self.work_timer is not None:
             raise gcmd.error("SD busy")
+        calibrate = self.requested_calibration(gcmd)
         self._reset_file()
         filename = gcmd.get("FILENAME")
         if filename[0] == '/':
             filename = filename[1:]
-        self._load_file(gcmd, filename, check_subdirs=True)
+        self._load_file(gcmd, filename, check_subdirs=True, calibrate=calibrate)
         self.do_resume()
+    def requested_calibration(self, gcmd):
+        calibrate = gcmd.get_int("CALIBRATE", 0, minval=0, maxval=1)
+        if calibrate:
+            status = self.gcode.get_status(self.reactor.monotonic())
+            commands = status["commands"]
+            if "_PREPARE_PRINT_MESH" not in commands:
+                raise gcmd.error(
+                    "Update the printer configuration "
+                    "to calibrate before printing"
+                )
+        return bool(calibrate)
     def cmd_M20(self, gcmd):
         # List SD card
         files = self.get_file_list()
@@ -232,7 +279,7 @@ class VirtualSD:
         if filename.startswith('/'):
             filename = filename[1:]
         self._load_file(gcmd, filename)
-    def _load_file(self, gcmd, filename, check_subdirs=False):
+    def _load_file(self, gcmd, filename, check_subdirs=False, calibrate=False):
         files = self.get_file_list(check_subdirs)
         flist = [f[0] for f in files]
         files_by_lower = { fname.lower(): fname for fname, fsize in files }
@@ -247,6 +294,10 @@ class VirtualSD:
             f.seek(0, os.SEEK_END)
             fsize = f.tell()
             f.seek(0)
+            bounds = None
+            if calibrate:
+                bounds = read_print_bounds(f.read(PRINT_HEADER_SIZE))
+                f.seek(0)
             f = io.TextIOWrapper(f, newline='')
         except:
             logging.exception("virtual_sdcard file open")
@@ -254,6 +305,8 @@ class VirtualSD:
         gcmd.respond_raw("File opened:%s Size:%d" % (filename, fsize))
         gcmd.respond_raw("File selected")
         self.current_file = f
+        self.calibrate = bool(calibrate)
+        self.print_bounds = bounds
         self.file_position = 0
         self.file_size = fsize
         self.print_stats.set_current_file(filename)
