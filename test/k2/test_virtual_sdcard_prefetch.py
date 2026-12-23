@@ -91,12 +91,17 @@ class BedInspectionRetryTest(unittest.TestCase):
         sd.prefetch_stop = None
         sd._start_prefetch = mock.Mock()
         sd.current_file = io.StringIO("M107\nSTART_PRINT BED_TEMP=70\nG1 X1\n")
+        sd.current_file.name = "test.gcode"
         sd.file_position = sd.next_file_position = 0
+        sd.file_size = len(sd.current_file.getvalue())
+        sd.calibrate = False
+        sd.print_bounds = None
         sd.work_timer = object()
         sd.file_error_pending = False
         sd.must_pause_work = sd.cmd_from_sd = False
         sd.dispatch_line = None
         sd.bed_inspection_retry_pending = False
+        sd.retrying_bed_inspection = False
         sd.reactor = mock.Mock()
         sd.gcode = mock.Mock(error=CommandError)
         sd.gcode.get_mutex.return_value.test.return_value = False
@@ -144,10 +149,11 @@ class BedInspectionRetryTest(unittest.TestCase):
         attempted = []
 
         def dispatch(line):
-            attempted.append(line)
+            retrying = sd.get_status(0.)["retrying_bed_inspection"]
+            attempted.append((line, retrying))
             if line == start:
                 self.assertTrue(sd.is_dispatching_print_start())
-                if attempted.count(start) < 3:
+                if attempted.count((start, True)) < 2:
                     raise BedInspectionRetry("Bed debris")
 
         sd.gcode.run_script.side_effect = dispatch
@@ -160,9 +166,12 @@ class BedInspectionRetryTest(unittest.TestCase):
             with self.assertRaisesRegex(CommandError, "Retry homing"):
                 sd.cmd_M26(mock.Mock())
             sd.retry_bed_inspection()
+            self.assertFalse(sd.get_status(0.)["retrying_bed_inspection"])
 
         sd.work_handler(0.)
-        self.assertEqual(attempted, ["M107", start, start, start, "G1 X1"])
+        self.assertEqual(attempted, [
+            ("M107", False), (start, False), (start, True), (start, True),
+            ("G1 X1", False)])
         self.assertEqual(sd.print_stats.note_pause.call_count, 2)
         sd.print_stats.note_complete.assert_called_once()
         sd.print_stats.note_error.assert_not_called()
