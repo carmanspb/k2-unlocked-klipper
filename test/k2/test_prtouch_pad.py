@@ -7,6 +7,8 @@ from unittest import mock
 
 import test_prtouch
 from extras import extended_zone_transform
+from extras.display_status import DisplayStatus
+from test_thermal_supervision import config_for
 from configfile import ConfigFileReader, ConfigWrapper
 from gcode import GCodeCommand, CommandError
 
@@ -131,11 +133,208 @@ class PadTests(unittest.TestCase):
     def strokes(self):
         return [e for e in self.events if isinstance(e, tuple)]
 
+    def test_automatic_pad_activity_clears_after_success_or_failure(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                self.build(175)
+                display = DisplayStatus(config_for(self.printer,
+                                                    'display_status'))
+                self.printer.objects['display_status'] = display
+                self.printer.objects['box'].get_activity.return_value = None
+
+                def contact(*args):
+                    self.assertEqual((display.get_status(0.)['activity']
+                                      or {}).get('phase'),
+                                     'cleaning_nozzle')
+                    if fail:
+                        raise CommandError('pad contact failed')
+                    return self.contact(*args)
+
+                self.probe.probing_move.side_effect = contact
+                if fail:
+                    with self.assertRaisesRegex(CommandError,
+                                                'pad contact failed'):
+                        self.invoke()
+                    self.assertNotIn('final', self.events)
+                else:
+                    self.invoke()
+                    self.assertIn('final', self.events)
+                self.assertIsNone(display.get_status(0.)['activity'])
+
+    def route_cleaning(self):
+        box = self.printer.objects['box']
+        box.service_zone = self.probe._extended_zone
+        box.travel_velocity = 1800.
+
+        def run(line):
+            if line == 'BOX_GO_TO_WASTEBIN':
+                zone = self.probe._extended_zone
+                zone.manual_move(
+                    [(zone.safe_x_min + zone.safe_x_max) / 2.,
+                     zone.extended_y_max - 1., None], 30.)
+            self.run_script(line)
+
+        self.printer.gcode.run_script_from_command.side_effect = run
+
+    def test_print_start_goes_from_wastebin_to_pad_before_center(self):
+        for center in (175, 150):
+            for side in ('right', 'left'):
+                for tilt in ('absent', 'reused'):
+                    with self.subTest(center=center, side=side, tilt=tilt):
+                        self.build(center, side)
+                        self.route_cleaning()
+                        if tilt == 'reused':
+                            self.printer.objects['z_tilt'] = mock.Mock(
+                                z_status=mock.Mock(applied=True))
+                        self.invoke()
+                        before_pad = self.moves[:self.contact_move_index]
+                        self.assertNotIn((center, center, 5.), before_pad)
+                        self.assertEqual(self.position[:2], [center, center])
+                        self.assertEqual(len(self.contacts), 1)
+                        self.assertEqual(self.events.count('final'), 1)
+
+    def test_fresh_print_tilt_uses_scratched_nozzle_without_center_detour(self):
+        for params in ({}, {'TILT': '1'}):
+            with self.subTest(params=params):
+                self.build(175)
+                self.route_cleaning()
+                self.printer.objects['z_tilt'] = mock.Mock(
+                    z_status=mock.Mock(applied=bool(params)))
+                run = self.printer.gcode.run_script_from_command.side_effect
+
+                def tilt(line):
+                    if line.startswith('Z_TILT_ADJUST_BASE '):
+                        self.assertEqual(self.position[:2], [175., 175.])
+                        self.move([100., 200., 5.], 30.)
+                    run(line)
+
+                self.printer.gcode.run_script_from_command.side_effect = tilt
+                self.invoke(**params)
+                self.assertLess(
+                    self.events.index(self.strokes()[-1]),
+                    self.events.index('Z_TILT_ADJUST_BASE SAMPLES=3'))
+                self.assertNotIn((175., 175., 5.),
+                                 self.moves[:self.contact_move_index])
+                self.assertEqual(self.events.count('final'), 1)
+
+    def test_print_start_routes_to_center_when_pad_is_unavailable(self):
+        for reason in ('disabled', 'secondary', 'invalid', 'no_sequence'):
+            with self.subTest(reason=reason):
+                self.build(175)
+                self.route_cleaning()
+                if reason == 'disabled':
+                    self.probe.auto_scrub = False
+                elif reason == 'secondary':
+                    self.probe.register_as_probe = False
+                elif reason == 'invalid':
+                    self.probe.scrub_y_max = 500.
+                else:
+                    del self.printer.objects['k2_homing_sequence']
+                self.invoke()
+                self.assertFalse(self.contacts)
+                self.assertEqual(self.position[:2], [175., 175.])
+                self.assertEqual(self.events.count('final'), 1)
+
+    def test_motor_off_during_soak_prevents_tilt_reuse(self):
+        self.route_cleaning()
+        status = mock.Mock(applied=True)
+        self.printer.objects['z_tilt'] = mock.Mock(z_status=status)
+
+        def warmup(*args):
+            def finish():
+                status.applied = False
+            args[-1](finish)
+
+        self.printer.objects['k2_print_warmup'].warmup.side_effect = warmup
+        self.invoke()
+        self.assertIn('Z_TILT_ADJUST_BASE SAMPLES=3', self.events)
+
+    def test_standalone_bed_wait_and_clean_finish_before_pad_and_tilt(self):
+        self.route_cleaning()
+        self.printer.objects['z_tilt'] = mock.Mock()
+        self.invoke('PREPARE_Z', BED_TEMP='60', TILT='1')
+        for before, after in (
+                ('M190 S60', 'NOZZLE_CLEAN RETURN=0 SCRUB=0'),
+                ('NOZZLE_CLEAN RETURN=0 SCRUB=0', 'tap'),
+                (self.strokes()[-1], 'Z_TILT_ADJUST_BASE SAMPLES=3'),
+                ('Z_TILT_ADJUST_BASE SAMPLES=3', 'final')):
+            self.assertLess(self.events.index(before), self.events.index(after))
+        self.assertNotIn((175., 175., 5.),
+                         self.moves[:self.contact_move_index])
+
+    def test_failed_pad_contact_prevents_tilt_and_precise_home(self):
+        for name in ('PREPARE_Z', 'PREPARE_PRINT_Z'):
+            with self.subTest(name=name):
+                self.build(175)
+                self.route_cleaning()
+                self.printer.objects['z_tilt'] = mock.Mock()
+                self.probe.probing_move.side_effect = CommandError('pad failed')
+                with self.assertRaisesRegex(CommandError, 'pad failed'):
+                    self.invoke(name, TILT='1')
+                self.assertNotIn('Z_TILT_ADJUST_BASE SAMPLES=3', self.events)
+                self.assertNotIn('final', self.events)
+                self.assertEqual(self.events[-1], 'M104 S140')
+
+    def test_failed_print_exit_route_prevents_final_contact(self):
+        self.route_cleaning()
+        zone = self.probe._extended_zone
+        route = zone.manual_move
+
+        def move(point, speed):
+            if self.strokes() and point[:2] == [175., 175.]:
+                raise CommandError('center route failed')
+            route(point, speed)
+
+        zone.manual_move = move
+        with self.assertRaisesRegex(CommandError, 'center route failed'):
+            self.invoke()
+        self.assertEqual(len(self.strokes()), 7)
+        self.assertEqual(self.position[:2], list(self.strokes()[-1][1:]))
+        self.assertNotIn('final', self.events)
+        self.assertEqual(self.events[-1], 'M104 S140')
+
+    def test_standalone_reference_keeps_its_return_position(self):
+        for name, params, target in (
+                ('PREPARE_Z', {'TILT': '0', 'SCAN_REFERENCE': '1'},
+                 [175., 175.]),
+                ('HOME_Z_PRECISE', {'CURRENT_XY': '1', 'SCAN_REFERENCE': '1'},
+                 [171., 175.])):
+            with self.subTest(name=name):
+                self.build(175)
+                self.route_cleaning()
+                self.invoke(name, **params)
+                self.assertEqual(self.position[:2], target)
+                self.assertEqual(len(self.contacts), 1)
+                self.assertNotIn(tuple(target + [5.]),
+                                 self.moves[:self.contact_move_index])
+
+    def test_cancel_after_pad_prevents_center_travel(self):
+        self.route_cleaning()
+        cancelled = False
+
+        def report(message):
+            nonlocal cancelled
+            if message == 'Rear pad wipe complete.':
+                cancelled = True
+
+        def check():
+            if cancelled:
+                raise CommandError('cancelled after wipe')
+
+        self.printer.gcode.respond_info.side_effect = report
+        self.probe._check_operation = check
+        with self.assertRaisesRegex(CommandError, 'cancelled after wipe'):
+            self.invoke()
+        self.assertEqual(self.position[:2], list(self.strokes()[-1][1:]))
+        self.assertNotIn('final', self.events)
+        self.assertEqual(self.events[-1], 'M104 S140')
+
     def test_uses_only_the_configured_pad_and_mirrors_the_wipe(self):
         for center, pad_x, half_width in ((175, 198., 15.), (150, 170., 7.)):
             for side in (None, 'left'):
                 with self.subTest(center=center, side=side):
                     self.build(center, side)
+                    self.route_cleaning()
                     self.assertEqual(self.probe.scrub_pad_side, side or 'right')
                     self.invoke()
                     x = pad_x if side is None else 2 * center - pad_x
@@ -150,8 +349,8 @@ class PadTests(unittest.TestCase):
                     self.assertEqual(self.motion[-4:], [
                         ('move', (left, self.pad_y, 5.)),
                         ('wait', (left, self.pad_y, 5.)),
-                        ('move', tuple(self.origin[:3])),
-                        ('wait', tuple(self.origin[:3]))])
+                        ('move', (center, center, 5.)),
+                        ('wait', (center, center, 5.))])
                     self.assertEqual(self.events[-3:], [
                         'HOME_Z_PRECISE CLEAN=0', 'final', 'M104 S140'])
                     self.printer.gcode.respond_info.assert_any_call(
@@ -177,18 +376,37 @@ class PadTests(unittest.TestCase):
                 if params.get('TILT') == '1':
                     tilt = 'Z_TILT_ADJUST_BASE SAMPLES=' + params.get(
                         'SAMPLES', '3')
-                    self.assertLess(self.events.index(tilt),
-                                    self.events.index('tap'))
+                    self.assertLess(self.events.index(self.strokes()[-1]),
+                                    self.events.index(tilt))
                 self.assertLess(self.events.index(self.strokes()[-1]),
                                 self.events.index('final'))
 
-    def test_disabled_auto_scrub_and_plain_preparation_skip_the_pad(self):
-        self.invoke('PREPARE_Z', TILT='0')
+    def test_precise_entries_scrub_without_tilt_or_scan_request(self):
+        for name, params in (
+                ('PREPARE_Z', {'TILT': '0'}),
+                ('HOME_Z_PRECISE', {}),
+                ('HOME_Z_PRECISE', {'CURRENT_XY': '1'})):
+            with self.subTest(name=name, params=params):
+                self.build(175)
+                self.route_cleaning()
+                self.invoke(name, **params)
+                self.assertEqual(len(self.contacts), 1)
+                self.assertEqual(len(self.strokes()), 7)
+                self.assertLess(self.events.index(self.strokes()[-1]),
+                                self.events.index('final'))
+
+    def test_disabled_auto_scrub_and_prepared_nozzle_skip_the_pad(self):
+        for name in ('PREPARE_Z', 'PREPARE_PRINT_Z', 'HOME_Z_PRECISE'):
+            with self.subTest(name=name):
+                self.build(175)
+                self.probe.auto_scrub = False
+                self.invoke(name)
+                self.assertFalse(self.contacts)
+                self.assertFalse(self.strokes())
+        self.build(175)
+        self.invoke('HOME_Z_PRECISE', CLEAN='0')
         self.assertFalse(self.contacts)
-        self.probe.auto_scrub = False
-        self.invoke('PREPARE_PRINT_Z')
-        self.assertFalse(self.contacts)
-        self.assertFalse(self.strokes())
+        self.assertNotIn('BOX_GO_TO_WASTEBIN', self.events)
 
     def test_manual_scrub_uses_only_selected_pad_with_auto_scrub_off(self):
         self.build(175, 'left')
@@ -278,7 +496,7 @@ class PadTests(unittest.TestCase):
                 self.assertFalse(self.strokes())
                 self.assertNotIn('final', self.events)
 
-    def test_tilt_failure_prevents_pad_motion(self):
+    def test_tilt_failure_after_cleaning_prevents_final_reference(self):
         self.printer.objects['z_tilt'] = mock.Mock()
 
         def fail_tilt(line):
@@ -289,6 +507,7 @@ class PadTests(unittest.TestCase):
         self.printer.gcode.run_script_from_command.side_effect = fail_tilt
         with self.assertRaisesRegex(CommandError, 'tilt failed'):
             self.invoke('PREPARE_Z', TILT='1')
-        self.assertFalse(self.contacts)
+        self.assertEqual(len(self.contacts), 1)
+        self.assertEqual(len(self.strokes()), 7)
         self.assertNotIn('final', self.events)
         self.assertEqual(self.events[-1], 'M104 S140')

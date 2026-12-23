@@ -34,7 +34,7 @@ from extras.box_change import (
     BoxChangeEngine,
 )
 from extras.box_gcode import STOCK_CFS_ERROR, read_metadata
-from extras.box_api import CFSAPI
+from extras.box_api import APIError, CFSAPI
 from extras.filament_catalog import FilamentCatalog
 from extras.motion_limits import saved_motion, set_service_motion
 
@@ -2223,7 +2223,16 @@ class Box:
             # Any other exception from a G-code handler shuts Klipper down.
             raise error("[CFS]: Unable to start %s: %s" % (filename, exc))
 
+    def _require_manual_filament_operation(self, gcmd):
+        try:
+            self.api.require_manual_operation()
+            if self.api.active is not None:
+                raise APIError("busy", "A CFS request is already in progress")
+        except APIError as exc:
+            raise gcmd.error("[CFS]: " + str(exc))
+
     def cmd_select_slot(self, gcmd):
+        self._require_manual_filament_operation(gcmd)
         purge = gcmd.get_float("PURGE", None, minval=0.0)
         if purge is not None and not math.isfinite(purge):
             raise gcmd.error("Purge length must be finite")
@@ -2235,6 +2244,7 @@ class Box:
         )
 
     def cmd_load(self, gcmd):
+        self._require_manual_filament_operation(gcmd)
         slot = gcmd.get_int(
             "SLOT", 0, minval=0, maxval=MAX_ADDRESSES * SLOTS_PER_BOX - 1
         )
@@ -2258,6 +2268,7 @@ class Box:
         self.activate_spool(slot)
 
     def cmd_unload(self, gcmd):
+        self._require_manual_filament_operation(gcmd)
         if "SLOT" in gcmd.get_command_parameters():
             raise gcmd.error("[CFS]: BOX_UNLOAD no longer accepts SLOT")
         manual = bool(gcmd.get_int("MANUAL", 0, minval=0, maxval=1))

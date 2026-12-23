@@ -8,6 +8,14 @@ protocol is implemented here. Existing G-code and `printer.box` status
 remain available. The shared interface version is independent of the
 existing `box` status schema version and revision.
 
+Touchscreen, Mainsail and Fluidd filament controls use this same interface and
+the same change executor. Manual G-code controls (`BOX_SELECT_SLOT`, `BOX_LOAD`
+and `BOX_UNLOAD`, including their load/unload macros) share its readiness
+checks: pause a running print before using them, and wait for homing or another
+filament operation to finish. Slicer tool changes and deferred completion unload
+use the print-aware executor directly. `BOX_LOAD` remains a feed-only command;
+use full slot selection for heating, hotend feed and purge.
+
 ## Discovery and Moonraker
 
 | Klipper webhook | Moonraker HTTP path | Moonraker JSON-RPC method |

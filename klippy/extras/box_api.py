@@ -116,7 +116,8 @@ class CFSAPI:
             )
         return value
 
-    def _available(self):
+    def require_manual_operation(self):
+        """Shared readiness gate for API and G-code filament controls."""
         if self.printer.is_shutdown():
             raise APIError(
                 "not_ready", "The printer has shut down. Check its alert."
@@ -297,7 +298,7 @@ class CFSAPI:
         slot = self._slot(request.get("slot"), loaded=kind == "unload")
         if kind == "rfid_refresh" and not self.box.is_physical_slot(slot):
             raise APIError("invalid_slot", "RFID requires a physical slot")
-        self._available()
+        self.require_manual_operation()
         temperature = request.get("temperature")
         if temperature is not None:
             if kind == "rfid_refresh":
@@ -375,7 +376,7 @@ class CFSAPI:
                 if record["state"] != "accepted":
                     return
                 self._context(record)
-                self._available()
+                self.require_manual_operation()
                 record.update(state="running", started=True)
                 record["native_before"] = self.box.change_engine.operation
                 kind = record["request"]["operation"]

@@ -529,7 +529,8 @@ class PRTouchTests(unittest.TestCase):
                     self.printer.gcode.run_script_from_command.call_args_list]
         self.assertEqual(commands, [
             'BED_MESH_CLEAR', 'M140 S40', 'HOME_IF_NEEDED AXIS=XYZ',
-            *self.TOUCH_CLEAN[:-1], 'M190 S40', 'Z_TILT_ADJUST_BASE SAMPLES=3',
+            *self.TOUCH_CLEAN[:-1], 'M190 S40',
+            'NOZZLE_CLEAN RETURN=0 SCRUB=0', 'Z_TILT_ADJUST_BASE SAMPLES=3',
             'HOME_Z_PRECISE CLEAN=0', 'M104 S0'])
         self.box.service_zone.manual_move.assert_called_once_with(
             [175., 175., None, None], 30.)
@@ -579,7 +580,31 @@ class PRTouchTests(unittest.TestCase):
             'BED_MESH_CLEAR', 'HOME_IF_NEEDED AXIS=XYZ',
             'BOX_GO_TO_WASTEBIN', 'M109 S140', 'NOZZLE_CLEAN RETURN=0',
             'TEST_FINISH_WARMUP', 'NOZZLE_CLEAN RETURN=0 SCRUB=0',
-            'HOME_Z_PRECISE CLEAN=0', 'M104 S0'])
+            'HOME_Z_PRECISE CLEAN=0', 'M104 S140'])
+
+    def test_print_preparation_keeps_touch_heat_only_after_success(self):
+        warmup = self.printer.objects['k2_print_warmup'] = mock.Mock(
+            max_chamber_target=60.)
+        warmup.warmup.side_effect = lambda *args: args[-1]()
+        command = GCodeCommand(self.printer.gcode, 'PREPARE_PRINT_Z', '',
+                               {'BED_TEMP': '60'}, False)
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                run = self.printer.gcode.run_script_from_command
+                run.reset_mock()
+
+                def execute(script):
+                    if fail and script == 'HOME_Z_PRECISE CLEAN=0':
+                        raise RuntimeError('contact failed')
+
+                run.side_effect = execute
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, 'contact failed'):
+                        self.wrapper.cmd_PREPARE_PRINT_Z(command)
+                else:
+                    self.wrapper.cmd_PREPARE_PRINT_Z(command)
+                self.assertEqual(run.call_args.args[0],
+                                 'M104 S0' if fail else 'M104 S140')
 
     def test_print_z_reuses_applied_tilt_even_when_targets_change(self):
         printer = self.printer
