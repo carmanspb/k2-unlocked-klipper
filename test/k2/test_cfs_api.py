@@ -392,6 +392,40 @@ class CFSAPITests(unittest.TestCase):
             self.request(slot="external", temperature=220),
         )
 
+    def test_gcode_manual_controls_share_api_printing_guard(self):
+        self.printer.objects['print_stats'].state = 'printing'
+        self.box.physical_load = mock.Mock()
+        for handler in (self.box.cmd_select_slot, self.box.cmd_load,
+                        self.box.cmd_unload):
+            command = GCodeCommand(self.printer.gcode, 'TEST', '',
+                                   {'SLOT': '0'}, False)
+            with self.subTest(handler=handler.__name__):
+                with self.assertRaisesRegex(
+                        CommandError, 'Pause the print before changing'):
+                    handler(command)
+        self.engine.select_slot.assert_not_called()
+        self.engine.unload.assert_not_called()
+        self.box.physical_load.assert_not_called()
+
+    def test_gcode_manual_controls_delegate_while_paused(self):
+        self.printer.objects['print_stats'].state = 'paused'
+        load = GCodeCommand(self.printer.gcode, 'BOX_SELECT_SLOT', '',
+                            {'SLOT': '0'}, False)
+        self.box.cmd_select_slot(load)
+        self.assertEqual(self.engine.select_slot.call_args.args[1:],
+                         (0, True, None))
+        unload = GCodeCommand(self.printer.gcode, 'BOX_UNLOAD', '', {}, False)
+        self.box.cmd_unload(unload)
+        self.engine.unload.assert_called_once_with(
+            unload, manual=False, cfs_only=False)
+
+    def test_gcode_manual_controls_do_not_overtake_queued_api_request(self):
+        self.api.submit(self.request())
+        command = GCodeCommand(self.printer.gcode, 'BOX_UNLOAD', '', {}, False)
+        with self.assertRaisesRegex(CommandError, 'request is already'):
+            self.box.cmd_unload(command)
+        self.engine.unload.assert_not_called()
+
     def test_waiting_and_failure_are_terminal_and_restore_temperature(self):
         self.engine.select_slot.return_value = False
         self.engine.operation = SimpleNamespace(
