@@ -146,6 +146,25 @@ class CFSAPITests(unittest.TestCase):
         with self.assertRaisesRegex(CommandError, "assigned"):
             self.box.cmd_slot_clear(command)
 
+    def test_external_rfid_profile_is_editable_when_print_uses_a_cfs_slot(self):
+        slot = self.box.external_slot
+        stats = self.printer.objects["print_stats"]
+        stats.state = "printing"
+        self.engine.mapping_filename = "mapped.gcode"
+        self.engine.tool_map = {0: slot}
+        self.box.set_profile(slot, dict(material="PLA", color="#123456",
+                                        rfid_identified=True))
+        current = self.api.profile(dict(api_version=1, slot="external"))
+        edit = dict(api_version=1, slot="external",
+                    topology=current["topology"],
+                    if_revision=current["revision"],
+                    changes={"color": "#654321"})
+        self.assert_error("print_slot_locked", self.api.profile, edit)
+        self.engine.tool_map = {0: 0}
+        saved = self.api.profile(edit)["profile"]
+        self.assertEqual(saved["color"], "#654321")
+        self.assertFalse(saved.get("rfid_identified"))
+
     def test_implicit_tool_assignments_block_guarded_slot_edits(self):
         stats = self.printer.objects["print_stats"]
         self.engine.active_slot = 0

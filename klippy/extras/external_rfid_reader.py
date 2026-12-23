@@ -48,13 +48,16 @@ class ExternalRfidReader:
         self.serial = None
         self.generation = 0
         self.reading = False
+        notify_pin = config.get("notify_pin", READER_NOTIFY_PIN)
+        if not config.getboolean("enabled", True):
+            return
 
         self.printer.register_event_handler("serial_485:ready", self._ready)
         for event in ("serial_485:disconnect", "klippy:disconnect",
                       "klippy:shutdown"):
             self.printer.register_event_handler(event, self._disconnect)
         buttons = self.printer.load_object(config, "buttons")
-        buttons.register_buttons([READER_NOTIFY_PIN], self._notify)
+        buttons.register_buttons([notify_pin], self._notify)
         gcode = self.printer.lookup_object("gcode")
         gcode.register_command("RFID_READER_READ", self.cmd_RFID_READER_READ,
                                desc="Read the side-panel RFID reader's cache")

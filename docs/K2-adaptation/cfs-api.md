@@ -113,6 +113,12 @@ recheck the assignment and reject a conflicting filament operation when
 they execute. Clients can detect support by checking for the list in fresh
 `box` status.
 
+The external slot reports `rfid_identified` when its saved profile came from
+the side-panel reader. Show that profile even while filament is unloaded.
+Use the print assignments for editability. The CFS profile endpoint enforces
+the external slot lock again when saving. Changing a scanned profile's
+filament details manually clears its RFID indicator.
+
 ## Load and unload
 
 Example submission, with values copied from current info:
