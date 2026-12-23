@@ -4,6 +4,9 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
+from .display_status import get_display, PRINTER_ACTIVITIES
+
+
 class PrintStats:
     def __init__(self, config):
         printer = self.printer = config.get_printer()
@@ -15,6 +18,9 @@ class PrintStats:
         self.gcode.register_command(
             "SET_PRINT_STATS_INFO", self.cmd_SET_PRINT_STATS_INFO,
             desc=self.cmd_SET_PRINT_STATS_INFO_help)
+        self.gcode.register_command(
+            "REPORT_PRINTING", self.cmd_REPORT_PRINTING,
+            desc="Report that print preparation has finished")
         printer.register_event_handler("extruder:activate_extruder",
                                        self._handle_activate_extruder)
     def _handle_activate_extruder(self):
@@ -30,8 +36,10 @@ class PrintStats:
         self.reset()
         self.filename = filename
     def note_start(self):
+        resumed = self.last_pause_time is not None
         curtime = self.reactor.monotonic()
         if self.print_start_time is None:
+            self.preparing = True
             self.print_start_time = curtime
         elif self.last_pause_time is not None:
             # Update pause time duration
@@ -43,6 +51,10 @@ class PrintStats:
         self.last_epos = gc_status['position'].e
         self.state = "printing"
         self.error_message = ""
+        phase = 'starting_print'
+        if resumed:
+            phase = 'resuming_print' if self.preparing else 'printing'
+        self._report(phase, transient=self.preparing)
     def note_pause(self):
         if self.last_pause_time is None:
             curtime = self.reactor.monotonic()
@@ -51,6 +63,7 @@ class PrintStats:
             self._update_filament_usage(curtime)
         if self.state != "error":
             self.state = "paused"
+            self._report('paused_print')
             self.printer.send_event("print_stats:paused")
     def note_complete(self):
         self._note_finish("complete")
@@ -63,6 +76,9 @@ class PrintStats:
             return
         self.state = state
         self.error_message = error_message
+        self._report({'complete': 'completed_print',
+                      'cancelled': 'cancelled_print',
+                      'error': 'failed_print'}[state])
         eventtime = self.reactor.monotonic()
         self.total_duration = eventtime - self.print_start_time
         if self.filament_used < 0.0000001:
@@ -71,6 +87,23 @@ class PrintStats:
                 self.prev_pause_duration
         self.print_start_time = None
         self.printer.send_event("print_stats:%s_printing" % state)
+    def _report(self, phase, transient=False):
+        display = get_display(self.printer)
+        if display is None:
+            return
+        message = PRINTER_ACTIVITIES[phase] if phase is not None else None
+        if message and self.filename:
+            message += ': ' + self.filename
+        display.notice = None
+        display.message = None if transient else message
+        if transient:
+            # A start acknowledgement must not return after every preparation
+            # step. The first real activity replaces this existing notice.
+            display.show_notice(phase, self.reactor.monotonic(), message)
+    def cmd_REPORT_PRINTING(self, gcmd):
+        if self.state == "printing":
+            self.preparing = False
+            self._report('printing')
     cmd_SET_PRINT_STATS_INFO_help = "Pass slicer info like layer act and " \
                                     "total to klipper"
     def cmd_SET_PRINT_STATS_INFO(self, gcmd):
@@ -92,12 +125,14 @@ class PrintStats:
     def reset(self):
         self.filename = self.error_message = ""
         self.state = "standby"
+        self.preparing = True
         self.prev_pause_duration = self.last_epos = 0.
         self.filament_used = self.total_duration = 0.
         self.print_start_time = self.last_pause_time = None
         self.init_duration = 0.
         self.info_total_layer = None
         self.info_current_layer = None
+        self._report(None)
         self.printer.send_event("print_stats:reset")
     def get_status(self, eventtime):
         time_paused = self.prev_pause_duration

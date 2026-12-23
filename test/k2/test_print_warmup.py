@@ -101,7 +101,7 @@ class PrintWarmupTest(unittest.TestCase):
             lambda now: (70. if now < 2. else 80., self.target))
         self.run_warmup(80.)
         self.assertEqual(seen, [
-            "Heating bed",
+            "Heating bed to 80 °C",
             "Heat soaking the bed for 5 minutes",
         ])
         self.assertIsNone(display.get_status(self.now)["activity"])
@@ -193,6 +193,51 @@ class PrintWarmupTest(unittest.TestCase):
             timer, self.reactor.NEVER)
         self.reactor.unregister_timer.assert_called_once_with(timer)
 
+    def test_background_soak_does_not_reappear_between_nozzle_operations(self):
+        from extras.display_status import activity
+
+        display = self.display_activity()
+        command = mock.Mock()
+        self.reactor.NEVER = float('inf')
+
+        def prepare(finish):
+            sample = self.reactor.register_timer.call_args.args[0]
+            for phase in ('heating_nozzle', 'cleaning_nozzle'):
+                with activity(self.printer, phase):
+                    sample(self.now)
+                    self.assertEqual(display.get_activity(self.now)['phase'],
+                                     phase)
+                self.assertIsNone(display.get_activity(self.now))
+                self.advance(self.now + 30.)
+            finish()
+
+        seen = []
+        def observe(now):
+            seen.append(display.get_status(self.now)['message'])
+            self.assertEqual(display.get_activity(self.now)['duration'], 30.)
+            return self.advance(now)
+
+        self.reactor.pause.side_effect = observe
+        self.warmup.warmup(command, 70., 0., True, prepare)
+        self.assertEqual(set(seen), {'Heat soaking the bed for 30 seconds'})
+        self.assertEqual(self.now, 90.)
+
+    def test_completed_background_soak_is_not_announced_as_another_wait(self):
+        display = self.display_activity()
+        self.reactor.NEVER = float('inf')
+
+        def prepare(finish):
+            sample = self.reactor.register_timer.call_args.args[0]
+            sample(0.)
+            self.advance(100.)
+            sample(self.now)
+            self.assertIsNone(display.get_activity(self.now))
+            finish()
+
+        self.warmup.warmup(mock.Mock(), 70., 0., True, prepare)
+        self.reactor.pause.assert_not_called()
+        self.assertIsNone(display.get_activity(self.now))
+
     def test_chamber_assist_starts_before_nozzle_preparation(self):
         command = mock.Mock()
         self.bed.get_temp.side_effect = (
@@ -212,6 +257,43 @@ class PrintWarmupTest(unittest.TestCase):
 
         self.warmup.warmup(command, 90., 50., True, prepare)
         self.reactor.register_timer.assert_not_called()
+
+    def test_finished_background_warmup_still_checks_cancellation(self):
+        self.reactor.NEVER = float('inf')
+        for chamber in (0., 50.):
+            with self.subTest(chamber=chamber):
+                def prepare(finish):
+                    if not chamber:
+                        sample = self.reactor.register_timer.call_args.args[0]
+                        sample(0.)
+                    self.advance(400.)
+                    self.warmup._cancel()
+                    finish()
+
+                with self.assertRaises(PrintCancelled):
+                    self.warmup.warmup(mock.Mock(), 70., chamber, True, prepare)
+                self.advance(0.)
+
+    def test_chamber_wait_is_only_visible_when_preparation_waits_for_it(self):
+        from extras.display_status import activity
+
+        display = self.display_activity()
+
+        def prepare(finish):
+            with activity(self.printer, 'cleaning_nozzle'):
+                self.assertEqual(display.get_activity(self.now)['phase'],
+                                 'cleaning_nozzle')
+            self.assertIsNone(display.get_activity(self.now))
+            finish()
+
+        seen = []
+        def observe(now):
+            seen.append(display.get_status(self.now)['message'])
+            return self.advance(now)
+
+        self.reactor.pause.side_effect = observe
+        self.warmup.warmup(mock.Mock(), 90., 50., True, prepare)
+        self.assertEqual(set(seen), {'Heating chamber with the bed'})
 
     def test_bed_temperature_drop_restarts_soak(self):
         self.bed.get_temp.side_effect = (

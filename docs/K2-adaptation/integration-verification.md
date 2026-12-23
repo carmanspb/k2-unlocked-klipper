@@ -31,6 +31,28 @@ git diff --check
 
 For automated verification and release preparation, follow the [shared K2 Unlocked release pipeline](https://github.com/carmanspb/k2-unlocked/blob/develop/docs/development/package-releases.md).
 
+## Printer status messages
+
+Klipper owns printer-operation wording in `display_status.message`, shared by
+the touchscreen, Fluidd, and Mainsail. Report detailed activities where the work
+or blocking wait happens. Do not wrap a preparation sequence in another generic
+activity: that parent would reappear after each nested operation. Bed and chamber
+warmup run alongside nozzle preparation, but announce a wait only if preparation
+actually has to wait for them. A partially completed bed soak reports only its
+remaining duration; its temperature checks and cancellation behavior are unchanged.
+
+PrintStats reports file start, pause, resume, completion, cancellation, and failure
+with the filename. The start notice is replaced by the first preparation activity.
+The shared `START_PRINT` macro calls `REPORT_PRINTING` after final nozzle heating
+and `PRINT_WATCH_START`, so model printing is announced after preparation, even
+though the compatible `print_stats.state` is already `printing` while reading
+the file. The Config macro guards the command for older Klipper installations;
+install both changes to receive the new preparation-complete message.
+
+`test_print_status.py` and `test_print_warmup.py` cover these display transitions
+without hardware. The touchscreen should record shared message changes without
+inventing additional printer-operation success or print-state messages.
+
 ## Host CPU scheduling
 
 The OpenRC service leaves Klipper unrestricted by default. Its Python reactor,

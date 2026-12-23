@@ -4,11 +4,11 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
 import math
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 
 from gcode import PrintCancelled
 from .heaters import BED_PID_SETTLE_DELTA
-from .display_status import activity
+from .display_status import Activity, activity, temperature_message
 
 
 class ChamberAssist:
@@ -152,7 +152,6 @@ class PrintWarmup:
             "Warming the chamber to %g C with help from the bed heater."
             % chamber_target)
         with ExitStack() as stack:
-            stack.enter_context(activity(self.printer, 'chamber_assist'))
             stack.enter_context(self._side_fan_during_heat())
             if park_bed:
                 self._park_bed_for_chamber()
@@ -160,10 +159,16 @@ class PrintWarmup:
             deadline = self.reactor.monotonic() + assist.timeout
 
             def finish():
-                self._wait(
-                    gcmd, deadline - self.reactor.monotonic(),
-                    lambda now: chamber.get_temp(now)[0] >= chamber_target,
-                    "Chamber did not reach its target before warmup timed out")
+                now = self.reactor.monotonic()
+                waiting = nullcontext()
+                if chamber.get_temp(now)[0] < chamber_target:
+                    waiting = activity(self.printer, 'chamber_assist')
+                with waiting:
+                    self._wait(
+                        gcmd, deadline - now,
+                        lambda now: chamber.get_temp(now)[0] >= chamber_target,
+                        "Chamber did not reach its target "
+                        "before warmup timed out")
                 stack.close()
                 self._settle_bed(gcmd, bed, bed_target, True)
 
@@ -194,6 +199,9 @@ class PrintWarmup:
         stable_since = None
         setpoint_changed = False
         deadline = self.reactor.monotonic() + 1800. + duration
+        # Track settling during nozzle preparation without publishing a wait
+        # that would reappear every time a nested cleaning operation finishes.
+        current = Activity(wait_phase)
 
         def ready(now):
             nonlocal stable_since
@@ -201,8 +209,8 @@ class PrintWarmup:
             if setpoint != target:
                 raise gcmd.error("Bed setpoint changed during print warmup")
             if abs(measured - target) > BED_PID_SETTLE_DELTA:
-                if stable_since is not None:
-                    current.set('stabilizing_bed')
+                phase = 'cooling_bed' if measured > target else 'heating_bed'
+                current.set(phase, message=temperature_message(phase, target))
                 stable_since = None
                 return False
             if stable_since is None:
@@ -220,12 +228,24 @@ class PrintWarmup:
         timer = None
 
         def finish():
+            nonlocal current
             if timer is not None:
                 self.reactor.update_timer(timer, self.reactor.NEVER)
             if setpoint_changed:
                 raise gcmd.error("Bed setpoint changed during print warmup")
-            self._wait(gcmd, deadline - self.reactor.monotonic(), ready,
-                       "Bed did not settle at print temperature before timeout")
+            now = self.reactor.monotonic()
+            waiting = nullcontext(current)
+            if not ready(now):
+                if stable_since is not None and duration:
+                    current.set('soaking_bed', duration - (now - stable_since))
+                waiting = activity(self.printer, current.status['phase'],
+                                   current.status['message'])
+            with waiting as visible:
+                visible.status = current.status
+                current = visible
+                self._wait(gcmd, deadline - now, ready,
+                           "Bed did not settle at print temperature "
+                           "before timeout")
 
         def sample(now):
             nonlocal setpoint_changed
@@ -239,15 +259,14 @@ class PrintWarmup:
             ready(now)
             return now + .25
 
-        with activity(self.printer, wait_phase) as current:
-            if prepare is None:
-                finish()
-                return
-            timer = self.reactor.register_timer(sample, self.reactor.NOW)
-            try:
-                prepare(finish)
-            finally:
-                self.reactor.unregister_timer(timer)
+        if prepare is None:
+            finish()
+            return
+        timer = self.reactor.register_timer(sample, self.reactor.NOW)
+        try:
+            prepare(finish)
+        finally:
+            self.reactor.unregister_timer(timer)
 
 
 def load_config(config):

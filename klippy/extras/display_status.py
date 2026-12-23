@@ -11,7 +11,6 @@ from contextlib import contextmanager
 
 M73_TIMEOUT = 5.
 ACTIVITY_COMMANDS = {
-    'START_PRINT': 'preparing_print',
     'END_PRINT': 'finishing_print',
     'PAUSE': 'pausing_print',
     'RESUME': 'resuming_print',
@@ -30,8 +29,6 @@ ACTIVITY_COMMANDS = {
     'HOME_Z_PRECISE': 'probing_z',
     'Z_TILT_ADJUST_BASE': 'leveling_bed',
     'PRTOUCH_SCRUB': 'cleaning_nozzle',
-    'PREPARE_Z': 'preparing_z',
-    'PREPARE_PRINT_Z': 'preparing_z',
     'CALIBRATE_CUT_POS': 'calibrating_cutter',
     'BOX_CUT': 'cutting_filament',
     'BOX_GO_TO_WASTEBIN': 'moving_to_chute',
@@ -74,6 +71,12 @@ PRINTER_ACTIVITIES = {
     "measuring_vibrations": "Measuring printer vibrations",
     "pausing_print": "Pausing print",
     "preparing_print": "Preparing to print",
+    "starting_print": "Starting print",
+    "printing": "Printing",
+    "paused_print": "Print paused",
+    "completed_print": "Print finished",
+    "cancelled_print": "Print cancelled",
+    "failed_print": "Print failed",
     "probing_z": "Probing Z",
     "purging_filament": "Purging filament",
     "reheating_to_resume": "Reheating nozzle to resume",
@@ -175,8 +178,8 @@ class DisplayStatus:
     def clear_notice(self, _print_time):
         self.notice = None
 
-    def show_notice(self, phase, eventtime):
-        self.notice = Activity(phase).status, eventtime + 15.
+    def show_notice(self, phase, eventtime, message=None):
+        self.notice = Activity(phase, message).status, eventtime + 15.
 
     def track_nozzle_target(self, heater, measured, previous, target, now):
         if previous == target:
