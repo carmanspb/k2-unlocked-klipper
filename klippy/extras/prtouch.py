@@ -1145,8 +1145,9 @@ class PRTouchEndstopWrapper:
         return float(temp)
 
     @contextmanager
-    def _nozzle_ready_for_touch(self, preserve_xy=False, clean_temp=None,
-                                wait_at_wastebin=None):
+    def _nozzle_ready_for_touch(self, gcmd, preserve_xy=False, clean_temp=None,
+                                wait_at_wastebin=None,
+                                keep_touch_temperature=False):
         """Clean at the waste area, then hold the touch temperature."""
         toolhead = self.printer.lookup_object("toolhead")
         heater = self.printer.lookup_object("heaters").lookup_heater(
@@ -1180,6 +1181,7 @@ class PRTouchEndstopWrapper:
             "prtouch: cleaning for precise Z at %.0f C "
             "(filament_detected=%s sensor_error=%s)",
             clean_temp, detected, sensor_error)
+        restore_target = saved_target
         try:
             # Finish the move before heating: the nozzle must not ooze over
             # the print bed while it approaches the cleaning temperature.
@@ -1208,6 +1210,10 @@ class PRTouchEndstopWrapper:
                 # Clear residue from the time spent waiting over the bin.
                 self.gcode.run_script_from_command(
                     "NOZZLE_CLEAN RETURN=0 SCRUB=0")
+            # Finish all cleaning before tilt or precise contact. Scrub
+            # directly from the waste area; return only to the probe target.
+            self._auto_scrub(gcmd, return_to_start=False)
+            self._check_operation()
             # Subsequent probe moves use toolhead.manual_move directly. Exit
             # the rear service area through its routed corridor first.
             target_xy = start if preserve_xy else self.home_xy
@@ -1216,8 +1222,10 @@ class PRTouchEndstopWrapper:
                 box.travel_velocity / 60.0)
             toolhead.wait_moves()
             yield
+            if keep_touch_temperature:
+                restore_target = touch_temp
         finally:
-            self.gcode.run_script_from_command("M104 S%g" % saved_target)
+            self.gcode.run_script_from_command("M104 S%g" % restore_target)
 
     def cmd_PREPARE_Z(self, gcmd):
         self._prepare_z(gcmd)
@@ -1227,7 +1235,7 @@ class PRTouchEndstopWrapper:
 
     def _prepare_z(self, gcmd, print_warmup=False):
         require_z_homing_allowed(self.printer, gcmd)
-        scan_reference = gcmd.get_int("SCAN_REFERENCE", 0, minval=0, maxval=1)
+        gcmd.get_int("SCAN_REFERENCE", 0, minval=0, maxval=1)
         tilt_available = self.printer.lookup_object("z_tilt", None) is not None
         tilt = gcmd.get_int("TILT", int(tilt_available), minval=0, maxval=1)
         if tilt and not tilt_available:
@@ -1259,27 +1267,28 @@ class PRTouchEndstopWrapper:
         prepare = partial(
             self._complete_z_preparation, gcmd, clean_temp=clean_temp,
             bed_temp=bed_temp, tilt=bool(tilt),
-            reuse_tilt=print_warmup,
-            scrub_pad=bool(print_warmup or scan_reference or tilt))
+            reuse_tilt=print_warmup)
         if print_warmup:
             warmup.warmup(gcmd, print_bed_temp, chamber_temp, True, prepare)
         else:
             prepare()
 
     def _complete_z_preparation(self, gcmd, wait_at_wastebin=None, *,
-                                clean_temp, bed_temp, tilt, scrub_pad,
-                                reuse_tilt):
+                                clean_temp, bed_temp, tilt, reuse_tilt):
         """Prepare the nozzle and establish one final Z reference."""
-        with self._nozzle_ready_for_touch(
-                clean_temp=clean_temp, wait_at_wastebin=wait_at_wastebin):
-            if bed_temp is not None:
+        if bed_temp is not None:
+            # Wait off the bed before the pad contact and tilt measurements.
+            def wait_at_wastebin():
                 gcmd.respond_info(
                     "Waiting for the bed to reach %g C." % bed_temp)
                 self.gcode.run_script_from_command("M190 S%g" % bed_temp)
+
+        with self._nozzle_ready_for_touch(
+                gcmd, clean_temp=clean_temp,
+                wait_at_wastebin=wait_at_wastebin,
+                keep_touch_temperature=reuse_tilt):
             if tilt:
                 self._prepare_z_tilt(gcmd, reuse_tilt)
-            if scrub_pad:
-                self._auto_scrub(gcmd)
             # The nozzle is already prepared. Never start a second clean.
             self.gcode.run_script_from_command("HOME_Z_PRECISE CLEAN=0")
 
@@ -1309,7 +1318,7 @@ class PRTouchEndstopWrapper:
     def cmd_HOME_Z_PRECISE(self, gcmd):
         require_z_homing_allowed(self.printer, gcmd)
         current_xy = bool(gcmd.get_int("CURRENT_XY", 0, minval=0, maxval=1))
-        scan_reference = gcmd.get_int("SCAN_REFERENCE", 0, minval=0, maxval=1)
+        gcmd.get_int("SCAN_REFERENCE", 0, minval=0, maxval=1)
         clean = bool(gcmd.get_int("CLEAN", 1, minval=0, maxval=1))
         clean_temp = (gcmd.get_float("CLEAN_TEMP", None,
                                      minval=self.touch_temperature)
@@ -1334,9 +1343,7 @@ class PRTouchEndstopWrapper:
             # as the bundled safe_z_home profile, do not.
         if clean:
             with self._nozzle_ready_for_touch(
-                    preserve_xy=current_xy, clean_temp=clean_temp):
-                if current_xy and scan_reference:
-                    self._auto_scrub(gcmd)
+                    gcmd, preserve_xy=current_xy, clean_temp=clean_temp):
                 return self._managed_home(gcmd, current_xy=current_xy)
         return self._managed_home(gcmd, current_xy=current_xy)
 
@@ -1494,15 +1501,17 @@ class PRTouchEndstopWrapper:
                    for t in heater.get_temp(now)):
             raise gcmd.error("Cool the nozzle before scrubbing.")
 
-    def _auto_scrub(self, gcmd):
+    def _auto_scrub(self, gcmd, return_to_start=True):
         if not self.auto_scrub or not self.register_as_probe:
             return
         sequence = self.printer.lookup_object("k2_homing_sequence", None)
         if sequence is not None:
             self._scrub_configured_pad(
-                gcmd, sequence.clearance, sequence.probe_max_temperature)
+                gcmd, sequence.clearance, sequence.probe_max_temperature,
+                return_to_start=return_to_start)
 
-    def _scrub_configured_pad(self, gcmd, clearance, max_temperature):
+    def _scrub_configured_pad(self, gcmd, clearance, max_temperature,
+                              return_to_start=True):
         toolhead = self.printer.lookup_object("toolhead")
         kin = toolhead.get_kinematics()
         line = prtouch_pad.plan(self, clearance, kin.limits)
@@ -1516,7 +1525,7 @@ class PRTouchEndstopWrapper:
         travel_z = max(clearance, start_z)
         gcmd.respond_info("Wiping the nozzle on the rear %s pad."
                           % (self.scrub_pad_side,))
-        with self._probe_fan_scope():
+        with activity(self.printer, 'cleaning_nozzle'), self._probe_fan_scope():
             self._zone_manual_move([None, None, travel_z], self.lift_speed)
             self._zone_manual_move(
                 [line.center, line.y, None], self.home_travel_speed)
@@ -1540,9 +1549,10 @@ class PRTouchEndstopWrapper:
             self._scrub_strokes(toolhead, line, wipe_z)
             self._zone_manual_move([None, None, travel_z], self.lift_speed)
             toolhead.wait_moves()
-            self._zone_manual_move(
-                [start_x, start_y, None], self.home_travel_speed)
-            toolhead.wait_moves()
+            if return_to_start:
+                self._zone_manual_move(
+                    [start_x, start_y, None], self.home_travel_speed)
+                toolhead.wait_moves()
         gcmd.respond_info("Rear pad wipe complete.")
 
     def _scrub_command(self):

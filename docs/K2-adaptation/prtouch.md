@@ -66,8 +66,10 @@ The precision mode defaults to three accepted contacts. Shared `PREPARE_Z`
 clears the mesh, homes missing axes, and wipes the nozzle at the waste area
 at the configured touch temperature (140 C by default). It holds that
 temperature through the pause, Z motor alignment when present, and
-`HOME_Z_PRECISE CLEAN=0`. The original nozzle target is restored even if
-preparation or probing fails. `CLEAN_TEMP` overrides the cleaning temperature
+`HOME_Z_PRECISE CLEAN=0`. Standalone preparation restores the original nozzle
+target. Successful print preparation keeps the touch temperature through mesh
+preparation until `START_PRINT` requests the printing temperature. A failed
+preparation restores the original target. `CLEAN_TEMP` overrides the cleaning temperature
 for a standalone command or `PREPARE_Z`. A hotter override gets a final
 scraper pass after cooling back to the touch temperature. The wipe runs
 without extrusion and with either filament sensor state, since residue may
@@ -99,11 +101,15 @@ scrub_pad_side: left
 Set `auto_scrub: False` when using a plate without a rear cleaning pad.
 `PRTOUCH_SCRUB` runs an explicit wipe on the configured pad.
 
-Print startup, standalone Z tilt and standalone Cartographer scan
-preparation can each run one wipe before setting the final Z reference.
-The driver prepares the nozzle at the chute and finishes any requested
-bed warmup and tilt first. Ordinary G28 and scans that already have a
-prepared reference skip the rear wipe.
+Print startup, standalone Z tilt, standalone Cartographer scan preparation
+and precise homing with cleaning enabled each run one automatic wipe when
+`auto_scrub` is enabled. The driver cleans at the chute, finishes any requested
+bed warmup, then scratches the pad before tilt probing or precise homing.
+It travels directly from the waste area to the pad, then routes to `home_xy`
+or the saved XY for `CURRENT_XY=1`. It does not return to the probe position
+before scratching. Ordinary G28, `HOME_Z_PRECISE CLEAN=0` and scans that
+already have a prepared reference skip this automatic wipe. Manual
+`PRTOUCH_SCRUB` retains its return to the starting XY position.
 
 The right pad uses the configured `scrub_x_start`, `scrub_x_end` and
 the midpoint of `scrub_y_min` and `scrub_y_max`. The left pad uses the
