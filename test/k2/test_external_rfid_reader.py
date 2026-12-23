@@ -42,7 +42,8 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.assertEqual(profile["material"], "PLA")
         self.assertEqual(profile["color"], "#112233")
         self.assertTrue(profile["rfid_identified"])
-        slot = next(s for s in self.box.get_status(0.)["slots"] if s["external"])
+        slots = self.box.get_status(0.)["slots"]
+        slot = next(s for s in slots if s["external"])
         self.assertTrue(slot["rfid_identified"])
         self.assertFalse(slot["loaded"])
 
