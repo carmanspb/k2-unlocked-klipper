@@ -1169,6 +1169,14 @@ class Box:
         if original_handler is not None:
 
             def handler(eventtime):
+                # Toolhead inspection still updates the sensor, but only a
+                # running job needs an automatic runout action. Resume checks
+                # the filament path after a pause; idle_timeout also reports
+                # Printing during service motion after cancellation.
+                if (not self.change_engine._is_print_active()
+                        or self.change_engine._is_print_paused()):
+                    self.cancel_runout_defer()
+                    return
                 if self._sensor_runout_taken:
                     return
                 if (self.runout_defer_active

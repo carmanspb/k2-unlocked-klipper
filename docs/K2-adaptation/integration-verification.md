@@ -90,6 +90,12 @@ action prompt: "Something appears to have gone wrong with the print. Check it
 before continuing." The buttons run `RESUME` or `CANCEL_PRINT`; Klipper closes
 the prompt on resume, cancel, or print end. A later report can pause again
 after a resume.
+Removing or reinserting filament while inspecting a paused toolhead still
+updates the physical sensor state and emits filament events. It does not start
+another automatic runout action. Resume checks the filament path before
+returning to the print. Filament changes after cancellation likewise cannot
+pause an idle printer, even while service motion keeps `idle_timeout` in its
+`Printing` state.
 The bed and print states are available in `printer.objects.print_watch` and
 `/printer/print_watch/status`. Moonraker forwards the agent methods and custom
 Klipper webhooks without a Moonraker code change.
