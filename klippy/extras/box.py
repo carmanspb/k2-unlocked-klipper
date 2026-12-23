@@ -1356,6 +1356,7 @@ class Box:
             return None
         if operation.active is None:
             return {'runout': 'changing_filament',
+                    'change': 'changing_filament',
                     'resume': 'resuming_print',
                     'unload': 'unloading_filament'}.get(
                         operation.kind, 'loading_filament')
@@ -1365,7 +1366,7 @@ class Box:
         return {
             'heat': 'heating_nozzle', 'temperature': 'waiting_for_nozzle',
             'cut': 'cutting_filament', 'unload': 'unloading_filament',
-            'pull': 'unloading_filament', 'insert': 'inserting_filament',
+            'pull': 'pulling_filament', 'insert': 'inserting_filament',
             'load': 'loading_filament', 'purge': 'purging_filament',
             'return': 'returning_to_print',
         }.get(step, 'changing_filament')

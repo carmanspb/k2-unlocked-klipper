@@ -91,7 +91,7 @@ class PrintWarmupTest(unittest.TestCase):
         seen = []
 
         def observe(now):
-            state = display.get_status(self.now)["activity"]
+            state = display.get_status(self.now)["message"]
             if not seen or seen[-1] != state:
                 seen.append(state)
             return self.advance(now)
@@ -101,10 +101,36 @@ class PrintWarmupTest(unittest.TestCase):
             lambda now: (70. if now < 2. else 80., self.target))
         self.run_warmup(80.)
         self.assertEqual(seen, [
-            {"phase": "heating_bed", "duration": None},
-            {"phase": "soaking_bed", "duration": 300.},
+            "Heating bed",
+            "Heat soaking the bed for 5 minutes",
         ])
         self.assertIsNone(display.get_status(self.now)["activity"])
+
+    def test_nozzle_updates_display_message_and_restores_gcode_text(self):
+        display = self.display_activity()
+        display.message = "Slicer message"
+        heater = mock.Mock()
+        heater.get_name.return_value = "extruder"
+        temperature = [200., 0.]
+        heater.get_temp.side_effect = lambda now: temperature
+        def set_target(target):
+            temperature[1] = target
+
+        heater.set_temp.side_effect = set_target
+        heaters = PrinterHeaters.__new__(PrinterHeaters)
+        heaters.printer = self.printer
+
+        heaters.set_temperature(heater, 240.)
+        self.assertEqual(display.get_status(0.)["message"],
+                         "Heating nozzle to 240 °C")
+        temperature[0] = 240.
+        self.assertEqual(display.get_status(1.)["message"], "Slicer message")
+        heaters.set_temperature(heater, 215.)
+        self.assertEqual(display.get_status(2.)["message"],
+                         "Cooling nozzle to 215 °C")
+        heaters.set_temperature(heater, 0.)
+        self.assertEqual(display.get_status(3.)["message"], "Nozzle heater off")
+        self.assertEqual(display.get_status(16.)["message"], "Slicer message")
 
     def test_nested_command_activity_restores_parent_on_failure(self):
         display = self.display_activity()

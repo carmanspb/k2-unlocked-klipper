@@ -4,7 +4,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import os, logging, threading
-from .display_status import activity, get_display
+from .display_status import activity, get_display, temperature_message
 
 
 ######################################################################
@@ -334,6 +334,13 @@ class PrinterHeaters:
             heater.set_temp(0.)
     cmd_TURN_OFF_HEATERS_help = "Turn off all heaters"
     def cmd_TURN_OFF_HEATERS(self, gcmd):
+        display = get_display(self.printer)
+        nozzle = self.heaters.get('extruder')
+        if display is not None and nozzle is not None:
+            now = self.printer.get_reactor().monotonic()
+            _, previous = nozzle.get_temp(now)
+            if previous:
+                display.show_nozzle_off(now)
         self.turn_off_all_heaters()
     # G-Code M105 temperature reporting
     def _handle_ready(self):
@@ -370,22 +377,29 @@ class PrinterHeaters:
     def set_temperature(self, heater, temp, wait=False):
         toolhead = self.printer.lookup_object('toolhead')
         toolhead.register_lookahead_callback((lambda pt: None))
+        display = get_display(self.printer)
+        name = heater.get_name()
+        nozzle = name.startswith('extruder')
+        if display is not None and (nozzle or (wait and temp)):
+            now = self.printer.get_reactor().monotonic()
+            measured, previous = heater.get_temp(now)
         heater.set_temp(temp)
+        if display is not None and nozzle:
+            display.track_nozzle_target(heater, measured, previous, temp, now)
         if wait and temp:
-            display = get_display(self.printer)
             if display is None:
                 self._wait_for_temperature(heater)
                 return
-            reactor = self.printer.get_reactor()
-            measured, _ = heater.get_temp(reactor.monotonic())
-            name = heater.get_name()
             phase = 'waiting_for_temperature'
             if name == 'heater_bed':
                 phase = 'cooling_bed' if measured > temp else 'heating_bed'
-            elif name.startswith('extruder'):
+            elif nozzle:
                 phase = ('cooling_nozzle' if measured > temp
                          else 'heating_nozzle')
-            with display.track_activity(phase):
+            message = None
+            if nozzle or name == 'heater_bed':
+                message = temperature_message(phase, temp)
+            with display.track_activity(phase, message):
                 self._wait_for_temperature(heater)
     cmd_TEMPERATURE_WAIT_help = "Wait for a temperature on a sensor"
     def cmd_TEMPERATURE_WAIT(self, gcmd):
@@ -417,8 +431,16 @@ class PrinterHeaters:
                         current.set('cooling_bed' if temp > max_temp
                                     else 'heating_bed')
                     elif sensor_name == 'extruder':
-                        current.set('cooling_nozzle' if temp > max_temp
-                                    else 'heating_nozzle')
+                        nozzle_phase = ('cooling_nozzle' if temp > max_temp
+                                        else 'heating_nozzle')
+                        limit = max_temp if temp > max_temp else min_temp
+                        qualifier = ' or below' if temp > max_temp else (
+                            ' or above')
+                        current.set(nozzle_phase, message=temperature_message(
+                            nozzle_phase, limit, qualifier))
+                elif sensor_name == 'extruder' and temp > max_temp:
+                    current.set(phase, message=temperature_message(
+                        'cooling_nozzle', max_temp, ' or below'))
                 toolhead.get_last_move_time()
                 gcmd.respond_raw(self._get_temp(eventtime))
                 eventtime = reactor.pause(eventtime + 1.)

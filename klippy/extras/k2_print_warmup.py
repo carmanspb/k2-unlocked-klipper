@@ -214,9 +214,7 @@ class PrintWarmup:
                 stable_since = now
                 if duration:
                     current.set('soaking_bed', duration)
-                    gcmd.respond_info(
-                        "Holding the bed at temperature for %.0f seconds "
-                        "so it heats evenly." % duration)
+                    gcmd.respond_info(current.status['message'])
             return now - stable_since >= duration
 
         timer = None
