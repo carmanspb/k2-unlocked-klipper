@@ -73,6 +73,13 @@ bed-rise window is active. It acknowledges with `accepted` and
 retry prompt. `RETRY_BED_INSPECTION` starts a new `G28` from the bottom-switch
 reference. A print start with Z already homed has no bed-rise window.
 
+`START_PRINT` uses `HOME_FOR_PRINT` when available. It turns off nozzle heat
+and homes missing axes together, allowing bottom-switch preparation and XY
+homing to run during cooldown. Temperature waits gate every nozzle contact and
+also run when all axes are already homed, before final Z preparation. Older
+Klipper versions retain the macro's wait before Z homing. Regression coverage
+is in `test_k2_homing_sequence.py` and Config's `test_macro_rendering.py`.
+
 After `START_PRINT` finishes first-layer preparation, the shared macro calls
 `PRINT_WATCH_START`, which sends `print_watch.print_start` if a print is active.
 `END_PRINT` sends `print_watch.print_end` after `M400` and before parking.
