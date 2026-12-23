@@ -44,8 +44,27 @@ class K2Homing:
         self.gcode = self.printer.lookup_object("gcode")
         self.gcode.register_command("G28", None)
         self.gcode.register_command("G28", self.cmd_G28)
+        self.gcode.register_command("HOME_FOR_PRINT", self.cmd_HOME_FOR_PRINT,
+                                    desc=self.cmd_HOME_FOR_PRINT_help)
 
     def cmd_G28(self, gcmd):
+        self._home(gcmd)
+
+    cmd_HOME_FOR_PRINT_help = "Home missing axes while cooling for Z contact"
+
+    def cmd_HOME_FOR_PRINT(self, gcmd):
+        require_z_homing_allowed(self.printer, gcmd)
+        self.gcode.run_script_from_command("M104 S0")
+        self._home(gcmd, cool_nozzle=True)
+        # Already-homed printers still need to cool before PREPARE_PRINT_Z.
+        self._wait_for_probe_temperature()
+
+    def _wait_for_probe_temperature(self):
+        self.gcode.run_script_from_command(
+            "TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=%g "
+            "ACTIVITY=cooling_nozzle_to_probe" % self.probe_max_temperature)
+
+    def _home(self, gcmd, cool_nozzle=False):
         toolhead = self.printer.lookup_object("toolhead")
         probe = self.printer.lookup_object("prtouch")
         zone = self.printer.lookup_object("extended_zone_transform")
@@ -81,7 +100,7 @@ class K2Homing:
             if owned:
                 self.homing._start_managed_homing_session("".join(axes))
             self._run_sequence(toolhead, probe, zone, homed, axes,
-                               inspection)
+                               inspection, cool_nozzle)
             if owned:
                 self.homing._finish_managed_homing_session()
         except Exception as error:
@@ -106,7 +125,7 @@ class K2Homing:
         return gcode.SilentCommandError(str(error))
 
     def _run_sequence(self, toolhead, probe, zone, homed, axes,
-                      inspection=None):
+                      inspection=None, cool_nozzle=False):
         clearance = self.clearance
         z_unknown = "z" in axes and "z" not in homed
         z_align = (self.printer.lookup_object("z_align", None)
@@ -178,6 +197,8 @@ class K2Homing:
                     # initial contact before service-zone travel.
                     self._move(toolhead, zone, [*probe.home_xy, None],
                                self.xy_service_speed)
+                    if cool_nozzle:
+                        self._wait_for_probe_temperature()
                     self._home_axis("z")
                     self._move(toolhead, zone, [None, None, clearance],
                                self.z_service_speed)
@@ -185,6 +206,10 @@ class K2Homing:
                     self._move(toolhead, zone, [*probe.home_xy, None],
                                self.xy_service_speed)
                 self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=1")
+            # Bottom preparation, XY homing and the safe rise can overlap
+            # cooldown; only nozzle contact needs to wait for temperature.
+            if cool_nozzle:
+                self._wait_for_probe_temperature()
             if not z_unknown:
                 probe.stage_contact_approach(toolhead)
             self._home_axis("z")

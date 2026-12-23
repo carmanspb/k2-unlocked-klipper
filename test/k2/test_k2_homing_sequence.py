@@ -61,12 +61,65 @@ class K2HomingTest(unittest.TestCase):
         self.moves.append(axis)
         self.homed += axis.lower()
 
-    def home(self, axes=""):
+    def home(self, axes="", print_start=False):
         command = mock.Mock()
         command.get.side_effect = (
             lambda key, default: "" if key in axes else default)
         command.error.side_effect = lambda message: RuntimeError(message)
-        self.sequence.cmd_G28(command)
+        if print_start:
+            self.sequence.cmd_HOME_FOR_PRINT(command)
+        else:
+            self.sequence.cmd_G28(command)
+
+    def test_print_home_cools_during_bottom_preparation_and_xy(self):
+        self.z_align.start_prepare.side_effect = (
+            lambda: self.moves.append("BOTTOM_PREPARE"))
+        self.z_align.perform_blocking_rise.side_effect = (
+            lambda: self.moves.append("Z_ALIGN_RISE"))
+        self.home(print_start=True)
+        wait = ("TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=150 "
+                "ACTIVITY=cooling_nozzle_to_probe")
+        self.assertEqual(self.moves[:3], ["M104 S0", "BOTTOM_PREPARE", "Y"])
+        self.assertLess(self.moves.index("X"), self.moves.index(wait))
+        self.assertLess(self.moves.index("Z_ALIGN_RISE"),
+                        self.moves.index(wait))
+        self.assertEqual(self.moves[self.moves.index(wait) + 1], "Z")
+
+    def test_print_home_without_bottom_switches_cools_before_contact(self):
+        del self.printer.objects["z_align"]
+        self.home(print_start=True)
+        first_contact = self.moves.index("Z")
+        self.assertTrue(self.moves[first_contact - 1].startswith(
+            "TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=150 "))
+        self.assertLess(self.moves.index("X"), first_contact - 1)
+
+    def test_print_home_waits_even_when_all_axes_are_known(self):
+        self.homed = "xyz"
+        self.home(print_start=True)
+        self.assertEqual(self.moves, [
+            "M104 S0", "TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=150 "
+            "ACTIVITY=cooling_nozzle_to_probe"])
+        self.z_align.start_prepare.assert_not_called()
+
+    def test_print_home_cooldown_failure_prevents_contact(self):
+        def run(script):
+            self.moves.append(script)
+            if script.startswith("TEMPERATURE_WAIT "):
+                raise RuntimeError("Temperature wait canceled")
+        self.printer.objects["gcode"].run_script_from_command.side_effect = run
+        for homed in ("", "xy", "xyz"):
+            with self.subTest(homed=homed):
+                self.homed = homed
+                self.moves.clear()
+                with self.assertRaisesRegex(RuntimeError, "wait canceled"):
+                    self.home(print_start=True)
+                self.assertNotIn("Z", self.moves)
+
+    def test_print_home_rejects_paused_print_before_changing_temperature(self):
+        self.printer.objects["pause_resume"].is_paused = True
+        with self.assertRaisesRegex(RuntimeError, "Cannot home Z"):
+            self.home(print_start=True)
+        self.assertEqual(self.moves, [])
 
     def test_rejects_competing_homing_configuration(self):
         self.printer.config_error = RuntimeError
