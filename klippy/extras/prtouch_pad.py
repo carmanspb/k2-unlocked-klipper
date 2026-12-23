@@ -3,7 +3,7 @@
 from typing import NamedTuple
 
 
-WIPE_HALF_WIDTH = 5.0
+WIPE_HALF_WIDTH = 15.0
 
 
 class Line(NamedTuple):
