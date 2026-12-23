@@ -75,6 +75,7 @@ class VirtualSD:
         self.next_file_position = 0
         self.dispatch_line = None
         self.bed_inspection_retry_pending = False
+        self.retrying_bed_inspection = False
         self.dispatch_feature = None
         self.work_timer = None
         self.file_error_pending = False
@@ -161,6 +162,9 @@ class VirtualSD:
             'file_size': self.file_size,
             'calibrate': self.current_file is not None and self.calibrate,
             'print_bounds': self.print_bounds if self.current_file else None,
+            'retrying_bed_inspection': (
+                self.retrying_bed_inspection
+                and self.is_dispatching_print_start()),
         }
     def file_path(self):
         if self.current_file:
@@ -195,6 +199,7 @@ class VirtualSD:
         except Exception:
             self.bed_inspection_retry_pending = True
             raise
+        self.retrying_bed_inspection = True
 
     def do_resume(self):
         self.require_no_bed_inspection_retry()
@@ -207,6 +212,7 @@ class VirtualSD:
             self.work_handler, self.reactor.NOW)
     def do_cancel(self):
         self.bed_inspection_retry_pending = False
+        self.retrying_bed_inspection = False
         if self.current_file is not None:
             self.do_pause()
             # A concurrent read failure may have closed the file.
@@ -220,6 +226,7 @@ class VirtualSD:
         raise gcmd.error("SD write not supported")
     def _reset_file(self):
         self.bed_inspection_retry_pending = False
+        self.retrying_bed_inspection = False
         if self.current_file is not None:
             self.do_pause()
         if self.file_error_pending:
@@ -419,6 +426,7 @@ class VirtualSD:
         stream, self.current_file = self.current_file, None
         self.work_timer = None
         self.cmd_from_sd = False
+        self.retrying_bed_inspection = False
         try:
             try:
                 stream.close()
@@ -508,6 +516,7 @@ class VirtualSD:
                 break
             finally:
                 self.dispatch_line = None
+                self.retrying_bed_inspection = False
             self.cmd_from_sd = False
             self.file_position = self.next_file_position
             # Do we need to skip around?
