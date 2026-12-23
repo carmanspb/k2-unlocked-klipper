@@ -280,6 +280,34 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertIn('M83\nM220 S100\nM221 S100', scripts)
         self.assertIn('M104 S0', scripts)
 
+    def test_print_change_publishes_slicer_flush_length_during_moves(self):
+        from extras.box_change import FILAMENT_AREA
+        from extras.display_status import DisplayStatus
+        from test_thermal_supervision import config_for
+
+        command = self.configure_hotend()
+        display = DisplayStatus(config_for(self.printer, "display_status"))
+        self.printer.objects["display_status"] = display
+        self.printer.objects["print_stats"].state = "printing"
+        sd = self.printer.objects["virtual_sdcard"]
+        sd.is_cmd_from_sd = lambda: True
+        sd.get_status = lambda now: {"progress": 0.5}
+        engine = self.box.change_engine
+        engine.flush_multiplier = 1.
+        seen = []
+        original_purge = engine._purge_moves
+
+        def observe(distance, *args, **kwargs):
+            seen.append((distance, display.get_status(0.)["message"]))
+            return original_purge(distance, *args, **kwargs)
+
+        with mock.patch.object(engine, "_purge_moves", side_effect=observe):
+            success = engine.change(command, 0, flush=True,
+                                    chute_flush_volume=42.5 * FILAMENT_AREA)
+        self.assertTrue(success, engine.pending and engine.pending.last_error)
+        self.assertIn((42.5, "Flushing 42.5 mm of filament"), seen)
+        self.assertIsNone(display.get_status(0.)["message"])
+
     def configure_cutter(self):
         self.box.cut_x = -7.
         self.box.cut_sensor_state = True

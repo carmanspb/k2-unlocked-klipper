@@ -4,6 +4,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import math, logging
+from .display_status import activity
 from . import heaters
 
 class PIDCalibrate:
@@ -30,8 +31,15 @@ class PIDCalibrate:
         self.printer.lookup_object('toolhead').get_last_move_time()
         calibrate = ControlAutoTune(heater, target)
         old_control = heater.set_control(calibrate)
+        message = 'Calibrating heater'
+        if heater_name == 'heater_bed':
+            message = 'Calibrating bed heater'
+        elif heater_name.startswith('extruder'):
+            message = 'Calibrating nozzle heater'
         try:
-            pheaters.set_temperature(heater, target, True)
+            with activity(self.printer, 'calibrating_heater', message,
+                          foreground=True):
+                pheaters.set_temperature(heater, target, True)
         except self.printer.command_error as e:
             heater.set_control(old_control)
             raise

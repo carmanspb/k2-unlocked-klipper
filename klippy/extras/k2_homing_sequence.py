@@ -5,6 +5,7 @@
 
 import logging
 import gcode
+from .display_status import activity
 
 
 DEFAULT_CLEARANCE = 5.
@@ -156,7 +157,11 @@ class K2Homing:
                     if inspection is not None:
                         inspection.begin_monitored_rise(scan)
                     try:
-                        z_align.perform_blocking_rise()
+                        if scan:
+                            with activity(self.printer, 'checking_bed'):
+                                z_align.perform_blocking_rise()
+                        else:
+                            z_align.perform_blocking_rise()
                     finally:
                         if inspection is not None:
                             inspection.finish_monitored_rise(scan)

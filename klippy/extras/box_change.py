@@ -25,6 +25,7 @@ from extras import box_protocol
 from extras.box_gcode import (
     STOCK_CFS_ERROR, read_metadata, tool_change_has_tower_purge,
 )
+from extras.display_status import activity, temperature_message
 from extras.motion_limits import saved_motion, service_extrude
 
 FILAMENT_AREA = math.pi * (1.75 / 2.0) ** 2
@@ -1991,7 +1992,8 @@ class BoxChangeEngine:
             self._op_step("unload")
             feedrate = self.purge_speed / FILAMENT_AREA * 60.0
             clog_epoch = self.box.clog_event_count
-            with self.box.part_fan_override(0.0):
+            with activity(self.printer, 'flushing_leftover_filament',
+                          foreground=True), self.box.part_fan_override(0.0):
                 self.gcode.run_script_from_command(
                     "SAVE_GCODE_STATE NAME=box_tail_eject"
                 )
@@ -2221,9 +2223,8 @@ class BoxChangeEngine:
         ):
             # A planned heat step shows as done even when no wait is left.
             self._op_step("heat", temperature=temperature)
-        if current < minimum:
-            self._info(gcmd, "Waiting for the nozzle to reach %d C." % minimum)
-        self._wait_for_temperature(minimum, None, fault_generation)
+        self._wait_for_temperature(minimum, None, fault_generation,
+                                   display_target=temperature)
 
     def _prepare_hotend(
         self,
@@ -2329,26 +2330,16 @@ class BoxChangeEngine:
                 self.gcode.run_script_from_command("M83\nM220 S100\nM221 S100")
                 clog_epoch = self.box.clog_event_count
                 if feed > 0.0:
-                    self._info(
-                        gcmd,
-                        "Feeding %.1f mm of filament into the nozzle." % feed,
-                    )
-                    self._check_abort(fault_generation, clog_epoch)
-                    self._op_moving(0.0, feed, feed_f / 60.0)
-                    service_extrude(
-                        self.printer, self.gcode, feed, feed_f,
-                        lambda: self._check_abort(fault_generation, clog_epoch))
-                    self.printer.lookup_object("toolhead").wait_moves()
-                    self.op_progress(feed)
-                    self._check_abort(fault_generation, clog_epoch)
+                    self._feed_nozzle(gcmd, feed, feed_f, fault_generation,
+                                      clog_epoch)
                 if purge > 0.0:
                     logging.info("CFS purge: %.1f mm (%s)", purge, purge_reason)
-                    self._info(gcmd, "Flushing filament through the nozzle.")
+                    self._info(gcmd, "Flushing %.1f mm of filament" % purge)
                 elif prime > 0.0:
                     logging.info("CFS prime: %.1f mm (%s)", prime, prime_reason)
-                    self._info(gcmd, "Priming the nozzle for a steady flow.")
+                    self._info(gcmd, "Priming nozzle")
                 if purge > 0.0 or prime > 0.0:
-                    self._purge_moves(
+                    self._show_purge(
                         purge if purge > 0.0 else prime,
                         purge_f if purge > 0.0 else prime_f,
                         clog_epoch,
@@ -2358,6 +2349,7 @@ class BoxChangeEngine:
                         scrub_intermediate=not (
                             request and request.print_context
                         ),
+                        prime=purge <= 0.0,
                     )
             finally:
                 self.gcode.run_script_from_command(
@@ -2415,6 +2407,24 @@ class BoxChangeEngine:
             return self.purge_color, "color change"
         return self.purge_same, "same filament reload"
 
+    def _feed_nozzle(self, gcmd, distance, feedrate, generation, clog_epoch):
+        self._info(gcmd, f'Feeding {distance:.1f} mm of filament into nozzle')
+        with activity(self.printer, 'feeding_filament', foreground=True):
+            self._check_abort(generation, clog_epoch)
+            self._op_moving(0.0, distance, feedrate / 60.0)
+            service_extrude(
+                self.printer, self.gcode, distance, feedrate,
+                lambda: self._check_abort(generation, clog_epoch))
+            self.printer.lookup_object('toolhead').wait_moves()
+            self.op_progress(distance)
+            self._check_abort(generation, clog_epoch)
+
+    def _show_purge(self, distance, *args, prime=False, **kwargs):
+        phase = 'priming_filament' if prime else 'purging_filament'
+        message = None if prime else f'Flushing {distance:.1f} mm of filament'
+        with activity(self.printer, phase, message, foreground=True):
+            return self._purge_moves(distance, *args, **kwargs)
+
     def purge_at_wastebin(self, length):
         generation = self.box.fault_generation
         self.purge_retract_pending = False
@@ -2424,7 +2434,7 @@ class BoxChangeEngine:
             )
             try:
                 self.gcode.run_script_from_command("M83\nM220 S100\nM221 S100")
-                self._purge_moves(
+                self._show_purge(
                     length, self.purge_speed / FILAMENT_AREA * 60.0,
                     self.box.clog_event_count, generation,
                 )
@@ -2470,11 +2480,22 @@ class BoxChangeEngine:
         self._check_abort(fault_generation, clog_epoch)
         return done
 
-    def _wait_for_temperature(self, minimum, maximum, fault_generation):
+    def _wait_for_temperature(self, minimum, maximum, fault_generation,
+                              display_target):
         heater = self.printer.lookup_object("heaters").lookup_heater(
             "extruder"
         )
+        current, _ = heater.get_temp(self.printer.get_reactor().monotonic())
+        phase = 'heating_nozzle'
+        if maximum is not None and current > maximum:
+            phase = 'cooling_nozzle'
+        message = temperature_message(phase, display_target)
+        with activity(self.printer, phase, message, foreground=True):
+            self._wait_for_temperature_range(
+                heater, minimum, maximum, fault_generation)
 
+    def _wait_for_temperature_range(self, heater, minimum, maximum,
+                                    fault_generation):
         reactor = self.printer.get_reactor()
         deadline = reactor.monotonic() + self.nozzle_wait_timeout
         while True:
@@ -2509,7 +2530,7 @@ class BoxChangeEngine:
             self._start_heat(final)
             self._wait_for_temperature(
                 final - LOOSE_TEMP_FLOOR,
-                None, fault_generation,
+                None, fault_generation, display_target=final,
             )
             request.final_prime_pending = False
             return
@@ -2555,7 +2576,7 @@ class BoxChangeEngine:
             self._wait_for_temperature(
                 final - TEMP_TOLERANCE,
                 final + slack_above,
-                fault_generation,
+                fault_generation, display_target=final,
             )
         return reactor.monotonic() - started
 
