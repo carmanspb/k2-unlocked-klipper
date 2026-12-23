@@ -215,12 +215,13 @@ class K2BeltTension:
         status = toolhead.get_status(self.reactor.monotonic())
         if "z" in status["homed_axes"]:
             z_align = self.printer.lookup_object("z_align")
-            minimum, maximum = status["axis_minimum"], status["axis_maximum"]
-            middle_z = (minimum[2] + min(maximum[2], z_align.zmax)) / 2.
-            current_z = toolhead.get_position()[2]
-            safe_max = min(maximum[2], z_align.zmax) - 5.
-            target_z = min(max(current_z + 100., middle_z), safe_max)
-            if target_z > current_z:
+            z_status = z_align.get_status(self.reactor.monotonic())
+            bottom_z = z_status["bottom_z"]
+            if bottom_z is None:
+                bottom_z = z_align.zmax
+            # Park at the switch rather than using the extra travel past it.
+            target_z = min(bottom_z, z_status["z_limit"])
+            if target_z > toolhead.get_position()[2]:
                 toolhead.manual_move([None, None, target_z], 5.)
                 toolhead.wait_moves()
         try:
