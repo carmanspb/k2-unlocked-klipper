@@ -110,8 +110,9 @@ the midpoint of `scrub_y_min` and `scrub_y_max`. The left pad uses the
 same strip mirrored in X about `home_xy`. The toolhead taps once at the
 center of the strip. At that XY it moves directly to the contact height
 minus `scrub_depth` (0.05 mm by default), then scrubs back and forth three
-times at `scrub_speed` (100 mm/s by default). The stroke is at most 10 mm
-wide and stays inside the pad and service corridor. The toolhead lifts to
+times at `scrub_speed` (100 mm/s by default). Each stroke spans up to 30 mm,
+15 mm on either side of the tap point. The pad and service corridor can
+shorten the stroke. The toolhead lifts to
 the configured clearance or its entry height, whichever is higher, and
 finishes lifting before it travels back across the bed. Existing
 `scrub_no_tab_depth` values supply the default when `scrub_depth` is omitted.

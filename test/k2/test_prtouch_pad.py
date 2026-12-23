@@ -132,14 +132,14 @@ class PadTests(unittest.TestCase):
         return [e for e in self.events if isinstance(e, tuple)]
 
     def test_uses_only_the_configured_pad_and_mirrors_the_wipe(self):
-        for center, pad_x in ((175, 198.), (150, 170.)):
+        for center, pad_x, half_width in ((175, 198., 15.), (150, 170., 7.)):
             for side in (None, 'left'):
                 with self.subTest(center=center, side=side):
                     self.build(center, side)
                     self.assertEqual(self.probe.scrub_pad_side, side or 'right')
                     self.invoke()
                     x = pad_x if side is None else 2 * center - pad_x
-                    left, right = x - 5., x + 5.
+                    left, right = x - half_width, x + half_width
                     self.assertEqual(self.contacts, [(x, self.pad_y)])
                     self.assertEqual(self.strokes(), [
                         ('stroke', at, self.pad_y)
@@ -212,7 +212,7 @@ class PadTests(unittest.TestCase):
         first_descent = next(i for i, move in enumerate(self.moves)
                              if move[2] < start[2])
         self.assertEqual(self.moves[first_descent][:2], self.contacts[0])
-        self.assertEqual(self.moves[-2], (193., self.pad_y, start[2]))
+        self.assertEqual(self.moves[-2], (183., self.pad_y, start[2]))
         self.assertEqual(self.moves[-1], start)
 
     def test_failed_exit_lift_prevents_travel_across_the_bed(self):
@@ -225,7 +225,7 @@ class PadTests(unittest.TestCase):
         with self.assertRaisesRegex(CommandError, 'exit lift failed'):
             self.invoke()
         self.assertEqual(len(self.strokes()), 7)
-        self.assertEqual(self.position[:2], [193., self.pad_y])
+        self.assertEqual(self.position[:2], [183., self.pad_y])
         self.assertNotIn('final', self.events)
 
     def test_invalid_routes_never_probe_the_pad(self):
