@@ -459,6 +459,8 @@ class BoxStore:
                 .strip("\x00")
                 .strip()
             ),
+            **({"rfid_identified": True}
+               if value.get("rfid_identified") is True else {}),
         }
 
     def set_profile(self, key, profile):
@@ -476,6 +478,8 @@ class BoxStore:
         )
         if reserve:
             clean["rfid_reserve"] = reserve
+        if profile.get("rfid_identified") is True:
+            clean["rfid_identified"] = True
         # Stage all changes so failed persistence leaves readers unchanged.
         slots = {
             key: dict(value) if isinstance(value, dict) else value
@@ -1603,6 +1607,10 @@ class Box:
             "spoolman_id": profile["spoolman_id"],
             "rfid_percent": None if external else self.rfid_percent.get(slot),
             "rfid_reserve": profile["rfid_reserve"],
+            "rfid_identified": (
+                profile.get("rfid_identified", False) if external
+                else self.rfid_percent.get(slot) is not None
+            ),
             "external": external,
             "target_temp": self.slot_target_temp(slot, profile),
         }
@@ -2427,20 +2435,36 @@ class Box:
             slots.add(engine.resume_recovery.target)
         return sorted(slot for slot in slots if slot is not None and slot >= 0)
 
+    def slot_print_edit_blocker(self, slot):
+        locked = self._print_locked_slots()
+        if locked is None:
+            return "The current print has no confirmed slot assignments"
+        if slot in locked:
+            return "This slot is assigned to the current print"
+        return None
+
     def _check_slot_edit(self, gcmd, slot):
         if not gcmd.get_int("GUARD_PRINT", 0, minval=0, maxval=1):
             return
-        locked = self._print_locked_slots()
-        if locked is None:
-            raise gcmd.error(
-                "[CFS]: The current print has no confirmed slot assignments"
-            )
-        if slot in locked:
-            raise gcmd.error(
-                "[CFS]: This slot is assigned to the current print"
-            )
+        blocker = self.slot_print_edit_blocker(slot)
+        if blocker:
+            raise gcmd.error("[CFS]: " + blocker)
         if self.operation_depth or self.change_engine.running_operation():
             raise gcmd.error("[CFS]: Wait for the filament operation to finish")
+
+    def save_manual_profile(self, slot, profile):
+        previous = self.profile(slot)
+        external_changed = slot == self.external_slot and any(
+            profile[field] != previous[field]
+            for field in ("material", "color", "brand", "name", "spoolman_id")
+        )
+        if external_changed:
+            profile.pop("rfid_identified", None)
+            profile.pop("rfid_reserve", None)
+        self.set_profile(slot, profile)
+        self._invalidate_spoolman(slot)
+        if external_changed:
+            self.unknown_rfid.pop(EXTERNAL_PROFILE_KEY, None)
 
     def cmd_slot_set(self, gcmd):
         slot = gcmd.get_int(
@@ -2477,7 +2501,7 @@ class Box:
             except (TypeError, ValueError):
                 raise gcmd.error("[CFS]: SPOOLMAN_ID must be an integer")
             profile["spoolman_id"] = None if spool < 0 else spool
-        self.set_profile(slot, profile)
+        self.save_manual_profile(slot, profile)
         self._info(gcmd, "Saved %s profile" % self.slot_label(slot))
 
     def cmd_slot_clear(self, gcmd):
@@ -2490,6 +2514,9 @@ class Box:
             raise gcmd.error("[CFS]: %s is not online" % self.slot_label(slot))
         self._check_slot_edit(gcmd, slot)
         self.clear_profile(slot)
+        self._invalidate_spoolman(slot)
+        if slot == self.external_slot:
+            self.unknown_rfid.pop(EXTERNAL_PROFILE_KEY, None)
         self._info(gcmd, "Cleared %s profile" % self.slot_label(slot))
 
     def cmd_material_set(self, gcmd):
@@ -3071,6 +3098,10 @@ class Box:
         )
         if not resolved:
             return None
+        if self._runtime_slot_key(slot) == EXTERNAL_PROFILE_KEY:
+            if self.slot_print_edit_blocker(self.external_slot):
+                return None
+            profile["rfid_identified"] = True
         self._ensure_material(profile["material"], target)
         self.unknown_rfid.pop(self._runtime_slot_key(slot), None)
         self.set_profile(slot, profile)
@@ -3299,6 +3330,10 @@ class Box:
                 self._save_rfid_percentage(slot, None)
 
     def _external_rfid_record(self, event):
+        blocker = self.slot_print_edit_blocker(self.external_slot)
+        if blocker:
+            self._info(self.gcode, "External spool RFID ignored: " + blocker)
+            return
         self._apply_rfid_record(
             EXTERNAL_PROFILE_KEY, event["record_ascii"], event["fields"]
         )
@@ -3324,6 +3359,7 @@ class Box:
                 spool = None
 
             def resolve(eventtime):
+                display_slot = self._runtime_slot(slot_key)
                 if (
                     generation != self.spoolman_generation
                     or self.spoolman_tokens.get(slot_key) != token
@@ -3333,6 +3369,10 @@ class Box:
                         "%s: Spoolman ID %d result discarded; slot changed"
                         % (self.slot_label(display_slot), requested_id),
                     )
+                    return "stale"
+
+                if (slot_key == EXTERNAL_PROFILE_KEY
+                        and self.slot_print_edit_blocker(display_slot)):
                     return "stale"
 
                 try:
@@ -3381,6 +3421,8 @@ class Box:
                     "name": str(filament.get("name") or "").strip(),
                     "rfid_reserve": reserve,
                 }
+                if slot_key == EXTERNAL_PROFILE_KEY:
+                    profile["rfid_identified"] = True
                 self._ensure_material(material)
                 self.unknown_rfid.pop(slot_key, None)
                 self.set_profile(slot_key, profile)

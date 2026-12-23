@@ -14,7 +14,9 @@ API_VERSION = 1
 API_REVISION = 0
 RESULT_LIMIT = 32
 PROFILE_FIELDS = {"material": 64, "color": 9, "brand": 128, "name": 128}
-READ_ONLY_FIELDS = ("spoolman_id", "rfid_reserve", "target_temperature")
+READ_ONLY_FIELDS = (
+    "spoolman_id", "rfid_reserve", "rfid_identified", "target_temperature",
+)
 UNSUPPORTED_FIELDS = ("temperature_min", "temperature_max", "pressure_advance")
 TERMINAL = frozenset(("succeeded", "failed", "cancelled", "waiting_for_user"))
 
@@ -229,6 +231,10 @@ class CFSAPI:
                     raise APIError("invalid_profile", "Use an RGB hex color")
             normalized[key] = value.upper() if key == "material" else value
         with self.gcode.get_mutex():
+            if slot == self.box.external_slot:
+                blocker = self.box.slot_print_edit_blocker(slot)
+                if blocker:
+                    raise APIError("print_slot_locked", blocker)
             if request.get("if_revision") != self._profile(slot)["revision"]:
                 raise APIError("profile_conflict", "Stored profile changed")
             values = self.box.profile(slot)
@@ -240,10 +246,9 @@ class CFSAPI:
                 values["target_temp"] = None
             values.update(normalized)
             try:
-                self.box.store.set_profile(self.box._profile_key(slot), values)
+                self.box.save_manual_profile(slot, values)
             except OSError as exc:
                 raise APIError("persistence_failed", str(exc)) from exc
-            self.box._invalidate_spoolman(slot)
             return self._profile(slot)
 
     def _record(self, request_id):
