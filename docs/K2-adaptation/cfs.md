@@ -19,16 +19,17 @@ results for Moonraker clients without duplicating native execution.
 
 ## Side-panel RFID reader
 
-On a K2 Pro equipped with the side-panel reader, add an
-`[external_rfid_reader]` section to the local Klipper configuration and
-restart Klipper. It uses the main MCU's active-low PA5 notification and the
-profile's existing `[serial_485 serial485]` transport. Keep `[box]` enabled
-to apply scans to the external spool profile. A CFS unit is optional.
+The K2 Plus and K2 Pro profiles enable the side-panel reader. Both use the
+main MCU's active-low PA5 notification and the existing RS-485 transport.
+A CFS unit is optional. To disable the reader, set `enabled: False` in an
+`[external_rfid_reader]` section in `printer-overrides.cfg`.
 
 Hold a tagged spool against the marked area on the side panel to scan it.
 `RFID_READER_READ` can fetch the reader's cached record for diagnostics.
-A successful read feeds the same material mapping as CFS tags. Check the
-external spool profile to verify the applied result.
+A successful scan uses the CFS material mapping and updates the spool holder
+profile even when filament is unloaded. The profile can be edited when the
+current print does not use the spool holder. The base K2 has no side-panel
+reader.
 
 ## Controller and profile contract
 
