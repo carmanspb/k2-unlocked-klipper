@@ -26,6 +26,7 @@ class CFSLifecycleTests(unittest.TestCase):
             'config_file': str(Path(self.directory.name) / 'printer.cfg')}
         printer.reactor.register_callback = (
             printer.reactor.register_async_callback)
+        printer.objects['pause_resume'].is_paused = False
         printer.objects['pause_resume'].pause_command_sent = False
         printer.objects['extended_zone_transform'] = mock.Mock()
         parser = configparser.RawConfigParser()
@@ -409,10 +410,81 @@ class CFSLifecycleTests(unittest.TestCase):
         self.printer.gcode.run_script.assert_called_once_with(
             '_RUNOUT_REFILL\nM400')
 
+    def test_sensor_runout_after_cancel_does_not_pause_an_idle_printer(self):
+        stats = self.make_stats()
+        stats.note_start()
+        helper, _ = self.install_deferred_runout_sensor(external=True)
+        stats.note_cancel()
+        self.printer.objects['virtual_sdcard'].is_active = lambda: False
+        pause = self.printer.objects['pause_resume']
+        pause.is_paused = False
+        helper.runout_pause = True
+        helper.filament_present = True
+        self.printer.gcode.run_script.reset_mock()
+
+        # Service motion still reports idle_timeout=Printing after cancel.
+        helper.note_filament_present(110., False)
+        self.printer.reactor.callbacks.pop()(110.)
+
+        pause.send_pause_command.assert_not_called()
+        self.printer.gcode.run_script.assert_not_called()
+        self.assertEqual(stats.state, 'cancelled')
+        self.assertLess(helper.min_event_systime, self.printer.reactor.NEVER)
+        self.assertIs(self.box._print_idle(mock.Mock()),
+                      self.printer.objects['virtual_sdcard'])
+
+    def test_paused_inspection_keeps_sensor_events_without_runout(self):
+        stats = self.make_stats()
+        stats.note_start()
+        helper, _ = self.install_deferred_runout_sensor(external=True)
+        stats.note_pause()
+        self.printer.objects['virtual_sdcard'].is_active = lambda: False
+        pause = self.printer.objects['pause_resume']
+        pause.is_paused = True
+        helper.runout_pause = True
+        helper.filament_present = True
+        self.printer.gcode.run_script.reset_mock()
+        events = []
+        for name in ('runout', 'insert'):
+            self.printer.register_event_handler(
+                'filament:' + name,
+                lambda time, sensor, name=name: events.append(name))
+
+        helper.note_filament_present(110., False)
+        self.printer.reactor.callbacks.pop()(110.)
+        self.assertFalse(helper.get_status(110.)['filament_detected'])
+        helper.note_filament_present(114., True)
+
+        self.assertTrue(helper.get_status(114.)['filament_detected'])
+        self.assertEqual(events, ['runout', 'insert'])
+        pause.send_pause_command.assert_not_called()
+        self.printer.gcode.run_script.assert_not_called()
+        self.assertTrue(pause.is_paused)
+        self.assertEqual(stats.state, 'paused')
+
+    def test_active_print_sensor_runout_still_pauses(self):
+        stats = self.make_stats()
+        stats.note_start()
+        helper, _ = self.install_deferred_runout_sensor(external=True)
+        self.printer.objects['pause_resume'].is_paused = False
+        helper.runout_pause = True
+        helper.filament_present = True
+        self.printer.gcode.run_script.reset_mock()
+
+        helper.note_filament_present(110., False)
+        self.printer.reactor.callbacks.pop()(110.)
+
+        pause = self.printer.objects['pause_resume']
+        pause.send_pause_command.assert_called_once()
+        self.printer.gcode.run_script.assert_called_once_with(
+            'PAUSE\n_RUNOUT_REFILL\nM400')
+
     def install_deferred_runout_sensor(self, external=False):
         if not external:
             self.box.drivers = {1: mock.Mock()}
         printer = self.printer
+        if printer.lookup_object('print_stats', None) is None:
+            self.make_stats().note_start()
         macro = printer.objects['gcode_macro'] = mock.Mock()
         macro.load_template.return_value = SimpleNamespace(
             render=lambda: '_RUNOUT_REFILL' if external else 'BOX_RUNOUT_CHECK')
