@@ -4,6 +4,7 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
 import logging
+import math
 import gcode
 from .display_status import activity
 
@@ -82,6 +83,8 @@ class K2Homing:
             axes = [axis for axis in "yxz" if axis not in homed]
         if "z" in axes:
             require_z_homing_allowed(self.printer, gcmd)
+            if not cool_nozzle:
+                cool_nozzle = self._start_probe_cooldown(gcmd)
             # Establish missing XY references before moving to the probe point.
             axes = [axis for axis in "yxz"
                     if axis in axes or axis not in homed]
@@ -117,6 +120,28 @@ class K2Homing:
                     self.homing._restore_homing_stall_mode()
                 finally:
                     self.homing.end_homing_session()
+
+    def _start_probe_cooldown(self, gcmd):
+        heater = self.printer.lookup_object("heaters").lookup_heater(
+            "extruder")
+        temperatures = heater.get_temp(self.reactor.monotonic())
+        if not all(math.isfinite(value) for value in temperatures):
+            raise gcmd.error("Invalid nozzle temperature for Z homing")
+        if max(temperatures) <= self.probe_max_temperature:
+            return False
+        self.gcode.run_script_from_command("M104 S0")
+        return True
+
+    def _require_probe_temperature(self):
+        heater = self.printer.lookup_object("heaters").lookup_heater(
+            "extruder")
+        temperatures = heater.get_temp(self.reactor.monotonic())
+        if not all(math.isfinite(value)
+                   and value <= self.probe_max_temperature
+                   for value in temperatures):
+            raise self.printer.command_error(
+                "Cool the nozzle before Z contact (maximum %g C)"
+                % self.probe_max_temperature)
 
     def _bed_inspection_error(self, error):
         sd = self.printer.lookup_object("virtual_sdcard", None)
@@ -219,6 +244,8 @@ class K2Homing:
     def _home_axis(self, axis):
         self.homing._check_homing_cancelled()
         axis = axis.upper()
+        if axis == "Z":
+            self._require_probe_temperature()
         if axis in ("X", "Y"):
             toolhead = self.printer.lookup_object("toolhead")
             try:

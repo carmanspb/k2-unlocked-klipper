@@ -42,6 +42,10 @@ class K2HomingTest(unittest.TestCase):
         self.probe = printer.objects["prtouch"] = mock.Mock()
         self.probe.home_xy = (175., 175.)
         self.probe.register_as_probe = True
+        self.heater = mock.Mock()
+        self.heater.get_temp.return_value = (25., 0.)
+        printer.objects['heaters'] = mock.Mock()
+        printer.objects['heaters'].lookup_heater.return_value = self.heater
         self.z_align = printer.objects["z_align"] = mock.Mock()
         gcode = printer.objects["gcode"] = mock.Mock()
         gcode.create_gcode_command.side_effect = (
@@ -53,8 +57,15 @@ class K2HomingTest(unittest.TestCase):
         config = config_for(printer, "k2_homing_sequence")
         config.fileconfig.read_dict({"printer": {"kinematics": "corexy"}})
         self.sequence = load_config(config)
-        gcode.run_script_from_command.side_effect = (
-            lambda script: self.moves.append(script))
+        gcode.run_script_from_command.side_effect = self.run_script
+
+    def run_script(self, script):
+        self.moves.append(script)
+        temperature, target = self.heater.get_temp.return_value
+        if script == 'M104 S0':
+            self.heater.get_temp.return_value = (temperature, 0.)
+        elif script.startswith('TEMPERATURE_WAIT '):
+            self.heater.get_temp.return_value = (min(temperature, 140.), target)
 
     def native_home(self, params):
         axis = next(iter(params))
@@ -71,7 +82,85 @@ class K2HomingTest(unittest.TestCase):
         else:
             self.sequence.cmd_G28(command)
 
+    def test_contact_homing_rejects_invalid_temperature_before_motion(self):
+        for temperature, target in ((float('nan'), 0.),
+                                    (25., float('inf'))):
+            with self.subTest(temperature=temperature, target=target):
+                self.heater.get_temp.return_value = (temperature, target)
+                with self.assertRaisesRegex(RuntimeError, 'Invalid nozzle'):
+                    self.home('Z')
+                self.assertEqual(self.moves, [])
+                self.z_align.start_prepare.assert_not_called()
+                self.native.cmd_G28.assert_not_called()
+
+    def test_manual_home_cools_during_bottom_preparation_and_xy(self):
+        self.heater.get_temp.return_value = (220., 220.)
+        stages = []
+        self.z_align.start_prepare.side_effect = lambda: stages.append(
+            ('bottom', self.heater.get_temp.return_value))
+        self.z_align.perform_blocking_rise.side_effect = lambda: stages.append(
+            ('rise', self.heater.get_temp.return_value))
+        original_home = self.native_home
+
+        def native_home(params):
+            stages.append((next(iter(params)),
+                           self.heater.get_temp.return_value))
+            original_home(params)
+
+        self.native.cmd_G28.side_effect = native_home
+        self.home('Z')
+        self.assertEqual(stages, [
+            ('bottom', (220., 0.)), ('Y', (220., 0.)), ('X', (220., 0.)),
+            ('rise', (220., 0.)), ('Z', (140., 0.))])
+        wait = next(move for move in self.moves if isinstance(move, str)
+                    and move.startswith('TEMPERATURE_WAIT '))
+        self.assertEqual(self.moves[self.moves.index(wait) + 1], 'Z')
+
+    def test_manual_home_cancels_hot_target_during_preparation(self):
+        self.heater.get_temp.return_value = (25., 220.)
+        self.home('Z')
+        self.assertEqual(self.moves[0], 'M104 S0')
+        self.assertIn('Z', self.moves)
+        self.assertEqual(self.heater.get_temp.return_value[1], 0.)
+
+    def test_manual_home_stops_if_cooldown_is_cancelled(self):
+        self.heater.get_temp.return_value = (220., 0.)
+
+        def run(script):
+            self.moves.append(script)
+            if script.startswith('TEMPERATURE_WAIT '):
+                raise RuntimeError('Temperature wait cancelled')
+
+        self.printer.objects['gcode'].run_script_from_command.side_effect = run
+        with self.assertRaisesRegex(RuntimeError, 'wait cancelled'):
+            self.home('Z')
+        self.z_align.perform_blocking_rise.assert_called_once()
+        self.assertIn('X', self.moves)
+        self.assertNotIn('Z', self.moves)
+
+    def test_contact_gate_rechecks_temperature_after_preparation(self):
+        self.heater.get_temp.return_value = (220., 0.)
+        self.printer.objects['gcode'].run_script_from_command.side_effect = (
+            lambda script: self.moves.append(script))
+        with self.assertRaisesRegex(RuntimeError, 'before Z contact'):
+            self.home('Z')
+        self.z_align.perform_blocking_rise.assert_called_once()
+        self.assertIn('X', self.moves)
+        self.assertNotIn('Z', self.moves)
+
+    def test_contact_homing_accepts_probe_temperature_limit(self):
+        self.heater.get_temp.return_value = (150., 150.)
+        self.home('Z')
+        self.assertIn('Z', self.moves)
+
+    def test_hot_xy_homing_does_not_require_contact_temperature(self):
+        self.heater.get_temp.return_value = (220., 220.)
+        self.home('XY')
+        self.heater.get_temp.assert_not_called()
+        self.assertNotIn('Z', self.moves)
+
     def test_print_home_cools_during_bottom_preparation_and_xy(self):
+        self.heater.get_temp.return_value = (220., 0.)
         self.z_align.start_prepare.side_effect = (
             lambda: self.moves.append("BOTTOM_PREPARE"))
         self.z_align.perform_blocking_rise.side_effect = (
