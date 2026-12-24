@@ -2430,11 +2430,47 @@ class Box:
         come_back = gcmd.get_int("RETURN", 0, minval=0, maxval=1)
         scrub_pad = bool(gcmd.get_int("SCRUB", 1, minval=0, maxval=1))
         toolhead = self.printer.lookup_object("toolhead")
-        start = toolhead.get_position()[:3]
+        start = self._prepare_nozzle_clean(gcmd, come_back)
         self.nozzle_clean(scrub_pad=scrub_pad)
         if come_back:
-            self._zone().manual_move(start, self.travel_velocity / 60.0)
+            # Cross the plate at clearance height, then restore contact Z.
+            self._zone().manual_move(start[:2] + [None],
+                                     self.travel_velocity / 60.0)
             toolhead.wait_moves()
+            self._zone().manual_move([None, None, start[2]],
+                                     self.service_park_z_speed / 60.0)
+            toolhead.wait_moves()
+
+    def _prepare_nozzle_clean(self, gcmd, come_back):
+        toolhead = self.printer.lookup_object("toolhead")
+        toolhead.wait_moves()
+        now = self.reactor.monotonic()
+        status = toolhead.get_status(now)
+        homed = status["homed_axes"]
+        start = list(toolhead.get_position()[:3])
+        if "x" not in homed or "y" not in homed:
+            raise gcmd.error("Home XYZ before cleaning the nozzle")
+        if "z" not in homed:
+            homing = self.printer.lookup_object("homing")
+            align = self.printer.lookup_object("z_align", None)
+            # G28 cleans with the bed at its confirmed bottom switches.
+            if (come_back or align is None
+                    or not homing.has_active_homing_session()
+                    or homing.is_homing_session_aborted()
+                    or align.get_status(now)["state"] != "prepared"):
+                raise gcmd.error("Home XYZ before cleaning the nozzle")
+            return start
+        # A caller already parked at the chute needs no further plate crossing.
+        if (abs(start[0] - self.wastebin_x) < 1.e-6
+                and abs(start[1] - self.wastebin_y) < 1.e-6):
+            return start
+        target = start[2] + self.service_park_lift
+        if not math.isfinite(target) or target > status["axis_maximum"][2]:
+            raise gcmd.error("Insufficient Z clearance to clean the nozzle")
+        toolhead.manual_move([None, None, target],
+                             self.service_park_z_speed / 60.0)
+        toolhead.wait_moves()
+        return start
 
     def cmd_wastebin(self, gcmd):
         self.move_to_wastebin()

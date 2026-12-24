@@ -21,6 +21,7 @@ class NozzleCleanCommandTests(unittest.TestCase):
         box.printer.lookup_object.return_value.get_position.return_value = (
             10., 20., 5., 0.)
         box.nozzle_clean = mock.Mock()
+        box._prepare_nozzle_clean = mock.Mock(return_value=[10., 20., 5.])
         command = mock.Mock()
         command.get_int.side_effect = (
             lambda key, default=0, **_kw: 0 if key == 'SCRUB' else default)
@@ -70,6 +71,118 @@ class NozzleCleanCommandTests(unittest.TestCase):
                         ), moves[3:-6])
                     else:
                         self.assertEqual(len(moves), 8)
+
+
+class NozzleCleanClearanceTests(unittest.TestCase):
+    def setUp(self):
+        from extras.box import Box
+
+        self.box = Box.__new__(Box)
+        self.position = [150., 150., 0., 0.]
+        self.status = {'homed_axes': 'xyz', 'axis_maximum': [350., 350., 350.]}
+        self.events = []
+        self.toolhead = mock.Mock()
+        self.toolhead.get_position.side_effect = lambda: self.position[:]
+        self.toolhead.get_status.side_effect = lambda now: self.status
+
+        def lift(coord, speed):
+            self.events.append(('lift', coord[2]))
+            self.position[2] = coord[2]
+
+        self.toolhead.manual_move.side_effect = lift
+        self.homing = mock.Mock()
+        self.homing.has_active_homing_session.return_value = False
+        self.homing.is_homing_session_aborted.return_value = False
+        self.align = mock.Mock()
+        self.align.get_status.return_value = {'state': 'idle'}
+        objects = {'toolhead': self.toolhead, 'homing': self.homing,
+                   'z_align': self.align}
+        self.box.printer = mock.Mock()
+        self.box.printer.lookup_object.side_effect = (
+            lambda name, default=None: objects.get(name, default))
+        self.box.reactor = mock.Mock()
+        self.box.service_zone = mock.Mock()
+        self.box.service_park_lift = 5.
+        self.box.service_park_z_speed = 300.
+        self.box.travel_velocity = 6000.
+        self.box.wastebin_x, self.box.wastebin_y = 125., 329.
+        self.box.nozzle_clean = mock.Mock(
+            side_effect=lambda **kw: self.events.append(('clean',)))
+        self.command = mock.Mock()
+        self.command.get_int.side_effect = (
+            lambda key, default=0, **kw: default)
+        self.command.error.side_effect = lambda message: RuntimeError(message)
+
+    def test_lifts_before_cleaning_at_bed_or_print_height(self):
+        for height in (0., 100.):
+            with self.subTest(height=height):
+                self.position[2] = height
+                self.events.clear()
+                self.box.cmd_nozzle_clean(self.command)
+                self.assertEqual(self.events,
+                                 [('lift', height + 5.), ('clean',)])
+
+    def test_insufficient_clearance_rejects_before_cleaning(self):
+        self.position[2] = 348.
+        with self.assertRaisesRegex(RuntimeError, 'clearance'):
+            self.box.cmd_nozzle_clean(self.command)
+        self.assertEqual(self.events, [])
+
+    def test_unknown_axes_reject_before_motion(self):
+        for axes in ('', 'x', 'xy', 'z'):
+            with self.subTest(axes=axes):
+                self.status['homed_axes'] = axes
+                with self.assertRaisesRegex(RuntimeError, 'Home'):
+                    self.box.cmd_nozzle_clean(self.command)
+                self.assertEqual(self.events, [])
+
+    def test_bottom_preparation_requires_active_unaborted_homing(self):
+        self.status['homed_axes'] = 'xy'
+        for active, state, aborted in (
+                (False, 'prepared', False), (True, 'idle', False),
+                (True, 'prepared', True)):
+            with self.subTest(active=active, state=state, aborted=aborted):
+                self.homing.has_active_homing_session.return_value = active
+                self.homing.is_homing_session_aborted.return_value = aborted
+                self.align.get_status.return_value = {'state': state}
+                with self.assertRaisesRegex(RuntimeError, 'Home'):
+                    self.box.cmd_nozzle_clean(self.command)
+                self.assertEqual(self.events, [])
+        self.homing.has_active_homing_session.return_value = True
+        self.homing.is_homing_session_aborted.return_value = False
+        self.align.get_status.return_value = {'state': 'prepared'}
+        self.box.cmd_nozzle_clean(self.command)
+        self.assertEqual(self.events, [('clean',)])
+
+    def test_return_requires_known_z_even_during_bottom_preparation(self):
+        self.status['homed_axes'] = 'xy'
+        self.homing.has_active_homing_session.return_value = True
+        self.align.get_status.return_value = {'state': 'prepared'}
+        self.command.get_int.side_effect = (
+            lambda key, default=0, **kw: 1 if key == 'RETURN' else default)
+        with self.assertRaisesRegex(RuntimeError, 'Home'):
+            self.box.cmd_nozzle_clean(self.command)
+        self.assertEqual(self.events, [])
+
+    def test_return_crosses_xy_before_lowering_z(self):
+        self.command.get_int.side_effect = (
+            lambda key, default=0, **kw: 1 if key == 'RETURN' else default)
+        self.box.cmd_nozzle_clean(self.command)
+        self.assertEqual(self.box.service_zone.manual_move.call_args_list, [
+            mock.call([150., 150., None], 100.),
+            mock.call([None, None, 0.], 5.),
+        ])
+
+    def test_failed_lift_prevents_cleaning(self):
+        self.toolhead.manual_move.side_effect = RuntimeError('move failed')
+        with self.assertRaisesRegex(RuntimeError, 'move failed'):
+            self.box.cmd_nozzle_clean(self.command)
+        self.box.nozzle_clean.assert_not_called()
+
+    def test_already_at_chute_needs_no_additional_lift(self):
+        self.position[:3] = [125., 329., 350.]
+        self.box.cmd_nozzle_clean(self.command)
+        self.assertEqual(self.events, [('clean',)])
 
 
 class ServiceMotionTests(unittest.TestCase):

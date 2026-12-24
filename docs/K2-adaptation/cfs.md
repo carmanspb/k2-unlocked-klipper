@@ -53,6 +53,13 @@ profiles that wrap an existing command must use deliberate command renaming.
 The existing mixed Cartographer/PRTouch workflow remains the profile's
 responsibility.
 
+`NOZZLE_CLEAN` requires known XYZ and lowers the bed by `service_park_lift`
+before crossing the plate. It rejects insufficient remaining Z travel. A head
+already at the chute needs no extra lift. `RETURN=1` returns in XY at clearance
+height before restoring the original Z. During managed homing, cleaning with
+unknown Z is allowed only after bottom preparation has confirmed the switches;
+that operation must use `RETURN=0`.
+
 ## Persistence and readiness
 
 `state_path` defaults to `filament_box.json` beside the active printer
