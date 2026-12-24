@@ -150,6 +150,24 @@ class CFSLifecycleTests(unittest.TestCase):
                 else:
                     read.assert_not_called()
 
+    def test_startup_watches_an_existing_read_without_queueing_it(self):
+        driver = mock.Mock()
+        self.box.drivers = {1: driver}
+        records = {"A": "busy", "B": "busy"}
+        driver.query_rfid_records.return_value = SimpleNamespace(
+            status=0, records=records, fields={})
+        self.assertEqual(self.box._startup_rfid_mask(1, driver, 1), 0)
+        status = self.box.get_status(0)
+        self.assertEqual([s["index"] for s in status["slots"]
+                          if s["rfid_reading"]], [0])
+        self.assertEqual(status["boxes"][0]["address"], 1)
+        self.box._watch_pending_rfid(1, driver)
+        self.assertEqual(self.box.rfid_busy, {0})
+        self.assertFalse(self.box.rfid_pending)
+        records["A"] = "none"
+        self.box._watch_pending_rfid(1, driver)
+        self.assertFalse(self.box.rfid_busy)
+
     def test_startup_reports_only_forced_slots_until_timeout(self):
         driver = mock.Mock()
         self.box.drivers = {2: driver}

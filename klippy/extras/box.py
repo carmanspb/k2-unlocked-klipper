@@ -1533,7 +1533,8 @@ class Box:
 
     def _boxes_status(self):
         """Per-CFS readings from the last poll, keyed by RS-485 address."""
-        if self.box_replies is None and not self.rfid_forced:
+        if (self.box_replies is None
+                and not (self.rfid_forced or self.rfid_busy)):
             return []
         boxes = []
         for address in sorted(self.drivers):
@@ -2857,7 +2858,8 @@ class Box:
         # A complete cached record can belong to a previous spool.
         for local, name in enumerate(box_protocol.RFID_SLOT_NAMES):
             record = cached.records.get(name, "").strip("\x00")
-            if record.lower() == "busy":
+            if local_mask & (1 << local) and record.lower() == "busy":
+                self.rfid_busy.add(self._global_slot(address, local))
                 mask &= ~(1 << local)
         return mask
 
@@ -2976,7 +2978,10 @@ class Box:
         return self._rfid_cache_key(sample) != self.rfid_snapshot[slot]
 
     def _watch_pending_rfid(self, address, driver):
-        slots = self._pending_rfid_slots(address)
+        # Startup can discover an existing read. Observe it without
+        # queueing an insertion or applying its cached profile.
+        slots = {slot for slot in self.rfid_pending | self.rfid_busy
+                 if self._address_slot(slot)[0] == address}
         if not slots:
             return
         try:
@@ -2996,7 +3001,8 @@ class Box:
                 self.rfid_busy.add(slot)
             else:
                 self.rfid_busy.discard(slot)
-            if not self._rfid_record_ready(sample):
+            if (slot in self.rfid_pending
+                    and not self._rfid_record_ready(sample)):
                 self.rfid_seen_invalid.add(slot)
 
     def _finish_pending_rfid(self, address, state_reply):
