@@ -39,6 +39,34 @@ final contact home. The Config print workflow calls `Z_TILT_ADJUST` on K2 Plus
 so each print performs one nozzle clean before side sampling and final precise
 Z homing.
 
+On profiles with Z alignment, `G28` and `HOME_FOR_PRINT` share the same
+plate crossing. The bed stops at `[z_align] blow_bed_start_z` (60 mm on
+K2 Plus and K2 Pro). The auxiliary fan starts if enabled. After checking
+for a debris block, the head moves from the rear service area to the probe
+point. The monitored rise resumes only after XY travel finishes. The head
+can obscure part of the camera view during the remaining rise.
+
+With known Z, homing and precise nozzle preparation use the same minimum
+travel height. A larger existing gap is preserved. The separate
+`[k2_homing_sequence] clearance` still sets the pad approach and final
+G28 lift, and takes precedence if configured higher than the blow-off height.
+
+## Standby travel
+
+On models with bottom alignment, standby XY homing waits for successful
+alignment when Z is unknown. The controller reports the final switch result
+without intermediate distance feedback. A failed alignment stops XY travel.
+The bed stays down and Z stays unhomed. A subsequent Z home can use that
+same alignment for its monitored rise. Disabling either Z motor, aborting
+homing or restarting discards the reference.
+
+When XY is already homed, filament service, cutter calibration and wastebin
+travel check clearance even if the homing macro skips both axes. With known
+Z they keep at least 10 mm of machine Z or the configured clearance if larger.
+This is a minimum position, not a relative hop on every call. XY homing
+retains its existing travel height. Print and pause routines keep their own
+clearance rules. Nested cleaning during homing uses the outer sequence.
+
 ## Abort and failure cleanup
 
 `request_homing_abort()` and `request_motor_fault_abort()` stop an active

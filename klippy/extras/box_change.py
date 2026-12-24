@@ -2746,6 +2746,10 @@ class BoxChangeEngine:
         self.box.move_to_wastebin()
 
     def _enter_service(self, request):
+        if request is None or not request.print_context:
+            sequence = self.printer.lookup_object("k2_homing_sequence", None)
+            if sequence is not None and sequence.ensure_service_clearance():
+                return
         self._capture_service_origin(request)
         if request is None:
             return

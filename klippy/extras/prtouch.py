@@ -1155,7 +1155,7 @@ class PRTouchEndstopWrapper:
         temperature, saved_target = heater.get_temp(
             self.reactor.monotonic())
         sequence = self.printer.lookup_object("k2_homing_sequence", None)
-        clearance = sequence.clearance if sequence is not None else 5.0
+        clearance = sequence.travel_clearance if sequence is not None else 5.0
         if (sequence is not None
                 and self.touch_temperature > sequence.probe_max_temperature):
             raise self.printer.command_error(

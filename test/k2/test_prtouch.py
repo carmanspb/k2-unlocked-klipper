@@ -391,7 +391,7 @@ class PRTouchTests(unittest.TestCase):
 
     def test_precise_home_cleans_after_k2_initial_home_wipe(self):
         self.printer.objects['k2_homing_sequence'] = mock.Mock(
-            probe_max_temperature=150., clearance=5.)
+            probe_max_temperature=150., clearance=5., travel_clearance=60.)
         heaters = self.printer.objects['heaters'] = mock.Mock()
         heaters.lookup_heater.return_value.get_temp.return_value = (25., 0.)
         self.printer.objects['toolhead'].get_status.return_value = {
@@ -405,7 +405,7 @@ class PRTouchTests(unittest.TestCase):
                     self.printer.gcode.run_script_from_command.call_args_list]
         self.assertEqual(commands, ['G28 Z'] + self.TOUCH_CLEAN)
         self.printer.objects['toolhead'].manual_move.assert_called_once_with(
-            [None, None, 5.], self.wrapper.lift_speed)
+            [None, None, 60.], self.wrapper.lift_speed)
 
     def test_precise_home_lifts_before_wiping_known_z(self):
         toolhead = self.printer.objects['toolhead']

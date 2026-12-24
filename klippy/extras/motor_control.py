@@ -94,6 +94,9 @@ class MotorCutCalibrationHelper:
             toolhead.wait_moves()
 
         self._respond("Cut calibration: homing XY if needed")
+        sequence = self.printer.lookup_object("k2_homing_sequence", None)
+        if sequence is not None:
+            sequence.ensure_service_clearance()
         self.gcode.run_script_from_command("HOME_IF_NEEDED AXIS=XY")
         with motion_limits.saved_motion(
             self.printer, self.gcode, CUT_CAL_STATE_NAME
