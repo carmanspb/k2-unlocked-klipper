@@ -84,6 +84,8 @@ class PrintWatchTests(unittest.TestCase):
               ' retrying homing.'),
              ('// action:prompt_button Retry homing|'
               'RETRY_BED_INSPECTION|primary'),
+             ('// action:prompt_button Cancel homing|'
+              'CANCEL_BED_INSPECTION|error'),
              '// action:prompt_show'])
         with self.assertRaisesRegex(RuntimeError, 'Bed debris'):
             self.inspection.require_clear()
@@ -91,6 +93,47 @@ class PrintWatchTests(unittest.TestCase):
         self.inspection.cmd_RETRY_BED_INSPECTION(mock.Mock())
         gcode.respond_raw.assert_any_call('// action:prompt_end')
         gcode.run_script_from_command.assert_called_with('G28')
+
+    def test_cancel_bed_inspection_dismisses_without_motion_or_resume(self):
+        active = self.inspection.start_bed_rise()
+        self.inspection._block("Bed debris")
+        self.inspection.end_bed_rise(active)
+        gcode = self.printer.objects['gcode']
+        gcode.run_script_from_command.reset_mock()
+        self.printer.objects['homing'].reset_mock()
+        self.inspection.cmd_CANCEL_BED_INSPECTION(mock.Mock())
+        self.assertFalse(self.inspection.blocked)
+        self.assertIsNone(self.inspection.reason)
+        self.inspection.require_clear()
+        gcode.respond_raw.assert_called_with('// action:prompt_end')
+        gcode.run_script_from_command.assert_not_called()
+        self.assertEqual(self.printer.objects['homing'].method_calls, [])
+        self.assertFalse(self.inspection.active)
+        # A stale button must not close a later unrelated prompt.
+        gcode.respond_raw.reset_mock()
+        self.inspection.cmd_CANCEL_BED_INSPECTION(mock.Mock())
+        gcode.respond_raw.assert_not_called()
+
+    def test_cancel_waits_for_inspection_cleanup(self):
+        self.inspection.active = self.inspection.blocked = True
+        command = mock.Mock()
+        command.error.side_effect = lambda message: RuntimeError(message)
+        with self.assertRaisesRegex(RuntimeError, 'Wait for bed inspection'):
+            self.inspection.cmd_CANCEL_BED_INSPECTION(command)
+        self.assertTrue(self.inspection.blocked)
+        self.printer.objects['gcode'].respond_raw.assert_not_called()
+
+    def test_cancel_cannot_release_suspended_print_start(self):
+        self.inspection.blocked = True
+        sd = self.printer.objects['virtual_sdcard'] = mock.Mock(
+            bed_inspection_retry_pending=True)
+        command = mock.Mock()
+        command.error.side_effect = lambda message: RuntimeError(message)
+        with self.assertRaisesRegex(RuntimeError, 'Cancel the print'):
+            self.inspection.cmd_CANCEL_BED_INSPECTION(command)
+        self.assertTrue(self.inspection.blocked)
+        sd.retry_bed_inspection.assert_not_called()
+        self.printer.objects['gcode'].respond_raw.assert_not_called()
 
     def test_debris_cancel_dismisses_job_controls_but_keeps_block(self):
         sd = self.printer.objects["virtual_sdcard"] = mock.Mock(
