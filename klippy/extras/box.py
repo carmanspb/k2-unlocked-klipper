@@ -2992,13 +2992,20 @@ class Box:
                 reply.records.get(name, "").strip("\x00"),
                 reply.fields.get(name),
             )
+            if sample[0].lower() == "busy":
+                self.rfid_busy.add(slot)
+            else:
+                self.rfid_busy.discard(slot)
             if not self._rfid_record_ready(sample):
                 self.rfid_seen_invalid.add(slot)
 
     def _finish_pending_rfid(self, address, state_reply):
         slots = self._pending_rfid_slots(address)
         if state_reply.box_state == box_protocol.BOX_STATE_PRELOAD:
-            self.rfid_busy.update(slots)
+            # Preload identifies the unit only. With several pending tags
+            # rely on the per-slot busy records from the watch above.
+            if len(slots) == 1:
+                self.rfid_busy.add(slots[0])
             return
         for slot in slots:
             self._read_rfid_result(slot)

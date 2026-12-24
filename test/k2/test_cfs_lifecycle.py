@@ -186,6 +186,27 @@ class CFSLifecycleTests(unittest.TestCase):
         self.box._handle_slot_events(1, (2, 0, 0, 0))
         self.assertFalse(self.box.get_status(1)["slots"][0]["rfid_reading"])
 
+    def test_preload_does_not_animate_an_unrelated_pending_slot(self):
+        driver = mock.Mock()
+        self.box.drivers = {1: driver}
+        self.box.store.set_setting("rfid_insert_reading_enabled", True)
+        records = {"A": "unknown", "B": "unknown"}
+        driver.query_rfid_records.return_value = SimpleNamespace(
+            status=0, records=records, fields={})
+        preload = SimpleNamespace(box_state=box.box_protocol.BOX_STATE_PRELOAD)
+        self.box._handle_slot_events(1, (1, 0, 0, 0))
+        self.box._finish_pending_rfid(1, preload)
+        self.assertEqual(self.box.rfid_busy, {0})
+        self.box._handle_slot_events(1, (0, 1, 0, 0))
+        records["B"] = "busy"
+        self.box._watch_pending_rfid(1, driver)
+        self.box._finish_pending_rfid(1, preload)
+        self.assertEqual(self.box.rfid_busy, {1})
+        records["B"] = "unknown"
+        idle = SimpleNamespace(box_state=box.box_protocol.BOX_STATE_IDLE)
+        self.box._finish_pending_rfid(1, idle)
+        self.assertFalse(self.box.rfid_busy)
+
     def test_rfid_percentage_survives_startup_without_scanning(self):
         driver = mock.Mock()
         self.box.drivers = {1: driver}
