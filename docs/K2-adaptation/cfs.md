@@ -73,6 +73,11 @@ invalidates operations, stops polling and cancels deferred runout. A new
 connection refreshes identity reservations from the persisted store. Results
 from an earlier connection cannot restore readiness after disconnect.
 
+Between five-second idle snapshots, Klipper checks online CFS inlet masks
+once per second. A change triggers a full snapshot immediately. Tracking
+retains its own polling schedule. Exclusive operations such as a forced RFID
+read suspend polling until the shared transport is available again.
+
 RFID startup and insertion reads are optional persisted settings. Forced reads
 can move filament and occupy the shared transport for a long time; qualify
 these operations and controller response times before enabling automatic reads.

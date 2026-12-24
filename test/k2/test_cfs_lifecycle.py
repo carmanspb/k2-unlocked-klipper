@@ -36,6 +36,46 @@ class CFSLifecycleTests(unittest.TestCase):
         self.box = box.Box(ConfigWrapper(printer, parser, {}, 'box'))
         printer.objects['box'] = self.box
 
+    def test_idle_presence_poll_removes_spool_even_during_preload(self):
+        driver = mock.Mock()
+        self.box.drivers = {1: driver}
+        self.box.drivers_ready = True
+        self.box.rfid_presence[1] = 1
+        self.box.snapshot = box.BoxSnapshot(slot_mask=1)
+        self.box.next_idle_snapshot = 15.
+        self.box.rfid_pending.add(0)
+        self.box.rfid_busy.add(0)
+        driver.query_slot_mask.return_value = SimpleNamespace(status=0, value=1)
+        with mock.patch.object(self.box, "read_live_state") as read:
+            self.assertEqual(self.box._poll(11.), 12.)
+            read.assert_not_called()
+            driver.query_slot_mask.return_value = None
+            self.assertEqual(self.box._poll(12.), 13.)
+            read.assert_not_called()
+            self.assertEqual(self.box.snapshot.slot_mask, 1)
+        driver.query_slot_mask.return_value = SimpleNamespace(status=0, value=0)
+        driver.query_box_state.return_value = SimpleNamespace(
+            box_state=box.box_protocol.BOX_STATE_PRELOAD, slot_events=None,
+            downstream_mask=0, status=0, temp_c=20, humidity_pct=30)
+        self.box._poll(13.)
+        self.box.store.set_setting("rfid_insert_reading_enabled", True)
+        self.box._handle_slot_events(1, (1, 0, 0, 0))
+        self.box._handle_slot_events(1, (3, 0, 0, 0))
+        driver.query_rfid_records.assert_not_called()
+        self.assertFalse(self.box.rfid_pending)
+        self.assertFalse(self.box.rfid_busy)
+        self.assertEqual(self.box.snapshot.slot_mask, 0)
+        self.assertFalse(self.box._slot_status(0, self.box.snapshot)["present"])
+
+    def test_idle_presence_poll_yields_to_exclusive_operation(self):
+        self.box.drivers = {1: mock.Mock()}
+        self.box.drivers_ready = True
+        self.box.next_idle_snapshot = 15.
+        self.box.operation_depth = 1
+        self.assertEqual(self.box._poll(11.), 11.25)
+        self.box.drivers[1].query_slot_mask.assert_not_called()
+        self.assertEqual(self.box.next_idle_snapshot, 0.)
+
     def test_rfid_disable_waits_for_ack_and_clears_pending(self):
         self.box.store.set_setting("rfid_insert_reading_enabled", True)
         self.box.rfid_pending.add(0)
