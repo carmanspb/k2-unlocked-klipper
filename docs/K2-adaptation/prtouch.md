@@ -62,6 +62,13 @@ nozzle contact to Z zero; it requires known XYZ. `PRINT_TEMP` optionally applies
 configured thermal-expansion compensation. The K2 `G28 Z` sequence still uses
 the probe for a single-contact home.
 
+During a bottom-referenced rise, `G28` and `HOME_FOR_PRINT` end bed
+inspection immediately before moving the head to `home_xy`. Set
+`rise_center_z` in `[k2_homing_sequence]` to adjust this height (default
+30 mm). The move respects the configured clearance and rise endpoint.
+The auxiliary fan starts independently at `[z_align]`'s `blow_bed_start_z`
+(60 mm on K2 Plus and Pro).
+
 `G28` requests that include Z turn off nozzle heating when the measured
 temperature or target exceeds `probe_max_temperature` (150 C by default).
 Bottom preparation, XY homing and the safe bed rise proceed during cooldown;
