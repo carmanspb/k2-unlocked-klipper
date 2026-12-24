@@ -10,6 +10,7 @@ from unittest import mock
 from test_managed_homing import EventPrinter
 from test_thermal_supervision import config_for
 from extras.k2_homing_sequence import load_config
+from extras.print_watch import PrintWatch
 
 
 class K2HomingTest(unittest.TestCase):
@@ -178,7 +179,7 @@ class K2HomingTest(unittest.TestCase):
         self.z_align.perform_blocking_rise.side_effect = self.record_rise
         self.home(print_start=True)
         self.z_align.perform_blocking_rise.assert_called_once_with(
-            travel_at=(60., mock.ANY))
+            travel_at=(30., mock.ANY))
         self.assertEqual(self.moves.count((175., 175., None)), 1)
         wait = ("TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=150 "
                 "ACTIVITY=cooling_nozzle_to_probe")
@@ -305,13 +306,13 @@ class K2HomingTest(unittest.TestCase):
         self.z_align.start_prepare.assert_called_once_with()
         self.z_align.wait_prepare_complete.assert_called_once_with()
         self.z_align.perform_blocking_rise.assert_called_once_with(
-            travel_at=(60., mock.ANY))
+            travel_at=(30., mock.ANY))
         self.probe.cmd_HOME_Z_PRECISE.assert_not_called()
         self.probe._auto_scrub.assert_not_called()
         self.probe.cmd_PRTOUCH_SCRUB.assert_not_called()
         self.probe.stage_contact_approach.assert_not_called()
 
-    def test_bottom_reference_starts_before_xy_and_scan_brackets_rise(self):
+    def test_bottom_reference_starts_before_xy_and_scan_ends_before_center(self):
         inspection = self.printer.objects["print_watch"] = mock.Mock()
         inspection.blocked = False
         inspection.start_bed_rise.return_value = True
@@ -333,10 +334,30 @@ class K2HomingTest(unittest.TestCase):
             "BOTTOM_PREPARE", "BOTTOM_READY", "Y", (None, 4., None), "X",
             (340., None, None), "NOZZLE_CLEAN RETURN=0",
             "WATCH_START", "WATCH_READY", "Z_ALIGN_RISE",
-            (175., 175., None), "WATCH_FINISH", "WATCH_END",
+            "WATCH_FINISH", "WATCH_END", (175., 175., None),
             "Z", (None, None, 5.)])
 
-    def test_debris_at_blow_height_blocks_z_only_travel(self):
+    def test_print_start_ignores_debris_during_center_move(self):
+        self.homed = "xy"
+        hooks = self.printer.objects["webhooks"] = mock.Mock()
+        watch = self.printer.objects["print_watch"] = PrintWatch(
+            config_for(self.printer, "print_watch", {}))
+        report = mock.Mock()
+
+        def move(target, speed):
+            if tuple(target) == (175., 175., None):
+                self.assertFalse(watch.rising)
+                self.assertEqual(hooks.call_remote_method.call_args_list, [
+                    mock.call("print_watch.bed_rise_start"),
+                    mock.call("print_watch.bed_rise_end")])
+                watch._handle_debris(report)
+
+        self.zone.manual_move.side_effect = move
+        self.home(print_start=True)
+        report.send.assert_called_once_with({"accepted": False})
+        self.assertIn("Z", self.moves)
+
+    def test_debris_at_center_height_blocks_z_only_travel(self):
         self.homed = "xy"
         inspection = self.printer.objects["print_watch"] = mock.Mock()
         inspection.blocked = False
@@ -403,11 +424,12 @@ class K2HomingTest(unittest.TestCase):
         self.assertNotIn("Z", self.moves)
 
     def test_z_only_uses_profile_height_and_preserves_larger_gap(self):
+        self.sequence.rise_center_z = 35.
         self.z_align.blow_bed_start_z = 72.
         self.homed = "xy"
         self.home("Z")
         self.z_align.perform_blocking_rise.assert_called_once_with(
-            travel_at=(72., mock.ANY))
+            travel_at=(35., mock.ANY))
         self.assertEqual(self.moves.count((175., 175., None)), 1)
         self.moves.clear()
         self.home("Z")

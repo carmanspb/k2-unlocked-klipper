@@ -411,14 +411,23 @@ class ZRiseTests(unittest.TestCase):
         side.fan.max_power = .5
         side.fan.get_status.return_value = {'speed': .35}
         move = mock.Mock(triggered_endstops=())
+
+        def center():
+            side.fan.set_speed_from_command.assert_called_once_with(1.)
+            self.assertEqual(move.homing_move.call_args.args[0][2], 30.)
+            align._toolhead.get_position.return_value = [175., 175., 30., 0.]
+
         with mock.patch('extras.homing.HomingMove', return_value=move):
-            self.assertTrue(align.perform_blocking_rise())
+            self.assertTrue(align.perform_blocking_rise(
+                travel_at=(30., center)))
         self.assertEqual(move.homing_move.call_args_list, [
             mock.call([100., 100., 60., 0.], 50., triggered=True,
                       check_triggered=False),
-            mock.call([100., 100., 25., 0.], 50., triggered=True,
+            mock.call([100., 100., 30., 0.], 50., triggered=True,
                       check_triggered=False),
-            mock.call([100., 100., 10., 0.], 10., triggered=True,
+            mock.call([175., 175., 25., 0.], 50., triggered=True,
+                      check_triggered=False),
+            mock.call([175., 175., 10., 0.], 10., triggered=True,
                       check_triggered=False),
         ])
         self.assertEqual(side.fan.set_speed_from_command.call_args_list,
