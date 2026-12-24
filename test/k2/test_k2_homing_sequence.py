@@ -312,7 +312,7 @@ class K2HomingTest(unittest.TestCase):
         self.probe.cmd_PRTOUCH_SCRUB.assert_not_called()
         self.probe.stage_contact_approach.assert_not_called()
 
-    def test_bottom_reference_starts_before_xy_and_scan_ends_before_center(self):
+    def test_prepare_before_xy_and_end_scan_before_center(self):
         inspection = self.printer.objects["print_watch"] = mock.Mock()
         inspection.blocked = False
         inspection.start_bed_rise.return_value = True
