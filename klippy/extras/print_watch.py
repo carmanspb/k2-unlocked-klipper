@@ -26,6 +26,8 @@ class PrintWatch:
         self.gcode.register_command(
             "RETRY_BED_INSPECTION", self.cmd_RETRY_BED_INSPECTION)
         self.gcode.register_command(
+            "CANCEL_BED_INSPECTION", self.cmd_CANCEL_BED_INSPECTION)
+        self.gcode.register_command(
             "PRINT_WATCH_START", self.cmd_PRINT_WATCH_START)
         self.gcode.register_command(
             "PRINT_WATCH_END", self.cmd_PRINT_WATCH_END)
@@ -275,6 +277,7 @@ class PrintWatch:
                 "prompt_text Remove the object from the bed before "
                 "retrying homing.",
                 "prompt_button Retry homing|RETRY_BED_INSPECTION|primary",
+                "prompt_button Cancel homing|CANCEL_BED_INSPECTION|error",
             ])
         for action in actions + ["prompt_show"]:
             self.gcode.respond_raw("// action:" + action)
@@ -297,6 +300,21 @@ class PrintWatch:
             "failed_prompt_active": self.failed_prompt_active,
             "no_extrusion_prompt_active": self.no_extrusion_prompt_active,
         }
+
+    def cmd_CANCEL_BED_INSPECTION(self, gcmd):
+        if self.active:
+            raise gcmd.error("Wait for bed inspection to end")
+        sd = self.printer.lookup_object("virtual_sdcard", None)
+        if sd is not None and sd.bed_inspection_retry_pending:
+            raise gcmd.error(
+                "Cancel the print before cancelling bed inspection")
+        if not self.blocked:
+            return
+        # The failed homing already invalidated its axes. Dismiss the warning
+        # without moving, marking axes homed, or retrying the interrupted work.
+        self.blocked = False
+        self.reason = None
+        self.gcode.respond_raw("// action:prompt_end")
 
     def cmd_RETRY_BED_INSPECTION(self, gcmd):
         if self.active:

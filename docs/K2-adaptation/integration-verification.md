@@ -95,6 +95,14 @@ bed-rise window is active. It acknowledges with `accepted` and
 retry prompt. `RETRY_BED_INSPECTION` starts a new `G28` from the bottom-switch
 reference. A print start with Z already homed has no bed-rise window.
 
+For manual homing, the shared prompt also offers **Cancel homing** through
+`CANCEL_BED_INSPECTION`. Once bed-rise cleanup finishes, it clears the warning
+without moving or marking any axis homed. The next home starts normally.
+During interrupted print setup, the prompt keeps **Cancel print** instead;
+the homing cancel command refuses to release a suspended print startup.
+Disabling debris detection controls future monitoring and does not retry a
+blocked home or resume a print.
+
 `START_PRINT` uses `HOME_FOR_PRINT` when available. It turns off nozzle heat
 and homes missing axes together, allowing bottom-switch preparation and XY
 homing to run during cooldown. Temperature waits gate every nozzle contact and
