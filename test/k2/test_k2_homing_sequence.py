@@ -42,6 +42,10 @@ class K2HomingTest(unittest.TestCase):
         self.probe = printer.objects["prtouch"] = mock.Mock()
         self.probe.home_xy = (175., 175.)
         self.probe.register_as_probe = True
+        self.heater = mock.Mock()
+        self.heater.get_temp.return_value = (25., 0.)
+        printer.objects['heaters'] = mock.Mock()
+        printer.objects['heaters'].lookup_heater.return_value = self.heater
         self.z_align = printer.objects["z_align"] = mock.Mock()
         gcode = printer.objects["gcode"] = mock.Mock()
         gcode.create_gcode_command.side_effect = (
@@ -71,7 +75,30 @@ class K2HomingTest(unittest.TestCase):
         else:
             self.sequence.cmd_G28(command)
 
+    def test_contact_homing_rejects_unsafe_temperature_before_motion(self):
+        for temperature, target in ((220., 0.), (25., 220.),
+                                    (float('nan'), 0.), (25., float('inf'))):
+            with self.subTest(temperature=temperature, target=target):
+                self.heater.get_temp.return_value = (temperature, target)
+                with self.assertRaisesRegex(RuntimeError, 'Cool the nozzle'):
+                    self.home('Z')
+                self.assertEqual(self.moves, [])
+                self.z_align.start_prepare.assert_not_called()
+                self.native.cmd_G28.assert_not_called()
+
+    def test_contact_homing_accepts_probe_temperature_limit(self):
+        self.heater.get_temp.return_value = (150., 150.)
+        self.home('Z')
+        self.assertIn('Z', self.moves)
+
+    def test_hot_xy_homing_does_not_require_contact_temperature(self):
+        self.heater.get_temp.return_value = (220., 220.)
+        self.home('XY')
+        self.heater.get_temp.assert_not_called()
+        self.assertNotIn('Z', self.moves)
+
     def test_print_home_cools_during_bottom_preparation_and_xy(self):
+        self.heater.get_temp.return_value = (220., 0.)
         self.z_align.start_prepare.side_effect = (
             lambda: self.moves.append("BOTTOM_PREPARE"))
         self.z_align.perform_blocking_rise.side_effect = (

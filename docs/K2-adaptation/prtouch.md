@@ -62,6 +62,12 @@ nozzle contact to Z zero; it requires known XYZ. `PRINT_TEMP` optionally applies
 configured thermal-expansion compensation. The K2 `G28 Z` sequence still uses
 the probe for a single-contact home.
 
+Direct `G28` requests that include Z require both the measured nozzle temperature
+and its target to be at or below `probe_max_temperature` (150 C by default).
+Cool the nozzle before manual Z homing. `HOME_FOR_PRINT` turns off nozzle heat
+and waits for cooldown before contact while allowing bottom preparation and
+XY homing to proceed. XY-only homing does not require nozzle contact temperature.
+
 The precision mode defaults to three accepted contacts. Shared `PREPARE_Z`
 clears the mesh, homes missing axes, and wipes the nozzle at the waste area
 at the configured touch temperature (140 C by default). It holds that
