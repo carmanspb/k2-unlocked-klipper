@@ -8,6 +8,14 @@ protocol is implemented here. Existing G-code and `printer.box` status
 remain available. The shared interface version is independent of the
 existing `box` status schema version and revision.
 
+Touchscreen, Mainsail and Fluidd filament controls use this same interface and
+the same change executor. Manual G-code controls (`BOX_SELECT_SLOT`, `BOX_LOAD`
+and `BOX_UNLOAD`, including their load/unload macros) share its readiness
+checks: pause a running print before using them, and wait for homing or another
+filament operation to finish. Slicer tool changes and deferred completion unload
+use the print-aware executor directly. `BOX_LOAD` remains a feed-only command;
+use full slot selection for heating, hotend feed and purge.
+
 ## Discovery and Moonraker
 
 | Klipper webhook | Moonraker HTTP path | Moonraker JSON-RPC method |
@@ -101,6 +109,23 @@ undone. A cancelled queued request is retained until its callback drains,
 so repeated cancellation cannot create an unbounded callback queue.
 A cancelled or disconnected metadata request likewise retains ownership
 until its native worker callback drains, bounding concurrent workers.
+
+## Print assignments and slot edits
+
+`box.print_locked_slots` lists the slots the current print has mapped,
+loaded, or reserved for filament recovery, including while paused. It is
+`null` when assignment status is unavailable or when the active job uses
+implicit slot selection. Clients can make assigned slots read-only and include
+`GUARD_PRINT=1` on `_BOX_SLOT_SET` and `_BOX_SLOT_CLEAR`. The commands
+recheck the assignment and reject a conflicting filament operation when
+they execute. Clients can detect support by checking for the list in fresh
+`box` status.
+
+The external slot reports `rfid_identified` when its saved profile came from
+the side-panel reader. Show that profile even while filament is unloaded.
+Use the print assignments for editability. The CFS profile endpoint enforces
+the external slot lock again when saving. Changing a scanned profile's
+filament details manually clears its RFID indicator.
 
 ## Load and unload
 

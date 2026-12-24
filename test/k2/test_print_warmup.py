@@ -8,7 +8,9 @@ from unittest import mock
 from test_thermal_supervision import config_for
 from test_managed_homing import EventPrinter
 from extras.k2_print_warmup import load_config, load_config_prefix
-from gcode import GCodeDispatch
+from extras.heaters import ControlPID, PrinterHeaters
+from extras.display_status import DisplayStatus
+from gcode import CommandError, GCodeDispatch, PrintCancelled
 
 
 class WarmupCommandRegistrationTest(unittest.TestCase):
@@ -79,6 +81,92 @@ class PrintWarmupTest(unittest.TestCase):
         command.error.side_effect = lambda message: RuntimeError(message)
         self.warmup.cmd_PRINT_WARMUP(command)
 
+    def display_activity(self):
+        display = DisplayStatus(config_for(self.printer, "display_status"))
+        self.printer.objects["display_status"] = display
+        return display
+
+    def test_reports_only_the_current_warmup_phase(self):
+        display = self.display_activity()
+        seen = []
+
+        def observe(now):
+            state = display.get_status(self.now)["message"]
+            if not seen or seen[-1] != state:
+                seen.append(state)
+            return self.advance(now)
+
+        self.reactor.pause.side_effect = observe
+        self.bed.get_temp.side_effect = (
+            lambda now: (70. if now < 2. else 80., self.target))
+        self.run_warmup(80.)
+        self.assertEqual(seen, [
+            "Heating bed to 80 °C",
+            "Heat soaking the bed for 5 minutes",
+        ])
+        self.assertIsNone(display.get_status(self.now)["activity"])
+
+    def test_nozzle_updates_display_message_and_restores_gcode_text(self):
+        display = self.display_activity()
+        display.message = "Slicer message"
+        heater = mock.Mock()
+        heater.get_name.return_value = "extruder"
+        temperature = [200., 0.]
+        heater.get_temp.side_effect = lambda now: temperature
+        def set_target(target):
+            temperature[1] = target
+
+        heater.set_temp.side_effect = set_target
+        heaters = PrinterHeaters.__new__(PrinterHeaters)
+        heaters.printer = self.printer
+
+        heaters.set_temperature(heater, 240.)
+        self.assertEqual(display.get_status(0.)["message"],
+                         "Heating nozzle to 240 °C")
+        temperature[0] = 240.
+        self.assertEqual(display.get_status(1.)["message"], "Slicer message")
+        heaters.set_temperature(heater, 215.)
+        self.assertEqual(display.get_status(2.)["message"],
+                         "Cooling nozzle to 215 °C")
+        heaters.set_temperature(heater, 0.)
+        self.assertEqual(display.get_status(3.)["message"], "Nozzle heater off")
+        self.assertEqual(display.get_status(16.)["message"], "Slicer message")
+
+    def test_nested_command_activity_restores_parent_on_failure(self):
+        display = self.display_activity()
+        gcode = GCodeDispatch.__new__(GCodeDispatch)
+        gcode.printer = self.printer
+        gcode.respond_raw = mock.Mock()
+        gcode.is_fileinput = False
+
+        def resume(command):
+            self.assertEqual(display.get_activity(self.now)["phase"],
+                             "resuming_print")
+            with self.assertRaises(CommandError):
+                gcode.run_script_from_command("M109 S220")
+            self.assertEqual(display.get_activity(self.now)["phase"],
+                             "resuming_print")
+
+        heaters = PrinterHeaters.__new__(PrinterHeaters)
+        heaters.printer = self.printer
+        heater = mock.Mock()
+        heater.get_name.return_value = "extruder"
+        heater.get_temp.return_value = (20., 0.)
+
+        def wait(heater):
+            self.assertEqual(display.get_activity(self.now)["phase"],
+                             "reheating_to_resume")
+            raise CommandError("Failed to reheat")
+
+        heaters._wait_for_temperature = wait
+
+        def heat(command):
+            heaters.set_temperature(heater, 220., wait=True)
+
+        gcode.gcode_handlers = {"RESUME": resume, "M109": heat}
+        gcode.run_script_from_command("RESUME")
+        self.assertIsNone(display.get_activity(self.now))
+
     def test_soak_starts_when_bed_is_stable(self):
         self.bed.get_temp.side_effect = (
             lambda now: (65. if now < 9. else 70., 70.))
@@ -86,12 +174,160 @@ class PrintWarmupTest(unittest.TestCase):
         self.assertEqual(self.now, 99.)
         self.bed.set_temp.assert_called_once_with(70.)
 
+    def test_nozzle_preparation_counts_toward_bed_soak(self):
+        command = mock.Mock()
+        timer = self.reactor.register_timer.return_value
+        self.reactor.NEVER = float("inf")
+
+        def prepare(finish):
+            sample = self.reactor.register_timer.call_args.args[0]
+            for second in range(61):
+                self.advance(float(second))
+                sample(self.now)
+            finish()
+            self.assertEqual(self.now, 90.)
+
+        self.warmup.warmup(command, 70., 0., True, prepare)
+
+        self.reactor.update_timer.assert_called_once_with(
+            timer, self.reactor.NEVER)
+        self.reactor.unregister_timer.assert_called_once_with(timer)
+
+    def test_background_soak_does_not_reappear_between_nozzle_operations(self):
+        from extras.display_status import activity
+
+        display = self.display_activity()
+        command = mock.Mock()
+        self.reactor.NEVER = float('inf')
+
+        def prepare(finish):
+            sample = self.reactor.register_timer.call_args.args[0]
+            for phase in ('heating_nozzle', 'cleaning_nozzle'):
+                with activity(self.printer, phase):
+                    sample(self.now)
+                    self.assertEqual(display.get_activity(self.now)['phase'],
+                                     phase)
+                self.assertIsNone(display.get_activity(self.now))
+                self.advance(self.now + 30.)
+            finish()
+
+        seen = []
+        def observe(now):
+            seen.append(display.get_status(self.now)['message'])
+            self.assertEqual(display.get_activity(self.now)['duration'], 30.)
+            return self.advance(now)
+
+        self.reactor.pause.side_effect = observe
+        self.warmup.warmup(command, 70., 0., True, prepare)
+        self.assertEqual(set(seen), {'Heat soaking the bed for 30 seconds'})
+        self.assertEqual(self.now, 90.)
+
+    def test_completed_background_soak_is_not_announced_as_another_wait(self):
+        display = self.display_activity()
+        self.reactor.NEVER = float('inf')
+
+        def prepare(finish):
+            sample = self.reactor.register_timer.call_args.args[0]
+            sample(0.)
+            self.advance(100.)
+            sample(self.now)
+            self.assertIsNone(display.get_activity(self.now))
+            finish()
+
+        self.warmup.warmup(mock.Mock(), 70., 0., True, prepare)
+        self.reactor.pause.assert_not_called()
+        self.assertIsNone(display.get_activity(self.now))
+
+    def test_chamber_assist_starts_before_nozzle_preparation(self):
+        command = mock.Mock()
+        self.bed.get_temp.side_effect = (
+            lambda now: (105. if now < 8. else self.target, self.target))
+
+        def prepare(finish):
+            self.toolhead.manual_move.assert_called_once_with(
+                [None, None, 175.], 5.)
+            self.assertEqual(self.target, 105.)
+            self.auxiliary.fan.set_speed_from_command.assert_called_once_with(
+                1.)
+            self.advance(5.)
+            finish()
+            self.assertEqual(self.target, 90.)
+            self.assertEqual(self.now, 8.)
+            self.auxiliary.fan.set_speed_from_command.assert_called_with(0.)
+
+        self.warmup.warmup(command, 90., 50., True, prepare)
+        self.reactor.register_timer.assert_not_called()
+
+    def test_finished_background_warmup_still_checks_cancellation(self):
+        self.reactor.NEVER = float('inf')
+        for chamber in (0., 50.):
+            with self.subTest(chamber=chamber):
+                def prepare(finish):
+                    if not chamber:
+                        sample = self.reactor.register_timer.call_args.args[0]
+                        sample(0.)
+                    self.advance(400.)
+                    self.warmup._cancel()
+                    finish()
+
+                with self.assertRaises(PrintCancelled):
+                    self.warmup.warmup(mock.Mock(), 70., chamber, True, prepare)
+                self.advance(0.)
+
+    def test_chamber_wait_is_only_visible_when_preparation_waits_for_it(self):
+        from extras.display_status import activity
+
+        display = self.display_activity()
+
+        def prepare(finish):
+            with activity(self.printer, 'cleaning_nozzle'):
+                self.assertEqual(display.get_activity(self.now)['phase'],
+                                 'cleaning_nozzle')
+            self.assertIsNone(display.get_activity(self.now))
+            finish()
+
+        seen = []
+        def observe(now):
+            seen.append(display.get_status(self.now)['message'])
+            return self.advance(now)
+
+        self.reactor.pause.side_effect = observe
+        self.warmup.warmup(mock.Mock(), 90., 50., True, prepare)
+        self.assertEqual(set(seen), {'Heating chamber with the bed'})
+
     def test_bed_temperature_drop_restarts_soak(self):
         self.bed.get_temp.side_effect = (
             lambda now: (60. if 30. <= now < 35. else self.target,
                          self.target))
         self.run_warmup(65.)
         self.assertEqual(self.now, 125.)
+
+    def test_pid_busy_inside_temperature_band_does_not_restart_soak(self):
+        self.bed.get_temp.side_effect = (
+            lambda now: (51.6 if 30. <= now < 60. else 50., 50.))
+        self.bed.check_busy.side_effect = (
+            lambda now: now < 5. or 30. <= now < 60.)
+        self.run_warmup(50.)
+        self.assertEqual(self.now, 95.)
+
+    def test_initial_bed_settling_uses_stock_pid_limits(self):
+        self.bed.name = "heater_bed"
+        self.bed.get_max_power.return_value = 1.
+        self.bed.get_smooth_time.return_value = 1.
+        config = mock.Mock()
+        config.getfloat.side_effect = {
+            "pid_Kp": 37., "pid_Ki": .18, "pid_Kd": 280.,
+        }.__getitem__
+        control = ControlPID(self.bed, config)
+        self.bed.get_temp.return_value = (52., 50.)
+
+        def check_busy(now):
+            control.prev_temp_deriv = .51 if now < 5. else .5
+            return control.check_busy(now, 52., 50.)
+
+        self.bed.check_busy.side_effect = check_busy
+        self.run_warmup(50.)
+        self.assertEqual(self.now, 95.)
 
     def test_zero_bed_target_skips_the_timer(self):
         self.run_warmup(0.)
@@ -160,7 +396,8 @@ class PrintWarmupTest(unittest.TestCase):
             return self.advance(now)
 
         self.reactor.pause.side_effect = cancel
-        with self.assertRaisesRegex(RuntimeError, "Print warmup cancelled"):
+        self.printer.command_error = CommandError
+        with self.assertRaisesRegex(PrintCancelled, "Print warmup cancelled"):
             self.run_warmup(65.)
         self.heaters.turn_off_all_heaters.assert_called_once()
 

@@ -157,7 +157,7 @@ class BeltTensionTest(unittest.TestCase):
             "xy")
         self.driver._run_adjustment.assert_called_once()
 
-    def test_known_z_moves_bed_to_middle_without_z_homing(self):
+    def test_known_z_reaches_measured_bottom_before_motor_release(self):
         toolhead = mock.Mock()
         toolhead.get_status.side_effect = [
             {"homed_axes": "z", "axis_minimum": (0., 0., 0.),
@@ -165,16 +165,26 @@ class BeltTensionTest(unittest.TestCase):
             {"homed_axes": "xyz", "axis_minimum": (0., 0., 0.),
              "axis_maximum": (350., 350., 352.5)}]
         toolhead.get_position.return_value = [0., 0., 10., 0.]
+        self.driver.printer.objects["z_align"].get_status.return_value = {
+            "bottom_z": 355., "z_limit": 357.5}
+        motion = mock.Mock()
+        motion.attach_mock(toolhead.manual_move, "move")
+        motion.attach_mock(toolhead.wait_moves, "wait")
+        motion.attach_mock(self.driver.gcode.run_script_from_command, "gcode")
+        motors = self.driver.printer.objects["stepper_enable"]
+        motion.attach_mock(motors.set_motors_enable, "enable")
         self.driver._prepare_bed_and_head(self.command, toolhead)
-        self.assertEqual(toolhead.manual_move.call_args_list, [
-            mock.call([None, None, 175.], 5.),
-            mock.call([225., 345.], 60.)])
-        self.driver.printer.objects[
-            "z_align"].lower_to_bottom_without_homing.assert_not_called()
-        self.driver.gcode.run_script_from_command.assert_called_once_with(
-            "G28 X Y")
+        self.assertEqual(motion.mock_calls, [
+            mock.call.wait(),
+            mock.call.move([None, None, 355.], 5.),
+            mock.call.wait(),
+            mock.call.gcode("G28 X Y"),
+            mock.call.wait(),
+            mock.call.move([225., 345.], 60.),
+            mock.call.wait(),
+            mock.call.enable(["stepper_x", "stepper_y"], False)])
 
-    def test_known_z_lowers_bed_by_100_mm_when_room_remains(self):
+    def test_known_z_uses_nominal_bottom_without_a_measured_switch(self):
         toolhead = mock.Mock()
         toolhead.get_status.side_effect = [
             {"homed_axes": "z", "axis_minimum": (0., 0., 0.),
@@ -182,9 +192,11 @@ class BeltTensionTest(unittest.TestCase):
             {"homed_axes": "xyz", "axis_minimum": (0., 0., 0.),
              "axis_maximum": (350., 350., 352.5)}]
         toolhead.get_position.return_value = [0., 0., 200., 0.]
+        self.driver.printer.objects["z_align"].get_status.return_value = {
+            "bottom_z": None, "z_limit": 352.5}
         self.driver._prepare_bed_and_head(self.command, toolhead)
         self.assertEqual(toolhead.manual_move.call_args_list[0],
-                         mock.call([None, None, 300.], 5.))
+                         mock.call([None, None, 350.], 5.))
 
     def test_adjustment_disabled_before_sending_bus_requests(self):
         with self.assertRaisesRegex(RuntimeError, "needs printer"):

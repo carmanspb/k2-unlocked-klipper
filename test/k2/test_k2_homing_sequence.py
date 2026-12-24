@@ -42,31 +42,187 @@ class K2HomingTest(unittest.TestCase):
         self.probe = printer.objects["prtouch"] = mock.Mock()
         self.probe.home_xy = (175., 175.)
         self.probe.register_as_probe = True
+        self.heater = mock.Mock()
+        self.heater.get_temp.return_value = (25., 0.)
+        printer.objects['heaters'] = mock.Mock()
+        printer.objects['heaters'].lookup_heater.return_value = self.heater
         self.z_align = printer.objects["z_align"] = mock.Mock()
+        self.z_align.blow_bed_start_z = 60.
+        self.z_align.bottom_prepared.return_value = False
+        self.z_align.perform_blocking_rise.side_effect = (
+            lambda travel_at: travel_at[1]())
         gcode = printer.objects["gcode"] = mock.Mock()
         gcode.create_gcode_command.side_effect = (
             lambda cmd, line, params: params)
         self.native = mock.Mock()
+        self.native.has_active_homing_session.return_value = False
         self.native.cmd_G28.side_effect = self.native_home
         printer.load_object = lambda config, name: self.native
         printer.get_reactor = mock.Mock()
         config = config_for(printer, "k2_homing_sequence")
         config.fileconfig.read_dict({"printer": {"kinematics": "corexy"}})
         self.sequence = load_config(config)
-        gcode.run_script_from_command.side_effect = (
-            lambda script: self.moves.append(script))
+        gcode.run_script_from_command.side_effect = self.run_script
+
+    def record_rise(self, travel_at):
+        self.moves.append("Z_ALIGN_RISE")
+        travel_at[1]()
+
+    def run_script(self, script):
+        self.moves.append(script)
+        temperature, target = self.heater.get_temp.return_value
+        if script == 'M104 S0':
+            self.heater.get_temp.return_value = (temperature, 0.)
+        elif script.startswith('TEMPERATURE_WAIT '):
+            self.heater.get_temp.return_value = (min(temperature, 140.), target)
 
     def native_home(self, params):
         axis = next(iter(params))
         self.moves.append(axis)
         self.homed += axis.lower()
 
-    def home(self, axes=""):
+    def home(self, axes="", print_start=False):
         command = mock.Mock()
         command.get.side_effect = (
             lambda key, default: "" if key in axes else default)
         command.error.side_effect = lambda message: RuntimeError(message)
-        self.sequence.cmd_G28(command)
+        if print_start:
+            self.sequence.cmd_HOME_FOR_PRINT(command)
+        else:
+            self.sequence.cmd_G28(command)
+
+    def test_contact_homing_rejects_invalid_temperature_before_motion(self):
+        for temperature, target in ((float('nan'), 0.),
+                                    (25., float('inf'))):
+            with self.subTest(temperature=temperature, target=target):
+                self.heater.get_temp.return_value = (temperature, target)
+                with self.assertRaisesRegex(RuntimeError, 'Invalid nozzle'):
+                    self.home('Z')
+                self.assertEqual(self.moves, [])
+                self.z_align.start_prepare.assert_not_called()
+                self.native.cmd_G28.assert_not_called()
+
+    def test_manual_home_cools_during_bottom_preparation_and_xy(self):
+        self.heater.get_temp.return_value = (220., 220.)
+        stages = []
+        self.z_align.start_prepare.side_effect = lambda: stages.append(
+            ('bottom', self.heater.get_temp.return_value))
+        def rise(travel_at):
+            stages.append(('rise', self.heater.get_temp.return_value))
+            travel_at[1]()
+
+        self.z_align.perform_blocking_rise.side_effect = rise
+        original_home = self.native_home
+
+        def native_home(params):
+            stages.append((next(iter(params)),
+                           self.heater.get_temp.return_value))
+            original_home(params)
+
+        self.native.cmd_G28.side_effect = native_home
+        self.home('Z')
+        self.assertEqual(stages, [
+            ('bottom', (220., 0.)), ('Y', (220., 0.)), ('X', (220., 0.)),
+            ('rise', (220., 0.)), ('Z', (140., 0.))])
+        wait = next(move for move in self.moves if isinstance(move, str)
+                    and move.startswith('TEMPERATURE_WAIT '))
+        self.assertEqual(self.moves[self.moves.index(wait) + 1], 'Z')
+
+    def test_manual_home_cancels_hot_target_during_preparation(self):
+        self.heater.get_temp.return_value = (25., 220.)
+        self.home('Z')
+        self.assertEqual(self.moves[0], 'M104 S0')
+        self.assertIn('Z', self.moves)
+        self.assertEqual(self.heater.get_temp.return_value[1], 0.)
+
+    def test_manual_home_stops_if_cooldown_is_cancelled(self):
+        self.heater.get_temp.return_value = (220., 0.)
+
+        def run(script):
+            self.moves.append(script)
+            if script.startswith('TEMPERATURE_WAIT '):
+                raise RuntimeError('Temperature wait cancelled')
+
+        self.printer.objects['gcode'].run_script_from_command.side_effect = run
+        with self.assertRaisesRegex(RuntimeError, 'wait cancelled'):
+            self.home('Z')
+        self.z_align.perform_blocking_rise.assert_called_once()
+        self.assertIn('X', self.moves)
+        self.assertNotIn('Z', self.moves)
+
+    def test_contact_gate_rechecks_temperature_after_preparation(self):
+        self.heater.get_temp.return_value = (220., 0.)
+        self.printer.objects['gcode'].run_script_from_command.side_effect = (
+            lambda script: self.moves.append(script))
+        with self.assertRaisesRegex(RuntimeError, 'before Z contact'):
+            self.home('Z')
+        self.z_align.perform_blocking_rise.assert_called_once()
+        self.assertIn('X', self.moves)
+        self.assertNotIn('Z', self.moves)
+
+    def test_contact_homing_accepts_probe_temperature_limit(self):
+        self.heater.get_temp.return_value = (150., 150.)
+        self.home('Z')
+        self.assertIn('Z', self.moves)
+
+    def test_hot_xy_homing_does_not_require_contact_temperature(self):
+        self.heater.get_temp.return_value = (220., 220.)
+        self.home('XY')
+        self.heater.get_temp.assert_not_called()
+        self.assertNotIn('Z', self.moves)
+
+    def test_print_home_cools_during_bottom_preparation_and_xy(self):
+        self.heater.get_temp.return_value = (220., 0.)
+        self.z_align.start_prepare.side_effect = (
+            lambda: self.moves.append("BOTTOM_PREPARE"))
+        self.z_align.perform_blocking_rise.side_effect = self.record_rise
+        self.home(print_start=True)
+        self.z_align.perform_blocking_rise.assert_called_once_with(
+            travel_at=(60., mock.ANY))
+        self.assertEqual(self.moves.count((175., 175., None)), 1)
+        wait = ("TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=150 "
+                "ACTIVITY=cooling_nozzle_to_probe")
+        self.assertEqual(self.moves[:3], ["M104 S0", "BOTTOM_PREPARE", "Y"])
+        self.assertLess(self.moves.index("X"), self.moves.index(wait))
+        self.assertLess(self.moves.index("Z_ALIGN_RISE"),
+                        self.moves.index(wait))
+        self.assertEqual(self.moves[self.moves.index(wait) + 1], "Z")
+
+    def test_print_home_without_bottom_switches_cools_before_contact(self):
+        del self.printer.objects["z_align"]
+        self.home(print_start=True)
+        first_contact = self.moves.index("Z")
+        self.assertTrue(self.moves[first_contact - 1].startswith(
+            "TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=150 "))
+        self.assertLess(self.moves.index("X"), first_contact - 1)
+
+    def test_print_home_waits_even_when_all_axes_are_known(self):
+        self.homed = "xyz"
+        self.home(print_start=True)
+        self.assertEqual(self.moves, [
+            "M104 S0", "TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=150 "
+            "ACTIVITY=cooling_nozzle_to_probe"])
+        self.z_align.start_prepare.assert_not_called()
+
+    def test_print_home_cooldown_failure_prevents_contact(self):
+        def run(script):
+            self.moves.append(script)
+            if script.startswith("TEMPERATURE_WAIT "):
+                raise RuntimeError("Temperature wait canceled")
+        self.printer.objects["gcode"].run_script_from_command.side_effect = run
+        for homed in ("", "xy", "xyz"):
+            with self.subTest(homed=homed):
+                self.homed = homed
+                self.moves.clear()
+                with self.assertRaisesRegex(RuntimeError, "wait canceled"):
+                    self.home(print_start=True)
+                self.assertNotIn("Z", self.moves)
+
+    def test_print_home_rejects_paused_print_before_changing_temperature(self):
+        self.printer.objects["pause_resume"].is_paused = True
+        with self.assertRaisesRegex(RuntimeError, "Cannot home Z"):
+            self.home(print_start=True)
+        self.assertEqual(self.moves, [])
 
     def test_rejects_competing_homing_configuration(self):
         self.printer.config_error = RuntimeError
@@ -75,6 +231,50 @@ class K2HomingTest(unittest.TestCase):
             cfg.fileconfig.add_section(section)
             with self.assertRaisesRegex(configparser.Error, "replaces"):
                 load_config(cfg)
+
+    def test_idle_xy_waits_for_bottom_and_leaves_z_unhomed(self):
+        self.z_align.wait_prepare_complete.side_effect = (
+            lambda: self.moves.append("BOTTOM"))
+        self.home("XY")
+        self.assertEqual(self.moves[:2], ["BOTTOM", "Y"])
+        self.assertNotIn("z", self.homed)
+        self.z_align.perform_blocking_rise.assert_not_called()
+
+    def test_idle_bottom_failure_prevents_head_motion(self):
+        self.z_align.wait_prepare_complete.side_effect = RuntimeError("fault")
+        with self.assertRaisesRegex(RuntimeError, "fault"):
+            self.home("X")
+        self.assertEqual(self.moves, [])
+
+    def test_service_with_known_xy_only_prepares_bed(self):
+        self.homed = "xy"
+        self.sequence.ensure_service_clearance()
+        self.z_align.wait_prepare_complete.assert_called_once_with()
+        self.assertEqual(self.moves, [])
+
+    def test_repeated_service_reuses_bottom_until_z_home(self):
+        self.homed = "xy"
+        self.z_align.bottom_prepared.return_value = True
+        self.sequence.ensure_service_clearance()
+        self.sequence.ensure_service_clearance()
+        self.z_align.start_prepare.assert_not_called()
+        self.home("Z")
+        self.z_align.perform_blocking_rise.assert_called_once()
+
+    def test_service_preserves_existing_gap(self):
+        self.homed = "xyz"
+        self.sequence.ensure_service_clearance()
+        self.toolhead.get_position.return_value[2] = 10.
+        self.sequence.ensure_service_clearance()
+        self.assertEqual(self.moves, [(None, None, 10.)])
+        self.z_align.start_prepare.assert_not_called()
+
+    def test_print_and_pause_skip_standby_clearance(self):
+        for state in ("printing", "paused"):
+            self.printer.objects["print_stats"] = SimpleNamespace(state=state)
+            self.sequence.ensure_service_clearance()
+            self.home("XY")
+        self.z_align.start_prepare.assert_not_called()
 
     def test_xy_moves_preserve_unhomed_z_and_use_machine_space(self):
         with self.assertLogs(level="INFO") as captured:
@@ -95,8 +295,7 @@ class K2HomingTest(unittest.TestCase):
         self.probe.cmd_HOME_Z_PRECISE.assert_not_called()
 
     def test_bare_g28_homes_y_then_x_then_z(self):
-        self.z_align.perform_blocking_rise.side_effect = (
-            lambda: self.moves.append("Z_ALIGN_RISE"))
+        self.z_align.perform_blocking_rise.side_effect = self.record_rise
         self.home()
         self.assertEqual(self.moves, [
             "Y", (None, 4., None), "X", (340., None, None),
@@ -105,8 +304,11 @@ class K2HomingTest(unittest.TestCase):
             "Z", (None, None, 5.)])
         self.z_align.start_prepare.assert_called_once_with()
         self.z_align.wait_prepare_complete.assert_called_once_with()
-        self.z_align.perform_blocking_rise.assert_called_once_with()
+        self.z_align.perform_blocking_rise.assert_called_once_with(
+            travel_at=(60., mock.ANY))
         self.probe.cmd_HOME_Z_PRECISE.assert_not_called()
+        self.probe._auto_scrub.assert_not_called()
+        self.probe.cmd_PRTOUCH_SCRUB.assert_not_called()
         self.probe.stage_contact_approach.assert_not_called()
 
     def test_bottom_reference_starts_before_xy_and_scan_brackets_rise(self):
@@ -121,19 +323,28 @@ class K2HomingTest(unittest.TestCase):
             lambda: self.moves.append("WATCH_START") or True)
         inspection.begin_monitored_rise.side_effect = (
             lambda active: self.moves.append("WATCH_READY"))
-        self.z_align.perform_blocking_rise.side_effect = (
-            lambda: self.moves.append("Z_ALIGN_RISE"))
+        self.z_align.perform_blocking_rise.side_effect = self.record_rise
         inspection.finish_monitored_rise.side_effect = (
             lambda active: self.moves.append("WATCH_FINISH"))
         inspection.end_bed_rise.side_effect = (
             lambda active: self.moves.append("WATCH_END"))
         self.home()
         self.assertEqual(self.moves, [
-            "BOTTOM_PREPARE", "Y", (None, 4., None), "X",
-            (340., None, None), "BOTTOM_READY", "NOZZLE_CLEAN RETURN=0",
+            "BOTTOM_PREPARE", "BOTTOM_READY", "Y", (None, 4., None), "X",
+            (340., None, None), "NOZZLE_CLEAN RETURN=0",
             "WATCH_START", "WATCH_READY", "Z_ALIGN_RISE",
-            "WATCH_FINISH", "WATCH_END", (175., 175., None),
+            (175., 175., None), "WATCH_FINISH", "WATCH_END",
             "Z", (None, None, 5.)])
+
+    def test_debris_at_blow_height_blocks_z_only_travel(self):
+        self.homed = "xy"
+        inspection = self.printer.objects["print_watch"] = mock.Mock()
+        inspection.blocked = False
+        inspection.require_clear.side_effect = [None, RuntimeError("debris")]
+        with self.assertRaisesRegex(RuntimeError, "debris"):
+            self.home("Z")
+        self.assertEqual(self.moves, ["NOZZLE_CLEAN RETURN=0"])
+        inspection.end_bed_rise.assert_called_once()
 
     def test_inspection_failure_prevents_rise_and_contact(self):
         inspection = self.printer.objects["print_watch"] = mock.Mock()
@@ -162,7 +373,7 @@ class K2HomingTest(unittest.TestCase):
         self.homed = "xyz"
         self.home("X")
         self.assertEqual(
-            self.moves, [(None, None, 5.), "Y", (None, 4., None),
+            self.moves, [(None, None, 60.), "Y", (None, 4., None),
                          "X", (340., None, None), (175., 175., None)])
 
     def test_explicit_x_homes_y_first_even_when_y_was_homed(self):
@@ -191,11 +402,26 @@ class K2HomingTest(unittest.TestCase):
         self.assertIn("X", self.moves)
         self.assertNotIn("Z", self.moves)
 
+    def test_z_only_uses_profile_height_and_preserves_larger_gap(self):
+        self.z_align.blow_bed_start_z = 72.
+        self.homed = "xy"
+        self.home("Z")
+        self.z_align.perform_blocking_rise.assert_called_once_with(
+            travel_at=(72., mock.ANY))
+        self.assertEqual(self.moves.count((175., 175., None)), 1)
+        self.moves.clear()
+        self.home("Z")
+        self.assertEqual(self.moves[0], (None, None, 72.))
+        self.toolhead.get_position.return_value[2] = 90.
+        self.moves.clear()
+        self.home("Z")
+        self.assertEqual(self.moves[0], (175., 175., None))
+
     def test_wipe_precedes_contact_home_with_known_z(self):
         self.homed = "xyz"
         self.home("Z")
         self.assertEqual(self.moves, [
-            (None, None, 5.), (175., 175., None),
+            (None, None, 60.), (175., 175., None),
             "NOZZLE_CLEAN RETURN=1", "Z", (None, None, 5.)])
         self.z_align.start_prepare.assert_not_called()
         self.probe.stage_contact_approach.assert_called_once_with(
@@ -217,10 +443,18 @@ class K2HomingTest(unittest.TestCase):
             self.home("Z")
         self.assertNotIn("Z", self.moves)
 
-    def test_explicit_z_requires_xy_reference(self):
-        with self.assertRaisesRegex(RuntimeError, "Home X and Y"):
-            self.home("Z")
-        self.assertEqual(self.moves, [])
+    def test_explicit_z_establishes_missing_xy_references(self):
+        for homed, expected in (("", ["Y", "X", "Z"]),
+                                ("y", ["Y", "X", "Z"]),
+                                ("x", ["Y", "Z"]),
+                                ("xy", ["Z"])):
+            with self.subTest(homed=homed):
+                self.homed = homed
+                self.moves.clear()
+                self.native.cmd_G28.reset_mock()
+                self.home("Z")
+                self.assertEqual(self.native.cmd_G28.call_args_list,
+                                 [mock.call({axis: ""}) for axis in expected])
 
     def test_native_homing_error_stops_before_center_and_z(self):
         def native_home(params):
@@ -238,7 +472,6 @@ class K2HomingTest(unittest.TestCase):
 
     def test_cancel_during_backoff_stops_the_managed_sequence(self):
         self.printer.objects["motor_control"] = mock.Mock()
-        self.native.has_active_homing_session.return_value = False
         self.native._session_active = True
 
         def check_abort():

@@ -14,7 +14,9 @@ API_VERSION = 1
 API_REVISION = 0
 RESULT_LIMIT = 32
 PROFILE_FIELDS = {"material": 64, "color": 9, "brand": 128, "name": 128}
-READ_ONLY_FIELDS = ("spoolman_id", "rfid_reserve", "target_temperature")
+READ_ONLY_FIELDS = (
+    "spoolman_id", "rfid_reserve", "rfid_identified", "target_temperature",
+)
 UNSUPPORTED_FIELDS = ("temperature_min", "temperature_max", "pressure_advance")
 TERMINAL = frozenset(("succeeded", "failed", "cancelled", "waiting_for_user"))
 
@@ -114,21 +116,40 @@ class CFSAPI:
             )
         return value
 
-    def _available(self):
-        if self.printer.is_shutdown() or not self.box.drivers_ready:
-            raise APIError("not_ready", "CFS backend is not ready")
+    def require_manual_operation(self):
+        """Shared readiness gate for API and G-code filament controls."""
+        if self.printer.is_shutdown():
+            raise APIError(
+                "not_ready", "The printer has shut down. Check its alert."
+            )
+        if not self.box.drivers_ready:
+            raise APIError(
+                "not_ready",
+                "The printer is still checking the CFS. Wait for the slots to "
+                "appear.",
+            )
         stats = self.printer.lookup_object("print_stats", None)
         if stats is not None and stats.state == "printing":
-            raise APIError("printing", "Pause the print before CFS requests")
+            raise APIError(
+                "printing",
+                "Pause the print before changing filament or scanning RFID.",
+            )
         homing = self.printer.lookup_object("homing", None)
         check = getattr(homing, "has_active_homing_session", None)
         if callable(check) and check():
-            raise APIError("busy", "Homing is active")
+            raise APIError(
+                "busy",
+                "The printer is homing. Wait for it to finish and try again.",
+            )
         if (
             self.box.operation_depth
             or self.box.change_engine.running_operation() is not None
         ):
-            raise APIError("busy", "A native CFS operation is active")
+            raise APIError(
+                "busy",
+                "The CFS is busy. Wait for the current operation to finish and "
+                "try again.",
+            )
 
     def info(self, request=None):
         if request:
@@ -164,7 +185,11 @@ class CFSAPI:
             or self.box.operation_depth
             or self.box.change_engine.running_operation() is not None
         ):
-            raise APIError("busy", "A backend command owns CFS state")
+            raise APIError(
+                "busy",
+                "The printer is busy. Wait for the current operation to finish "
+                "before editing filament details.",
+            )
         self._check_topology(request.get("topology"))
         changes = request["changes"]
         if type(changes) is not dict or not changes:
@@ -207,6 +232,10 @@ class CFSAPI:
                     raise APIError("invalid_profile", "Use an RGB hex color")
             normalized[key] = value.upper() if key == "material" else value
         with self.gcode.get_mutex():
+            if slot == self.box.external_slot:
+                blocker = self.box.slot_print_edit_blocker(slot)
+                if blocker:
+                    raise APIError("print_slot_locked", blocker)
             if request.get("if_revision") != self._profile(slot)["revision"]:
                 raise APIError("profile_conflict", "Stored profile changed")
             values = self.box.profile(slot)
@@ -218,10 +247,9 @@ class CFSAPI:
                 values["target_temp"] = None
             values.update(normalized)
             try:
-                self.box.store.set_profile(self.box._profile_key(slot), values)
+                self.box.save_manual_profile(slot, values)
             except OSError as exc:
                 raise APIError("persistence_failed", str(exc)) from exc
-            self.box._invalidate_spoolman(slot)
             return self._profile(slot)
 
     def _record(self, request_id):
@@ -256,7 +284,11 @@ class CFSAPI:
                 raise APIError("id_conflict", "Request ID has another payload")
             return {"operation": self._view(existing)}
         if self.active is not None:
-            raise APIError("busy", "Another API request owns the backend")
+            raise APIError(
+                "busy",
+                "A CFS request is already in progress. Wait for it to finish "
+                "and try again.",
+            )
         kind = request.get("operation")
         if kind not in ("rfid_refresh", "load", "unload"):
             raise APIError(
@@ -266,7 +298,7 @@ class CFSAPI:
         slot = self._slot(request.get("slot"), loaded=kind == "unload")
         if kind == "rfid_refresh" and not self.box.is_physical_slot(slot):
             raise APIError("invalid_slot", "RFID requires a physical slot")
-        self._available()
+        self.require_manual_operation()
         temperature = request.get("temperature")
         if temperature is not None:
             if kind == "rfid_refresh":
@@ -344,7 +376,7 @@ class CFSAPI:
                 if record["state"] != "accepted":
                     return
                 self._context(record)
-                self._available()
+                self.require_manual_operation()
                 record.update(state="running", started=True)
                 record["native_before"] = self.box.change_engine.operation
                 kind = record["request"]["operation"]
@@ -419,7 +451,18 @@ class CFSAPI:
             self._context(record)
             reply = self.box.box_replies.get(address)
             if reply is None or reply.box_state != 0:
-                raise APIError("busy", "Selected CFS must be idle for RFID")
+                if reply is None:
+                    message = "The selected CFS is not responding. Try again."
+                elif reply.downstream_mask:
+                    message = (
+                        "Loaded filament is blocking the RFID read. "
+                        "Unload the filament and try again."
+                    )
+                else:
+                    message = (
+                        "Wait until the selected CFS is idle and try again."
+                    )
+                raise APIError("busy", message)
             record["rfid_returned"] = False
             record["rfid_outcome"] = None
 

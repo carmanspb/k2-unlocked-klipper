@@ -16,11 +16,13 @@ class ResumeWorkflowTest(unittest.TestCase):
             last_loaded_slot=1, fault_generation=0,
             runout_defer_active=False, path_conflict=None,
             pause_retract_speed=360., pause_standby_temperature=140.,
+            pause_resume_prime_length=2.5,
             wastebin_x=10., wastebin_y=10.,
             is_valid_slot=lambda slot: slot == 1,
             filament_detected=lambda: True,
             hotend_feed_pending=lambda slot: False,
             move_to_wastebin=mock.Mock(),
+            nozzle_clean=mock.Mock(),
             _zone=lambda: SimpleNamespace(service_position=lambda: (20., 20.)),
         )
         motion = SimpleNamespace(
@@ -33,12 +35,15 @@ class ResumeWorkflowTest(unittest.TestCase):
         engine.active_slot = 1
         engine.resume_prepared = False
         engine.pause_retract = None
+        engine.pause_prime_completed = False
         engine._refuse_path_conflict = mock.Mock()
         engine.resume_check = mock.Mock()
         engine._resume_temperature = lambda slot: 210.
         engine._op_start = mock.Mock()
         engine._op_step = mock.Mock()
         engine._op_end = mock.Mock()
+        engine.running_operation = mock.Mock(return_value=None)
+        engine._check_abort = mock.Mock()
         engine._wait_for_temperature_target = mock.Mock(return_value=0.)
         engine._prepare_filament = mock.Mock(return_value=True)
         engine._relative_extrude = mock.Mock()
@@ -46,17 +51,61 @@ class ResumeWorkflowTest(unittest.TestCase):
         engine.repush_after_filament_prepare = mock.Mock()
         self.gcmd = SimpleNamespace(error=lambda message: RuntimeError(message))
 
-    def test_ordinary_pause_resume_restores_only_pause_retract(self):
+    def test_empty_external_spool_cannot_use_deferred_cfs_resume(self):
+        engine = self.engine
+        engine.box.external_slot = engine.box.last_loaded_slot
+        engine.box.runout_defer_active = True
+        engine.box.filament_detected = lambda: False
+        engine.pause_retract = 2.
+        with self.assertRaisesRegex(RuntimeError, "external spool"):
+            engine.prepare_resume(self.gcmd)
+        engine.box.move_to_wastebin.assert_not_called()
+        engine._wait_for_temperature_target.assert_not_called()
+        engine.box.filament_detected = lambda: True
+        engine.prepare_resume(self.gcmd)
+        engine.box.nozzle_clean.assert_called_once()
+
+    def test_ordinary_resume_primes_then_wipes_at_chute(self):
         self.engine.pause_retract = 2.
+        actions = mock.Mock()
+        actions.attach_mock(self.engine.box.move_to_wastebin, "park")
+        actions.attach_mock(self.engine._wait_for_temperature_target, "wait")
+        actions.attach_mock(self.engine._relative_extrude, "extrude")
+        actions.attach_mock(self.engine.box.nozzle_clean, "wipe")
 
         self.engine.prepare_resume(self.gcmd)
 
         self.engine._prepare_filament.assert_not_called()
-        self.engine.box.move_to_wastebin.assert_not_called()
-        self.engine._relative_extrude.assert_called_once_with(
-            'cfs_restore_pause_retract', 2., 360.)
+        self.assertEqual(actions.mock_calls, [
+            mock.call.park(),
+            mock.call.wait(210., 0),
+            mock.call.extrude("cfs_prime_after_pause", 4.5, 360.),
+            mock.call.wipe(),
+        ])
         self.assertEqual(self.engine.pause_retract, 0.)
         self.assertEqual(self.engine.resume_check.call_count, 2)
+
+    def test_zero_pause_retract_still_gets_the_extra_prime(self):
+        self.engine.pause_retract = 0.
+
+        self.engine.prepare_resume(self.gcmd)
+
+        self.engine._relative_extrude.assert_called_once_with(
+            "cfs_prime_after_pause", 2.5, 360.)
+        self.engine.box.nozzle_clean.assert_called_once()
+
+    def test_retry_after_failed_wipe_does_not_prime_twice(self):
+        self.engine.pause_retract = 2.
+        self.engine.box.nozzle_clean.side_effect = [
+            RuntimeError("wipe failed"), None,
+        ]
+
+        with self.assertRaisesRegex(RuntimeError, "wipe failed"):
+            self.engine.prepare_resume(self.gcmd)
+        self.engine.prepare_resume(self.gcmd)
+
+        self.engine._relative_extrude.assert_called_once()
+        self.assertEqual(self.engine.box.nozzle_clean.call_count, 2)
 
     def test_prepared_paused_change_does_not_prime_again(self):
         self.engine.resume_prepared = True

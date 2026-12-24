@@ -31,6 +31,28 @@ git diff --check
 
 For automated verification and release preparation, follow the [shared K2 Unlocked release pipeline](https://github.com/carmanspb/k2-unlocked/blob/develop/docs/development/package-releases.md).
 
+## Printer status messages
+
+Klipper owns printer-operation wording in `display_status.message`, shared by
+the touchscreen, Fluidd, and Mainsail. Report detailed activities where the work
+or blocking wait happens. Do not wrap a preparation sequence in another generic
+activity: that parent would reappear after each nested operation. Bed and chamber
+warmup run alongside nozzle preparation, but announce a wait only if preparation
+actually has to wait for them. A partially completed bed soak reports only its
+remaining duration; its temperature checks and cancellation behavior are unchanged.
+
+PrintStats reports file start, pause, resume, completion, cancellation, and failure
+with the filename. The start notice is replaced by the first preparation activity.
+The shared `START_PRINT` macro calls `REPORT_PRINTING` after final nozzle heating
+and `PRINT_WATCH_START`, so model printing is announced after preparation, even
+though the compatible `print_stats.state` is already `printing` while reading
+the file. The Config macro guards the command for older Klipper installations;
+install both changes to receive the new preparation-complete message.
+
+`test_print_status.py` and `test_print_warmup.py` cover these display transitions
+without hardware. The touchscreen should record shared message changes without
+inventing additional printer-operation success or print-state messages.
+
 ## Host CPU scheduling
 
 The OpenRC service leaves Klipper unrestricted by default. Its Python reactor,
@@ -73,6 +95,21 @@ bed-rise window is active. It acknowledges with `accepted` and
 retry prompt. `RETRY_BED_INSPECTION` starts a new `G28` from the bottom-switch
 reference. A print start with Z already homed has no bed-rise window.
 
+For manual homing, the shared prompt also offers **Cancel homing** through
+`CANCEL_BED_INSPECTION`. Once bed-rise cleanup finishes, it clears the warning
+without moving or marking any axis homed. The next home starts normally.
+During interrupted print setup, the prompt keeps **Cancel print** instead;
+the homing cancel command refuses to release a suspended print startup.
+Disabling debris detection controls future monitoring and does not retry a
+blocked home or resume a print.
+
+`START_PRINT` uses `HOME_FOR_PRINT` when available. It turns off nozzle heat
+and homes missing axes together, allowing bottom-switch preparation and XY
+homing to run during cooldown. Temperature waits gate every nozzle contact and
+also run when all axes are already homed, before final Z preparation. Older
+Klipper versions retain the macro's wait before Z homing. Regression coverage
+is in `test_k2_homing_sequence.py` and Config's `test_macro_rendering.py`.
+
 After `START_PRINT` finishes first-layer preparation, the shared macro calls
 `PRINT_WATCH_START`, which sends `print_watch.print_start` if a print is active.
 `END_PRINT` sends `print_watch.print_end` after `M400` and before parking.
@@ -90,6 +127,12 @@ action prompt: "Something appears to have gone wrong with the print. Check it
 before continuing." The buttons run `RESUME` or `CANCEL_PRINT`; Klipper closes
 the prompt on resume, cancel, or print end. A later report can pause again
 after a resume.
+Removing or reinserting filament while inspecting a paused toolhead still
+updates the physical sensor state and emits filament events. It does not start
+another automatic runout action. Resume checks the filament path before
+returning to the print. Filament changes after cancellation likewise cannot
+pause an idle printer, even while service motion keeps `idle_timeout` in its
+`Printing` state.
 The bed and print states are available in `printer.objects.print_watch` and
 `/printer/print_watch/status`. Moonraker forwards the agent methods and custom
 Klipper webhooks without a Moonraker code change.

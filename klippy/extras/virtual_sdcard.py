@@ -6,9 +6,13 @@
 import _thread
 import io
 import logging
+import math
 import os
+import re
 import sys
 import threading
+
+from gcode import BedInspectionRetry, PrintCancelled
 
 VALID_GCODE_EXTS = ["gcode", "g", "gco"]
 
@@ -17,6 +21,35 @@ VALID_GCODE_EXTS = ["gcode", "g", "gco"]
 # writes keep it busy.
 PREFETCH_AHEAD = 1 << 20
 PREFETCH_CHUNK = 64 << 10
+
+# Creality K2 slicer profiles can declare first-layer bounds, including the
+# prime tower, before START_PRINT. Object polygons alone can omit the tower.
+PRINT_HEADER_SIZE = 512 << 10
+PRINT_BOUND = re.compile(
+    rb"^;[ \t]*(MINX|MINY|MAXX|MAXY)[ \t]*=[ \t]*"
+    rb"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)[ \t]*$"
+)
+
+
+def read_print_bounds(header):
+    bounds = {}
+    for line in header.splitlines():
+        if line.lstrip().upper().split(None, 1)[:1] == [b"START_PRINT"]:
+            break
+        match = PRINT_BOUND.fullmatch(line)
+        if match is None:
+            continue
+        axis, value = match.groups()
+        if axis in bounds:
+            return None
+        bounds[axis] = float(value)
+    else:
+        return None
+    if len(bounds) != 4 or not all(map(math.isfinite, bounds.values())):
+        return None
+    if bounds[b"MINX"] >= bounds[b"MAXX"] or bounds[b"MINY"] >= bounds[b"MAXY"]:
+        return None
+    return tuple(bounds[axis] for axis in (b"MINX", b"MINY", b"MAXX", b"MAXY"))
 
 DEFAULT_ERROR_GCODE = """
 {% if 'heaters' in printer %}
@@ -31,6 +64,8 @@ class VirtualSD:
         sd = config.get('path')
         self.sdcard_dirname = os.path.normpath(os.path.expanduser(sd))
         self.current_file = None
+        self.calibrate = False
+        self.print_bounds = None
         self.file_position = self.file_size = 0
         # Print Stat Tracking
         self.print_stats = self.printer.load_object(config, 'print_stats')
@@ -38,7 +73,12 @@ class VirtualSD:
         self.reactor = self.printer.get_reactor()
         self.must_pause_work = self.cmd_from_sd = False
         self.next_file_position = 0
+        self.dispatch_line = None
+        self.bed_inspection_retry_pending = False
+        self.retrying_bed_inspection = False
+        self.dispatch_feature = None
         self.work_timer = None
+        self.file_error_pending = False
         self.prefetch_stop = None
         # Error handling
         gcode_macro = self.printer.load_object(config, 'gcode_macro')
@@ -120,6 +160,11 @@ class VirtualSD:
             'is_active': self.is_active(),
             'file_position': self.file_position,
             'file_size': self.file_size,
+            'calibrate': self.current_file is not None and self.calibrate,
+            'print_bounds': self.print_bounds if self.current_file else None,
+            'retrying_bed_inspection': (
+                self.retrying_bed_inspection
+                and self.is_dispatching_print_start()),
         }
     def file_path(self):
         if self.current_file:
@@ -138,25 +183,55 @@ class VirtualSD:
             self._stop_prefetch()
             while self.work_timer is not None and not self.cmd_from_sd:
                 self.reactor.pause(self.reactor.monotonic() + .001)
+    def require_no_bed_inspection_retry(self):
+        if self.bed_inspection_retry_pending:
+            raise self.gcode.error("Clear the bed and use Retry homing")
+
+    def is_dispatching_print_start(self):
+        line = (self.dispatch_line or "").split(";", 1)[0].split()
+        return (self.cmd_from_sd and bool(line)
+                and line[0].upper() == "START_PRINT")
+
+    def retry_bed_inspection(self):
+        self.bed_inspection_retry_pending = False
+        try:
+            self.do_resume()
+        except Exception:
+            self.bed_inspection_retry_pending = True
+            raise
+        self.retrying_bed_inspection = True
+
     def do_resume(self):
+        self.require_no_bed_inspection_retry()
+        if self.current_file is None:
+            raise self.gcode.error("Select a file before resuming")
         if self.work_timer is not None:
             raise self.gcode.error("SD busy")
         self.must_pause_work = False
         self.work_timer = self.reactor.register_timer(
             self.work_handler, self.reactor.NOW)
     def do_cancel(self):
+        self.bed_inspection_retry_pending = False
+        self.retrying_bed_inspection = False
         if self.current_file is not None:
             self.do_pause()
-            self.current_file.close()
-            self.current_file = None
-            self.print_stats.note_cancel()
+            # A concurrent read failure may have closed the file.
+            if self.current_file is not None:
+                self.current_file.close()
+                self.current_file = None
+                self.print_stats.note_cancel()
         self.file_position = self.file_size = 0
     # G-Code commands
     def cmd_error(self, gcmd):
         raise gcmd.error("SD write not supported")
     def _reset_file(self):
+        self.bed_inspection_retry_pending = False
+        self.retrying_bed_inspection = False
         if self.current_file is not None:
             self.do_pause()
+        if self.file_error_pending:
+            raise self.gcode.error("Wait for print cleanup to finish")
+        if self.current_file is not None:
             self.current_file.close()
             self.current_file = None
         self.file_position = self.file_size = 0
@@ -174,12 +249,24 @@ class VirtualSD:
     def cmd_SDCARD_PRINT_FILE(self, gcmd):
         if self.work_timer is not None:
             raise gcmd.error("SD busy")
+        calibrate = self.requested_calibration(gcmd)
         self._reset_file()
         filename = gcmd.get("FILENAME")
         if filename[0] == '/':
             filename = filename[1:]
-        self._load_file(gcmd, filename, check_subdirs=True)
+        self._load_file(gcmd, filename, check_subdirs=True, calibrate=calibrate)
         self.do_resume()
+    def requested_calibration(self, gcmd):
+        calibrate = gcmd.get_int("CALIBRATE", 0, minval=0, maxval=1)
+        if calibrate:
+            status = self.gcode.get_status(self.reactor.monotonic())
+            commands = status["commands"]
+            if "_PREPARE_PRINT_MESH" not in commands:
+                raise gcmd.error(
+                    "Update the printer configuration "
+                    "to calibrate before printing"
+                )
+        return bool(calibrate)
     def cmd_M20(self, gcmd):
         # List SD card
         files = self.get_file_list()
@@ -199,7 +286,7 @@ class VirtualSD:
         if filename.startswith('/'):
             filename = filename[1:]
         self._load_file(gcmd, filename)
-    def _load_file(self, gcmd, filename, check_subdirs=False):
+    def _load_file(self, gcmd, filename, check_subdirs=False, calibrate=False):
         files = self.get_file_list(check_subdirs)
         flist = [f[0] for f in files]
         files_by_lower = { fname.lower(): fname for fname, fsize in files }
@@ -214,6 +301,10 @@ class VirtualSD:
             f.seek(0, os.SEEK_END)
             fsize = f.tell()
             f.seek(0)
+            bounds = None
+            if calibrate:
+                bounds = read_print_bounds(f.read(PRINT_HEADER_SIZE))
+                f.seek(0)
             f = io.TextIOWrapper(f, newline='')
         except:
             logging.exception("virtual_sdcard file open")
@@ -221,9 +312,12 @@ class VirtualSD:
         gcmd.respond_raw("File opened:%s Size:%d" % (filename, fsize))
         gcmd.respond_raw("File selected")
         self.current_file = f
+        self.calibrate = bool(calibrate)
+        self.print_bounds = bounds
         self.file_position = 0
         self.file_size = fsize
         self.print_stats.set_current_file(filename)
+        self.dispatch_feature = None
         self.printer.send_event("virtual_sdcard:load_file")
     def cmd_M24(self, gcmd):
         # Start/resume SD print
@@ -233,6 +327,7 @@ class VirtualSD:
         self.do_pause()
     def cmd_M26(self, gcmd):
         # Set SD position
+        self.require_no_bed_inspection_retry()
         if self.work_timer is not None:
             raise gcmd.error("SD busy")
         pos = gcmd.get_int('S', minval=0)
@@ -306,36 +401,80 @@ class VirtualSD:
         finally:
             self._stop_prefetch()
 
+    def _observe_dispatch_line(self, line):
+        self.dispatch_line = line
+        line = line.lstrip()
+        if line.startswith(';'):
+            marker, _, value = line[1:].partition(':')
+            if marker.strip().upper() in ('TYPE', 'FEATURE'):
+                self.dispatch_feature = value.strip().lower()
+
+    def _run_error_cleanup(self):
+        try:
+            self.gcode.run_script(self.on_error_gcode.render())
+        except Exception:
+            logging.exception("virtual_sdcard on_error")
+
+    def _file_error(self):
+        logging.exception("virtual_sdcard file access failed")
+        message = ("Print stopped because the file could not be read. "
+                   "Check the file and storage before starting again.")
+        # A pause may hold the G-code mutex while waiting for this
+        # worker. Release it before close or cleanup can yield, but keep
+        # another job from taking over until the error is published.
+        self.file_error_pending = True
+        stream, self.current_file = self.current_file, None
+        self.work_timer = None
+        self.cmd_from_sd = False
+        self.retrying_bed_inspection = False
+        try:
+            try:
+                stream.close()
+            except Exception:
+                logging.exception("virtual_sdcard close")
+            self._run_error_cleanup()
+            self.print_stats.note_error(message)
+            self.gcode.respond_raw("!! " + message)
+        finally:
+            self.file_error_pending = False
+        return self.reactor.NEVER
+
     def _work_handler(self, eventtime):
         logging.info("Starting SD card print (position %d)", self.file_position)
         self.reactor.unregister_timer(self.work_timer)
+        self.print_stats.note_start()
         try:
             self.current_file.seek(self.file_position)
-        except:
-            logging.exception("virtual_sdcard seek")
-            self.work_timer = None
-            return self.reactor.NEVER
+        except Exception:
+            return self._file_error()
         self._start_prefetch()
-        self.print_stats.note_start()
         gcode_mutex = self.gcode.get_mutex()
         partial_input = ""
         lines = []
+        newline_bytes = 1
         error_message = None
         while not self.must_pause_work:
             if not lines:
                 # Read more data
                 try:
                     data = self.current_file.read(8192)
-                except:
-                    logging.exception("virtual_sdcard read")
-                    break
+                except Exception:
+                    return self._file_error()
                 if not data:
+                    if partial_input:
+                        # Dispatch an unterminated last line through the same
+                        # mutex, pause, retry and error handling as any other.
+                        lines = [partial_input]
+                        partial_input = ""
+                        newline_bytes = 0
+                        continue
                     # End of file
                     self.current_file.close()
                     self.current_file = None
                     logging.info("Finished SD card print")
                     self.gcode.respond_raw("Done printing file")
                     break
+                newline_bytes = 1
                 lines = data.split('\n')
                 lines[0] = partial_input + lines[0]
                 partial_input = lines.pop()
@@ -349,33 +488,43 @@ class VirtualSD:
             # Dispatch command
             self.cmd_from_sd = True
             line = lines.pop()
-            if sys.version_info.major >= 3:
-                next_file_position = self.file_position + len(line.encode()) + 1
-            else:
-                next_file_position = self.file_position + len(line) + 1
+            size = len(line.encode() if sys.version_info.major >= 3 else line)
+            next_file_position = self.file_position + size + newline_bytes
             self.next_file_position = next_file_position
             try:
+                self._observe_dispatch_line(line)
                 self.gcode.run_script(line)
+            except PrintCancelled:
+                # The queued CANCEL_PRINT macro owns parking and cleanup.
+                # End this job now so the worker cannot publish pause/error.
+                self.do_cancel()
+                self.work_timer = None
+                self.cmd_from_sd = False
+                return self.reactor.NEVER
+            except BedInspectionRetry:
+                # Preserve the position before START_PRINT. The confirmation
+                # command retries it from the beginning, with inspection on.
+                self.bed_inspection_retry_pending = True
+                break
             except self.gcode.error as e:
+                self.dispatch_line = None
                 error_message = str(e)
-                try:
-                    self.gcode.run_script(self.on_error_gcode.render())
-                except:
-                    logging.exception("virtual_sdcard on_error")
+                self._run_error_cleanup()
                 break
             except:
                 logging.exception("virtual_sdcard dispatch")
                 break
+            finally:
+                self.dispatch_line = None
+                self.retrying_bed_inspection = False
             self.cmd_from_sd = False
             self.file_position = self.next_file_position
             # Do we need to skip around?
             if self.next_file_position != next_file_position:
                 try:
                     self.current_file.seek(self.file_position)
-                except:
-                    logging.exception("virtual_sdcard seek")
-                    self.work_timer = None
-                    return self.reactor.NEVER
+                except Exception:
+                    return self._file_error()
                 lines = []
                 partial_input = ""
         logging.info("Exiting SD card print (position %d)", self.file_position)

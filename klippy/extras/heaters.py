@@ -4,6 +4,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import os, logging, threading
+from .display_status import activity, get_display, temperature_message
 
 
 ######################################################################
@@ -188,10 +189,19 @@ class ControlBangBang:
 
 PID_SETTLE_DELTA = 1.
 PID_SETTLE_SLOPE = .1
+# Stock Creality K2 bed settling limits.
+BED_PID_SETTLE_DELTA = 2.
+BED_PID_SETTLE_SLOPE = .5
 
 class ControlPID:
     def __init__(self, heater, config):
         self.heater = heater
+        if heater.name == 'heater_bed':
+            self.settle_delta = BED_PID_SETTLE_DELTA
+            self.settle_slope = BED_PID_SETTLE_SLOPE
+        else:
+            self.settle_delta = PID_SETTLE_DELTA
+            self.settle_slope = PID_SETTLE_SLOPE
         self.heater_max_power = heater.get_max_power()
         self.Kp = config.getfloat('pid_Kp') / PID_PARAM_BASE
         self.Ki = config.getfloat('pid_Ki') / PID_PARAM_BASE
@@ -231,8 +241,8 @@ class ControlPID:
             self.prev_temp_integ = temp_integ
     def check_busy(self, eventtime, smoothed_temp, target_temp):
         temp_diff = target_temp - smoothed_temp
-        return (abs(temp_diff) > PID_SETTLE_DELTA
-                or abs(self.prev_temp_deriv) > PID_SETTLE_SLOPE)
+        return (abs(temp_diff) > self.settle_delta
+                or abs(self.prev_temp_deriv) > self.settle_slope)
 
 
 ######################################################################
@@ -324,6 +334,13 @@ class PrinterHeaters:
             heater.set_temp(0.)
     cmd_TURN_OFF_HEATERS_help = "Turn off all heaters"
     def cmd_TURN_OFF_HEATERS(self, gcmd):
+        display = get_display(self.printer)
+        nozzle = self.heaters.get('extruder')
+        if display is not None and nozzle is not None:
+            now = self.printer.get_reactor().monotonic()
+            _, previous = nozzle.get_temp(now)
+            if previous:
+                display.show_nozzle_off(now)
         self.turn_off_all_heaters()
     # G-Code M105 temperature reporting
     def _handle_ready(self):
@@ -360,9 +377,30 @@ class PrinterHeaters:
     def set_temperature(self, heater, temp, wait=False):
         toolhead = self.printer.lookup_object('toolhead')
         toolhead.register_lookahead_callback((lambda pt: None))
+        display = get_display(self.printer)
+        name = heater.get_name()
+        nozzle = name.startswith('extruder')
+        if display is not None and (nozzle or (wait and temp)):
+            now = self.printer.get_reactor().monotonic()
+            measured, previous = heater.get_temp(now)
         heater.set_temp(temp)
+        if display is not None and nozzle:
+            display.track_nozzle_target(heater, measured, previous, temp, now)
         if wait and temp:
-            self._wait_for_temperature(heater)
+            if display is None:
+                self._wait_for_temperature(heater)
+                return
+            phase = 'waiting_for_temperature'
+            if name == 'heater_bed':
+                phase = 'cooling_bed' if measured > temp else 'heating_bed'
+            elif nozzle:
+                phase = ('cooling_nozzle' if measured > temp
+                         else 'heating_nozzle')
+            message = None
+            if nozzle or name == 'heater_bed':
+                message = temperature_message(phase, temp)
+            with display.track_activity(phase, message):
+                self._wait_for_temperature(heater)
     cmd_TEMPERATURE_WAIT_help = "Wait for a temperature on a sensor"
     def cmd_TEMPERATURE_WAIT(self, gcmd):
         sensor_name = gcmd.get('SENSOR')
@@ -380,13 +418,32 @@ class PrinterHeaters:
         toolhead = self.printer.lookup_object("toolhead")
         reactor = self.printer.get_reactor()
         eventtime = reactor.monotonic()
-        while not self.printer.is_shutdown():
-            temp, target = sensor.get_temp(eventtime)
-            if temp >= min_temp and temp <= max_temp:
-                return
-            print_time = toolhead.get_last_move_time()
-            gcmd.respond_raw(self._get_temp(eventtime))
-            eventtime = reactor.pause(eventtime + 1.)
+        phase = gcmd.get('ACTIVITY', 'waiting_for_temperature')
+        if phase not in ('waiting_for_temperature', 'cooling_nozzle_to_probe'):
+            raise gcmd.error("Invalid TEMPERATURE_WAIT activity '%s'" % phase)
+        with activity(self.printer, phase) as current:
+            while not self.printer.is_shutdown():
+                temp, target = sensor.get_temp(eventtime)
+                if min_temp <= temp <= max_temp:
+                    return
+                if phase == 'waiting_for_temperature':
+                    if sensor_name == 'heater_bed':
+                        current.set('cooling_bed' if temp > max_temp
+                                    else 'heating_bed')
+                    elif sensor_name == 'extruder':
+                        nozzle_phase = ('cooling_nozzle' if temp > max_temp
+                                        else 'heating_nozzle')
+                        limit = max_temp if temp > max_temp else min_temp
+                        qualifier = ' or below' if temp > max_temp else (
+                            ' or above')
+                        current.set(nozzle_phase, message=temperature_message(
+                            nozzle_phase, limit, qualifier))
+                elif sensor_name == 'extruder' and temp > max_temp:
+                    current.set(phase, message=temperature_message(
+                        'cooling_nozzle', max_temp, ' or below'))
+                toolhead.get_last_move_time()
+                gcmd.respond_raw(self._get_temp(eventtime))
+                eventtime = reactor.pause(eventtime + 1.)
 
 def load_config(config):
     return PrinterHeaters(config)

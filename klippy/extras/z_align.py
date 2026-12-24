@@ -92,7 +92,7 @@ class ZAlign:
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
         self.gcode = self.printer.lookup_object("gcode")
-        self._tilt_bias = config.getfloat("tilt_bias", 0.0,
+        self._tilt_bias = config.getfloat("tilt_bias", None,
                                           minval=-MAX_TILT_BIAS,
                                           maxval=MAX_TILT_BIAS)
         self.endstop_pin_z = config.getlist("endstop_pin_z", ("PA15", "PA8"))
@@ -353,6 +353,10 @@ class ZAlign:
 
     def _handle_ready(self):
         self._check_monitor_support()
+        enables = self.printer.lookup_object("stepper_enable")
+        for stepper in self._z_steppers():
+            enables.lookup_enable(stepper.get_name()).register_state_callback(
+                self._z_enable_changed)
         self._toggles_per_step = self._read_toggles_per_step()
         try:
             self._install_tilt_learning()
@@ -377,7 +381,7 @@ class ZAlign:
                 self._learn_delta = None
                 raise
             if self._learn_delta is not None and z_tilt.z_status.applied:
-                learned = self._tilt_bias + self._learn_delta
+                learned = (self._tilt_bias or 0.0) + self._learn_delta
                 self._learn_delta = None
                 self._save_tilt_bias(learned)
             return result
@@ -401,7 +405,13 @@ class ZAlign:
         z_tilt.z_helper.adjust_steppers = adjust
         self._z_tilt = z_tilt
 
+    def _z_enable_changed(self, print_time, enabled):
+        if not enabled:
+            self._handle_motor_off()
+
     def _handle_motor_off(self, *_args):
+        if self._state == "prepared":
+            self._reset_runtime()
         self._learn_delta = None
         self._bottom_anchor = None
 
@@ -442,7 +452,7 @@ class ZAlign:
             )
             self._toolhead.wait_moves()
         self._learn_delta = 0.0
-        return bool(self._tilt_bias)
+        return self._tilt_bias is not None
 
     def _handle_z_align_status(self, params, source="callback"):
         self._z_align_status = dict(params)
@@ -840,6 +850,10 @@ class ZAlign:
             "blocking_rise",
         )
 
+    def bottom_prepared(self):
+        return (self._state == "prepared" and self._prepared_zmax is not None
+                and not self._z_protection_active())
+
     def needs_prep(self):
         return not self._is_toolhead_z_homed()
 
@@ -847,8 +861,6 @@ class ZAlign:
         self._ensure_ready()
         if self._is_toolhead_z_homed():
             return False
-        if self._state not in ("idle", "error"):
-            raise self.printer.command_error("Z prep is already running")
         homing = self.printer.lookup_object("homing")
         if not homing.has_active_homing_session():
             raise self.printer.command_error(
@@ -857,11 +869,14 @@ class ZAlign:
         motor = self.printer.lookup_object("motor_control")
         if not motor.is_ready or self._z_protection_active():
             raise self.printer.command_error("Z motors are not ready")
+        if self._state in ("prepared", "mcu_start", "mcu_wait"):
+            homing._check_homing_cancelled()
+            return False
+        if self._state not in ("idle", "error"):
+            raise self.printer.command_error("Z prep is already running")
         self._toolhead.wait_moves()
         homing._check_homing_cancelled()
-        self._toolhead.get_kinematics().clear_homing_state("z")
-        self._learn_delta = None
-        self._bottom_anchor = None
+        self.invalidate_homing_state()
         self._reset_runtime()
         start_time = self._enable_z_align_steppers()
         if self._homing_session_aborted():
@@ -1015,8 +1030,12 @@ class ZAlign:
         target_z=None,
         rise_speed=None,
         reference_frame=None,
+        travel_at=None,
     ):
         if self._is_toolhead_z_homed():
+            if travel_at is not None:
+                raise self.printer.command_error(
+                    "Unexpected known Z before rise")
             return False
         self._ensure_ready()
         if self._state != "prepared":
@@ -1056,7 +1075,8 @@ class ZAlign:
         margin = (
             max(frame) - min(frame)
             if frame is not None
-            else abs(self._tilt_bias) if self._z_tilt is not None else 0.0
+            else abs(self._tilt_bias or 0.0)
+            if self._z_tilt is not None else 0.0
         )
         # Rising from the bottom: the target must be above it. A restored frame
         # puts the bottom at its measured switch, which may sit past zmax.
@@ -1069,6 +1089,12 @@ class ZAlign:
             or target_z > min(ceiling, z_limit - margin)
         ):
             raise self.printer.command_error("Invalid targeted Z rise")
+        travel_z = None
+        if travel_at is not None:
+            height, move_xy = travel_at
+            if not monitored or not 0 < height < reference_z:
+                raise self.printer.command_error("Invalid homing travel height")
+            travel_z = max(target_z, height)
         run_startup_prime = self._consume_startup_rise_prime()
         z_limit_snapshot = None
         monitor_cleanup = ExitStack()
@@ -1138,6 +1164,8 @@ class ZAlign:
             blow_start = self.blow_bed_start_z
             blow_enabled = (monitored and self.blow_bed
                             and target_z < blow_start < reference_z)
+            if travel_at is not None:
+                stage_positions.add(travel_z)
             if blow_enabled:
                 stage_positions.add(blow_start)
             stages = [
@@ -1180,6 +1208,17 @@ class ZAlign:
                         previous_speed = min(
                             1.0, output_speed / side_fan.max_power)
                         side_fan.set_speed_from_command(1.0)
+                    if stage_z == travel_z:
+                        if self._z_protection_active():
+                            raise self.printer.command_error(
+                                "Z protection active before homing travel")
+                        move_xy()
+                        # Subsequent HomingMove targets must remain Z-only.
+                        pos = list(self._toolhead.get_position())
+                        if (self._homing_session_aborted()
+                                or self._z_protection_active()):
+                            raise self.printer.command_error(
+                                "Z rise aborted during homing travel")
             finally:
                 if side_fan is not None:
                     side_fan.set_speed_from_command(previous_speed)
@@ -1209,6 +1248,8 @@ class ZAlign:
             if frame is not None:
                 # A restored frame (power-loss resume) is the homed frame.
                 self.apply_measured_z_limit()
+            elif adjusted:
+                self._z_tilt.z_status.applied = True
             self._state = "idle"
             return True
         except Exception:
@@ -1225,8 +1266,12 @@ class ZAlign:
         return self.perform_blocking_rise(monitored=False)
 
     def invalidate_homing_state(self):
+        if self._state == "prepared":
+            self._reset_runtime()
         if self._toolhead is not None:
             self._toolhead.get_kinematics().clear_homing_state("z")
+        if self._z_tilt is not None:
+            self._z_tilt.z_status.reset()
         self._logical_z_applied = False
         self._prepared_zmax = None
         self._target_z = None

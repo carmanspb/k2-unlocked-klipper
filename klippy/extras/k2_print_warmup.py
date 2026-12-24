@@ -4,7 +4,11 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
 import math
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
+
+from gcode import PrintCancelled
+from .heaters import BED_PID_SETTLE_DELTA
+from .display_status import Activity, activity, temperature_message
 
 
 class ChamberAssist:
@@ -46,8 +50,10 @@ class PrintWarmup:
         now = self.reactor.monotonic()
         deadline = now + timeout
         while True:
-            if self.cancelled or self.printer.is_shutdown():
-                raise gcmd.error("Print warmup cancelled")
+            if self.printer.is_shutdown():
+                raise gcmd.error("Printer shut down during warmup")
+            if self.cancelled:
+                raise PrintCancelled("Print warmup cancelled")
             if ready(now):
                 return
             if now >= deadline:
@@ -80,7 +86,8 @@ class PrintWarmup:
                 raise gcmd.error("Chamber heater target changed while waiting")
             return temperature >= target
 
-        with self._side_fan_during_heat():
+        with activity(self.printer, 'heating_chamber'), \
+                self._side_fan_during_heat():
             self._wait(gcmd, assist.timeout, ready,
                        "Chamber did not reach its target before "
                        "warmup timed out")
@@ -90,6 +97,9 @@ class PrintWarmup:
         chamber_target = gcmd.get_float("CHAMBER_TEMP", 0., minval=0.,
                                         maxval=self.max_chamber_target)
         park_bed = gcmd.get_int("PARK_BED", 0, minval=0, maxval=1)
+        self.warmup(gcmd, bed_target, chamber_target, park_bed)
+
+    def warmup(self, gcmd, bed_target, chamber_target, park_bed, prepare=None):
         if not math.isfinite(bed_target) or not math.isfinite(chamber_target):
             raise gcmd.error("Print warmup requires finite temperatures")
         heaters = self.printer.lookup_object("heaters")
@@ -114,12 +124,11 @@ class PrintWarmup:
         self.cancelled = False
         try:
             self.gcode.run_script_from_command("M141 S%.3f" % chamber_target)
-            chamber_heated = False
-            if chamber_assist is not None:
-                chamber_heated = self._heat_chamber(
+            if chamber_assist is not None and self._heat_chamber(
                     gcmd, bed, bed_target, chamber_target, chamber_assist,
-                    park_bed)
-            self._settle_bed(gcmd, bed, bed_target, chamber_heated)
+                    park_bed, prepare):
+                return
+            self._settle_bed(gcmd, bed, bed_target, False, prepare)
         except self.printer.command_error:
             heaters.turn_off_all_heaters()
             raise
@@ -134,47 +143,130 @@ class PrintWarmup:
             toolhead.wait_moves()
 
     def _heat_chamber(self, gcmd, bed, bed_target, chamber_target, assist,
-                      park_bed):
+                      park_bed, prepare):
         chamber = self.printer.lookup_object("heaters").lookup_heater(
             "chamber_heater")
         if chamber.get_temp(self.reactor.monotonic())[0] >= chamber_target:
             return False
-        gcmd.respond_info("Warming chamber with bed assist")
-        with self._side_fan_during_heat():
+        gcmd.respond_info(
+            "Warming the chamber to %g C with help from the bed heater."
+            % chamber_target)
+        with ExitStack() as stack:
+            stack.enter_context(self._side_fan_during_heat())
             if park_bed:
                 self._park_bed_for_chamber()
             bed.set_temp(max(bed_target, assist.bed_temp))
-            self._wait(gcmd, assist.timeout,
-                       lambda now: chamber.get_temp(now)[0] >= chamber_target,
-                       "Chamber did not reach its target before "
-                       "warmup timed out")
+            deadline = self.reactor.monotonic() + assist.timeout
+
+            def finish():
+                now = self.reactor.monotonic()
+                waiting = nullcontext()
+                if chamber.get_temp(now)[0] < chamber_target:
+                    waiting = activity(self.printer, 'chamber_assist')
+                with waiting:
+                    self._wait(
+                        gcmd, deadline - now,
+                        lambda now: chamber.get_temp(now)[0] >= chamber_target,
+                        "Chamber did not reach its target "
+                        "before warmup timed out")
+                stack.close()
+                self._settle_bed(gcmd, bed, bed_target, True)
+
+            if prepare is None:
+                finish()
+            else:
+                prepare(finish)
         return True
 
-    def _settle_bed(self, gcmd, bed, target, chamber_heated):
+    def _settle_bed(self, gcmd, bed, target, chamber_heated, prepare=None):
         bed.set_temp(target)
         if not target:
+            if prepare is not None:
+                def finish():
+                    self._wait(gcmd, 0., lambda now: True, "")
+                prepare(finish)
             return
         duration = self.hot_soak if target > self.threshold else self.soak
         if chamber_heated:
             duration = 0.
+        gcmd.respond_info("Waiting for the bed to settle at %g C." % target)
+        measured, _ = bed.get_temp(self.reactor.monotonic())
+        wait_phase = 'stabilizing_bed'
+        if measured > target + BED_PID_SETTLE_DELTA:
+            wait_phase = 'cooling_bed'
+        elif measured < target - BED_PID_SETTLE_DELTA:
+            wait_phase = 'heating_bed'
         stable_since = None
+        setpoint_changed = False
+        deadline = self.reactor.monotonic() + 1800. + duration
+        # Track settling during nozzle preparation without publishing a wait
+        # that would reappear every time a nested cleaning operation finishes.
+        current = Activity(wait_phase)
 
         def ready(now):
             nonlocal stable_since
             measured, setpoint = bed.get_temp(now)
             if setpoint != target:
                 raise gcmd.error("Bed setpoint changed during print warmup")
-            if abs(measured - target) > 2. or bed.check_busy(now):
+            if abs(measured - target) > BED_PID_SETTLE_DELTA:
+                phase = 'cooling_bed' if measured > target else 'heating_bed'
+                current.set(phase, message=temperature_message(phase, target))
                 stable_since = None
                 return False
             if stable_since is None:
+                # Use PID settling to start the soak. Once started, the
+                # temperature band allows normal fluctuations.
+                if bed.check_busy(now):
+                    current.set('stabilizing_bed')
+                    return False
                 stable_since = now
                 if duration:
-                    gcmd.respond_info("Soaking bed for %.0f seconds" % duration)
+                    current.set('soaking_bed', duration)
+                    gcmd.respond_info(current.status['message'])
             return now - stable_since >= duration
 
-        self._wait(gcmd, 1800. + duration, ready,
-                   "Bed did not settle at print temperature before timeout")
+        timer = None
+
+        def finish():
+            nonlocal current
+            if timer is not None:
+                self.reactor.update_timer(timer, self.reactor.NEVER)
+            if setpoint_changed:
+                raise gcmd.error("Bed setpoint changed during print warmup")
+            now = self.reactor.monotonic()
+            waiting = nullcontext(current)
+            if not ready(now):
+                if stable_since is not None and duration:
+                    current.set('soaking_bed', duration - (now - stable_since))
+                waiting = activity(self.printer, current.status['phase'],
+                                   current.status['message'])
+            with waiting as visible:
+                visible.status = current.status
+                current = visible
+                self._wait(gcmd, deadline - now, ready,
+                           "Bed did not settle at print temperature "
+                           "before timeout")
+
+        def sample(now):
+            nonlocal setpoint_changed
+            if self.cancelled or self.printer.is_shutdown():
+                return self.reactor.NEVER
+            if bed.get_temp(now)[1] != target:
+                setpoint_changed = True
+                return self.reactor.NEVER
+            # Keep sampling even after the soak completes until the nozzle
+            # is ready, so a temperature drop still resets the soak.
+            ready(now)
+            return now + .25
+
+        if prepare is None:
+            finish()
+            return
+        timer = self.reactor.register_timer(sample, self.reactor.NOW)
+        try:
+            prepare(finish)
+        finally:
+            self.reactor.unregister_timer(timer)
 
 
 def load_config(config):

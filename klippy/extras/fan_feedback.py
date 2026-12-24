@@ -28,6 +28,7 @@ DEFAULT_FAN_OBJECTS = (
 DEFAULT_SHUTDOWN_FANS = ("heater_fan chamber_heater_fan",)
 DEFAULT_PAUSE_FANS = ("heater_fan heatbreak_fan", "fan")
 DEFAULT_WARN_FANS = ()
+DEFAULT_TACH_FULL_SPEED_ONLY_FANS = ("heater_fan heatbreak_fan",)
 DEFAULT_CONFIRM_SECS = 20.0
 DEFAULT_REPEAT_WARN = 1800.0  # 30 minutes
 DEFAULT_POLL_INTERVAL = 1.0
@@ -74,8 +75,14 @@ class FanFeedback:
         self.warn_fans = set(
             _config_list(config, "warn_fans", DEFAULT_WARN_FANS)
         )
+        default_full_speed_only = tuple(
+            name for name in DEFAULT_TACH_FULL_SPEED_ONLY_FANS
+            if name in self.fan_objects)
+        self.tach_full_speed_only_fans = set(_config_list(
+            config, "tach_full_speed_only_fans", default_full_speed_only))
         unknown = (
             self.shutdown_fans | self.pause_fans | self.warn_fans
+            | self.tach_full_speed_only_fans
         ) - set(self.fan_objects)
         if unknown:
             raise config.error(
@@ -157,17 +164,16 @@ class FanFeedback:
 
     # -- Protection logic -----------------------------------------------------
 
-    def _fan_commanded_on(self, label):
-        """Whether the fan is commanded on or its command is unknown."""
+    def _fan_command_speed(self, label):
+        """Return the actual requested output, or None if unavailable."""
         try:
             eventtime = self.printer.get_reactor().monotonic()
             st = self._fans[label].get_status(eventtime)
             # heater_fan / fan_generic / temperature_fan expose 'speed'
             # output_pin exposes 'value'
-            value = float(st.get("speed", st.get("value", 0)))
-            return not math.isfinite(value) or value > 0
+            return float(st.get("speed", st.get("value", 0)))
         except Exception:
-            return True
+            return None
 
     def _is_printing(self):
         try:
@@ -195,7 +201,17 @@ class FanFeedback:
             if not (is_shutdown or is_pause or is_warn):
                 continue
 
-            if speed == 0 and self._fan_commanded_on(label):
+            commanded = self._fan_command_speed(label)
+            tach_unreliable = (
+                label in self.tach_full_speed_only_fans
+                and commanded is not None and math.isfinite(commanded)
+                and 0 < commanded < 1.0)
+            # Power PWM interrupts this fan's tach signal at partial duty.
+            # Resume normal confirmation when full power returns.
+            commanded_on = (commanded is None
+                            or not math.isfinite(commanded)
+                            or commanded > 0)
+            if speed == 0 and commanded_on and not tach_unreliable:
                 if self._stall_since[label] is None:
                     self._stall_since[label] = eventtime
                 self._stall_ticks[label] = max(

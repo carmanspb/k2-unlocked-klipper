@@ -36,6 +36,14 @@ move can start. Timeout, shutdown, cancellation or an asserted swap signal
 rejects arming. Release is checked after acquisition stops. Z stepper OIDs
 must belong to the swap-input MCU; ADC pins must belong to the pressure MCU.
 
+Nozzle-contact probing sets the K2 heatbreak fan to 60% and waits four seconds
+for it to slow before arming. The speed stays reduced for the probe session and
+is restored when the session ends or fails. The extruder motor fan remains at
+its normal speed. `probe_heatbreak_fan_limit` and
+`probe_heatbreak_fan_settle` in `[prtouch]` configure this behavior. The
+partial-power tachometer reading is unreliable; verify actual heatbreak fan
+rotation and cooling on each printer model.
+
 Upstream response subscriptions retain separate acknowledgment state for each
 source and OID. The wire protocol lacks a transaction ID, so delayed replies
 and controller-specific acknowledgment timing remain hardware qualification
@@ -45,33 +53,89 @@ travel distance; they do not turn arbitrary errors into retries.
 ## Direct operations
 
 `HOME_Z_PRECISE` performs bounded multi-sample contact homing in a managed
-homing session. It homes missing axes and cleans once by default. `CLEAN=0`
-lets a caller that already cleaned the nozzle avoid a second wipe. By default
+homing session. It homes missing axes and prepares the nozzle for contact by
+default. `CLEAN=0` lets a caller that already prepared it avoid another heat
+and cleaning cycle. By default
 it travels to configured `home_xy` and uses the
 profile's `z_offset`. `CURRENT_XY=1` instead stays at the current X/Y and sets
 nozzle contact to Z zero; it requires known XYZ. `PRINT_TEMP` optionally applies
 configured thermal-expansion compensation. The K2 `G28 Z` sequence still uses
 the probe for a single-contact home.
 
+`G28` requests that include Z turn off nozzle heating when the measured
+temperature or target exceeds `probe_max_temperature` (150 C by default).
+Bottom preparation, XY homing and the safe bed rise proceed during cooldown;
+the sequence waits before nozzle contact. It checks the measured temperature
+and target again at each Z contact. `HOME_FOR_PRINT` uses the same contact
+gate and always turns off nozzle heat at startup. XY-only homing leaves nozzle
+heating unchanged. Precise Z preparation still uses its configured touch
+temperature (140 C by default).
+
 The precision mode defaults to three accepted contacts. Shared `PREPARE_Z`
-clears the mesh, homes missing axes, cleans once, aligns the independent Z
-motors when present, and calls `HOME_Z_PRECISE CLEAN=0`. `START_PRINT` and
-the K2 Plus `Z_TILT_ADJUST` use this same path. K2 Plus uses monitored bottom
+clears the mesh, homes missing axes, and wipes the nozzle at the waste area
+at the configured touch temperature (140 C by default). It holds that
+temperature through the pause, Z motor alignment when present, and
+`HOME_Z_PRECISE CLEAN=0`. Standalone preparation restores the original nozzle
+target. Successful print preparation keeps the touch temperature through mesh
+preparation until `START_PRINT` requests the printing temperature. A failed
+preparation restores the original target. `CLEAN_TEMP` overrides the cleaning temperature
+for a standalone command or `PREPARE_Z`. A hotter override gets a final
+scraper pass after cooling back to the touch temperature. The wipe runs
+without extrusion and with either filament sensor state, since residue may
+remain on the tip.
+`START_PRINT` and the K2 Plus `Z_TILT_ADJUST` use this same path.
+Standalone `Z_TILT_ADJUST` starts heating the bed to its configured target
+(40 C by default) before homing. It waits for the bed after the nozzle wipe
+and before tilt probing. `START_PRINT` supplies its own bed temperature.
+K2 Plus uses monitored bottom
 alignment before its fast contact home; K2 Pro takes an initial contact to
 establish safe Z travel. Failure invalidates homing state and runs coordinated
 cleanup.
 
-`PRTOUCH_SCRUB` retains Jacob's contact-based scrub implementation. It requires
-an `[extended_zone_transform]` profile section, loaded during configuration.
-The companion helper routes service travel through the configured X corridor
-before crossing the standard Y boundary; unsafe targets and unsafe extruding
-crossings are rejected. The helper also retains Jacob's service-position,
-mesh/skew-aware travel and temporary cutter-envelope interfaces. Its contact
-thresholds, tab geometry and allowed deflection require physical qualification.
-It must not be invoked by an unqualified update or startup hook.
-
 The driver retains pressure diagnostics and packed-frame decoding. Runtime
 calibration, printer identity and measured values are not supplied by the port.
+
+## Rear cleaning pad
+
+The Plus and Pro profiles enable `auto_scrub` in `[prtouch]`.
+Set `scrub_pad_side` to the pad's actual location as viewed from the
+front of the printer. The default is `right`. For a pad on the left,
+use this local override:
+
+```ini
+[prtouch]
+scrub_pad_side: left
+```
+
+Set `auto_scrub: False` when using a plate without a rear cleaning pad.
+`PRTOUCH_SCRUB` runs an explicit wipe on the configured pad.
+
+Print startup, standalone Z tilt, standalone Cartographer scan preparation
+and precise homing with cleaning enabled each run one automatic wipe when
+`auto_scrub` is enabled. The driver cleans at the chute, finishes any requested
+bed warmup, then scratches the pad before tilt probing or precise homing.
+It travels directly from the waste area to the pad, then routes to `home_xy`
+or the saved XY for `CURRENT_XY=1`. It does not return to the probe position
+before scratching. Ordinary G28, `HOME_Z_PRECISE CLEAN=0` and scans that
+already have a prepared reference skip this automatic wipe. Manual
+`PRTOUCH_SCRUB` retains its return to the starting XY position.
+
+The right pad uses the configured `scrub_x_start`, `scrub_x_end` and
+the midpoint of `scrub_y_min` and `scrub_y_max`. The left pad uses the
+same strip mirrored in X about `home_xy`. The toolhead taps once at the
+center of the strip. At that XY it moves directly to the contact height
+minus `scrub_depth` (0.05 mm by default), then scrubs back and forth three
+times at `scrub_speed` (100 mm/s by default). Each stroke spans up to 30 mm,
+15 mm on either side of the tap point. The pad and service corridor can
+shorten the stroke. The toolhead lifts to
+the configured clearance or its entry height, whichever is higher, and
+finishes lifting before it travels back across the bed. Existing
+`scrub_no_tab_depth` values supply the default when `scrub_depth` is omitted.
+
+`test/k2/test_prtouch_pad.py` covers either side on both models, the
+single-tap wipe, exit lift, disabled scrubbing and the route and contact guards
+with simulated hardware. Set `K2_CONFIG_DIR` to the installed model
+profile directory to run those checks against Config defaults.
 
 ## Validation
 
@@ -85,11 +149,9 @@ pressure thresholds, both start acknowledgments, endstop termination, release,
 loss of either controller, cancellation during arming, repeatability, thermal
 compensation and scrub behavior. Check the exact profile's existing primary
 probe and mixed workflow after enabling the secondary driver.
-No live contact probing, cleaning, deployment or flashing was performed.
-
 ## Cartographer reference command
 
-Cartographer commissioning calls `HOME_Z_PRECISE CURRENT_XY=1 CLEAN=0` after
+Cartographer commissioning calls `HOME_Z_PRECISE CURRENT_XY=1 CLEAN=1` after
 its own `G28` and move to the reference point. This uses the same bounded
 sampling and managed cancellation as center homing, without travel to `home_xy`.
 `PRTOUCH_HOME` and `PRTOUCH_HOME_Z` were removed; migrate callers to

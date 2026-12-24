@@ -10,7 +10,7 @@ from unittest import mock
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'klippy'))
-from extras import z_align, probe
+from extras import z_align, probe, z_tilt
 from configfile import ConfigWrapper
 from pins import PrinterPins
 from test_motor_control import Printer, Reactor
@@ -24,6 +24,7 @@ class ZAlignTests(unittest.TestCase):
         align.reactor = Reactor()
         align.gcode = mock.Mock()
         align._toolhead = None
+        align._z_tilt = None
         align._ensure_ready = mock.Mock()
         align._homing_session_aborted = lambda: False
         align._step_distance = .01
@@ -191,7 +192,17 @@ class ZConfigTests(unittest.TestCase):
             align._handle_connect()
             subscription.unregister.assert_called_once()
             self.assertEqual(align._read_toggles_per_step(), 2)
-            self.assertEqual(align._tilt_bias, 0.0)
+            self.assertIsNone(align._tilt_bias)
+
+    def test_first_learned_zero_bias_is_saved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            align, printer = self.build(directory)
+            configfile = printer.objects['configfile'] = mock.Mock()
+            configfile.get_status.return_value = {
+                'save_config_pending_items': {}}
+            align._save_tilt_bias(0.)
+            configfile.set.assert_called_once_with(
+                'z_align', 'tilt_bias', '0.000000')
 
     def test_learned_bias_saves_only_when_changed_without_restart(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -332,6 +343,36 @@ class ZRiseTests(unittest.TestCase):
         align._tilt_bias = 0.
         align._z_tilt = None
 
+    def test_reuse_bottom_until_z_motor_release(self):
+        align = self.align
+        align._last_retry_delta_steps = 0
+        align._last_retry_delta_mm = 0.
+        align.printer.objects['homing'] = mock.Mock()
+        align.printer.objects['motor_control'].is_ready = True
+        align._enable_z_align_steppers = mock.Mock(return_value=12.)
+        align._timer = object()
+        self.assertFalse(align.start_prepare())
+        self.assertEqual(align.wait_prepare_complete()['prepared_zmax'], 350.)
+        align._enable_z_align_steppers.assert_not_called()
+        align._z_enable_changed(0., False)
+        self.assertTrue(align.start_prepare())
+        align._enable_z_align_steppers.assert_called_once_with()
+
+    def test_bottom_alignment_invalidates_previously_verified_tilt(self):
+        align = self.align
+        align._state = 'idle'
+        align._z_tilt = mock.Mock()
+        align._timer = object()
+        align._enable_z_align_steppers = mock.Mock(return_value=12.)
+        align.printer.objects['homing'] = mock.Mock(
+            has_active_homing_session=mock.Mock(return_value=True))
+        align.printer.objects['motor_control'].is_ready = True
+
+        self.assertTrue(align.start_prepare())
+
+        align._z_tilt.z_status.reset.assert_called_once_with()
+        self.assertEqual(align._state, 'mcu_start')
+
     def test_monitored_rise_restores_limits(self):
         move = mock.Mock(triggered_endstops=())
         with mock.patch('extras.homing.HomingMove', return_value=move):
@@ -344,6 +385,24 @@ class ZRiseTests(unittest.TestCase):
         ])
         kin = self.align._toolhead.get_kinematics()
         self.assertEqual((kin.max_z_velocity, kin.max_z_accel), (20., 50.))
+
+    def test_monitored_rise_makes_saved_bias_available_for_prints(self):
+        align = self.align
+        del align._apply_tilt_bias
+        status = z_tilt.ZAdjustStatus(align.printer)
+        align._z_tilt = mock.Mock(z_status=status)
+        align.settle_drop_speed = 10.
+        move = mock.Mock(triggered_endstops=())
+        for bias in (None, 0., .125):
+            with self.subTest(bias=bias):
+                align._state = 'prepared'
+                status.reset()
+                align._tilt_bias = bias
+                with mock.patch('extras.homing.HomingMove', return_value=move):
+                    self.assertTrue(align.perform_blocking_rise())
+                self.assertEqual(status.applied, bias is not None)
+        align._z_tilt.z_helper.adjust_steppers.assert_called_once_with(
+            [0., .125], 10.)
 
     def test_monitored_rise_blows_side_fan_and_slows_near_bed(self):
         align = self.align
@@ -364,6 +423,44 @@ class ZRiseTests(unittest.TestCase):
         ])
         self.assertEqual(side.fan.set_speed_from_command.call_args_list,
                          [mock.call(1.), mock.call(.7)])
+
+    def test_center_at_blow_height_keeps_remaining_moves_vertical(self):
+        align = self.align
+        align.blow_bed = False
+        align.blow_bed_start_z = 65.
+        move = mock.Mock(triggered_endstops=())
+
+        def center():
+            self.assertEqual(move.homing_move.call_count, 1)
+            self.assertEqual(move.homing_move.call_args.args[0][2], 65.)
+            align._toolhead.get_position.return_value = [175., 175., 65., 0.]
+
+        with mock.patch('extras.homing.HomingMove', return_value=move):
+            align.perform_blocking_rise(travel_at=(65., center))
+        targets = [c.args[0][:3] for c in move.homing_move.call_args_list]
+        self.assertEqual(targets,
+                         [[100., 100., 65.], [175., 175., 25.],
+                          [175., 175., 10.]])
+
+    def test_travel_failure_stops_rise_and_restores_fan(self):
+        align = self.align
+        align.blow_bed = True
+        side = align.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
+        side.fan.max_power = 1.
+        side.fan.get_status.return_value = {'speed': .2}
+        move = mock.Mock(triggered_endstops=())
+
+        def blocked():
+            side.fan.set_speed_from_command.assert_called_once_with(1.)
+            raise RuntimeError("travel blocked")
+
+        with mock.patch('extras.homing.HomingMove', return_value=move):
+            with self.assertRaisesRegex(RuntimeError, 'travel blocked'):
+                align.perform_blocking_rise(travel_at=(60., blocked))
+        move.homing_move.assert_called_once()
+        side.fan.set_speed_from_command.assert_called_with(.2)
+        kin = align._toolhead.get_kinematics()
+        kin.clear_homing_state.assert_called_with('z')
 
     def test_side_fan_is_restored_when_rise_aborts(self):
         align = self.align

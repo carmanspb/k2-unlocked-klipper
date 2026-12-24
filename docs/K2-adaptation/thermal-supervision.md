@@ -19,6 +19,19 @@ Recovery or a commanded-off fan clears that interval. Missing telemetry during
 operation does not disable monitoring. Every monitored fan must supply a native
 `tachometer_pin`; missing fan objects or absent tachometer support fail startup.
 
+The K2 heatbreak fan's PA12 tachometer reports zero while its supply is driven
+at partial PWM, even though the fan continues spinning. For fans listed in
+`tach_full_speed_only_fans` (the heatbreak fan by default), zero RPM at a
+commanded speed between zero and full power does not start a stall interval.
+Normal stall confirmation resumes at full power. This means tach feedback
+cannot confirm heatbreak fan rotation during the brief PRTouch slowdown.
+
+The two toolhead outputs remain separate automatic fans. For a manual check,
+`SET_AUTOMATIC_FAN_SPEED FAN=heatbreak_fan SPEED=0.6` changes only the heatbreak
+fan's running speed; use `FAN=extruder_motor_fan` for the other output.
+`SET_AUTOMATIC_FAN_SPEED FAN=heatbreak_fan RESET=1` restores its configured
+speed. Heater and motor activation still determine when each fan runs.
+
 Pause-policy faults pause an active print and warn otherwise. Warning repeats
 are bounded by `repeat_warn_seconds`. Fan object names, displayed names and
 policy lists must match the companion printer profile. Policy lists cannot

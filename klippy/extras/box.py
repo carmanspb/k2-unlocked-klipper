@@ -33,8 +33,8 @@ from extras.box_change import (
     UNLOAD_ESTIMATE_RATE,
     BoxChangeEngine,
 )
-from extras.box_gcode import read_metadata
-from extras.box_api import CFSAPI
+from extras.box_gcode import STOCK_CFS_ERROR, read_metadata
+from extras.box_api import APIError, CFSAPI
 from extras.filament_catalog import FilamentCatalog
 from extras.motion_limits import saved_motion, set_service_motion
 
@@ -150,7 +150,7 @@ CRC_FAULT_COUNT = 3
 CRC_FAULT_WINDOW = 60.0
 
 CLEAN_LIMIT_VELOCITY = 800
-CLEAN_LIMIT_ACCEL = 10000
+CLEAN_LIMIT_ACCEL = 5000
 CLEAN_MINIMUM_CRUISE_RATIO = 0.5
 CLEAN_LIMIT_SCV = 5
 CLEAN_SERPENTINE_Y_STEP = 2.0
@@ -284,6 +284,8 @@ class BoxSnapshot:
     filament_sensor_error: object = None
     path_box: object = None
     encoder_mm: object = None
+    encoder_request_time: object = None
+    encoder_reply_time: object = None
     buffer_status: object = None
     buffer_state: object = None
     # Legacy top-level status: the feeding box, else the lowest responding.
@@ -326,6 +328,7 @@ class BoxStore:
                 },
                 "slots": {},
                 "rfid_mappings": {},
+                "rfid_percentages": {},
                 "runtime": {},
                 "addresses": {},
             }
@@ -342,6 +345,7 @@ class BoxStore:
                 "materials",
                 "slots",
                 "rfid_mappings",
+                "rfid_percentages",
                 "runtime",
                 "addresses",
             )
@@ -455,6 +459,8 @@ class BoxStore:
                 .strip("\x00")
                 .strip()
             ),
+            **({"rfid_identified": True}
+               if value.get("rfid_identified") is True else {}),
         }
 
     def set_profile(self, key, profile):
@@ -472,6 +478,8 @@ class BoxStore:
         )
         if reserve:
             clean["rfid_reserve"] = reserve
+        if profile.get("rfid_identified") is True:
+            clean["rfid_identified"] = True
         # Stage all changes so failed persistence leaves readers unchanged.
         slots = {
             key: dict(value) if isinstance(value, dict) else value
@@ -548,6 +556,26 @@ class BoxStore:
         if changed:
             self.save()
 
+    def rfid_percentage(self, key):
+        value = self.data["rfid_percentages"].get(key)
+        return value if type(value) is int and 0 <= value <= 100 else None
+
+    def set_rfid_percentage(self, key, value):
+        previous = self.data["rfid_percentages"]
+        if previous.get(key) == value:
+            return
+        updated = dict(previous)
+        if value is None:
+            updated.pop(key, None)
+        else:
+            updated[key] = value
+        self.data["rfid_percentages"] = updated
+        try:
+            self.save()
+        except OSError:
+            self.data["rfid_percentages"] = previous
+            raise
+
     def rfid_mapping(self, code):
         normalized = self.catalog.normalize_code(code)
         value = self.data["rfid_mappings"].get(normalized)
@@ -586,7 +614,6 @@ class BoxStore:
 
 
 class Box:
-    CONSOLE_PREFIX = "[BOX]: "
 
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -633,10 +660,21 @@ class Box:
                 "wastebin_approach_x must be greater than wastebin_pos_x and "
                 "wastebin_approach_y less than wastebin_pos_y"
             )
-        # The pad's back edge is the wastebin row the scraper passes run on.
+        # The serpentine pad wipe ends on the wastebin row. A brush row
+        # selects the Creality Print circular wipe with separate chute passes.
         self.clean_pad_left_x = config.getfloat("clean_pad_left_x", 154.0)
         self.clean_pad_right_x = config.getfloat("clean_pad_right_x", 166.0)
         self.clean_pad_front_y = config.getfloat("clean_pad_front_y", 367.0)
+        self.clean_brush_y = config.getfloat(
+            "clean_brush_y", None, below=self.wastebin_y
+        )
+        self.clean_chute_right_x = config.getfloat(
+            "clean_chute_right_x", self.clean_pad_left_x, above=self.wastebin_x
+        )
+        self.clean_chute_left_x = config.getfloat(
+            "clean_chute_left_x", self.wastebin_x,
+            minval=self.wastebin_x, below=self.clean_chute_right_x,
+        )
         self.service_park_lift = config.getfloat(
             "service_park_lift", 5., above=0.)
         self.service_park_z_speed = config.getfloat(
@@ -647,6 +685,8 @@ class Box:
             "pause_retract_length", 2., minval=0., maxval=5.)
         self.pause_retract_speed = config.getfloat(
             "pause_retract_speed", 360., above=0.)
+        self.pause_resume_prime_length = config.getfloat(
+            "pause_resume_prime_length", 2.5, minval=0., maxval=5.)
         self.pause_standby_temperature = config.getfloat(
             "pause_standby_temperature", 140., minval=0.)
         self.intermediate_release_dwell_ms = config.getint(
@@ -699,7 +739,7 @@ class Box:
         self.pre_cut_cal_x = config.getfloat("pre_cut_cal_pos_x", -5.0)
         self.cut_check_max_x = config.getfloat("check_cut_pos_x_max", -5.5)
         self.cut_check_min_x = config.getfloat("check_cut_pos_x_min", -9.5)
-        self.clog_detection = config.getboolean("clog_detection", True)
+        self.clog_detection = config.getboolean("clog_detection", False)
         # Below one refill chunk, normal buffer draw would read as a clog.
         self.clog_extruder_length = config.getfloat(
             "clog_extruder_length", 80.0, minval=30.0
@@ -751,6 +791,8 @@ class Box:
         self.unknown_rfid = {}
         self.rfid_presence = {}
         self.rfid_pending = set()
+        self.rfid_busy = set()
+        self.rfid_forced = ()
         self.rfid_snapshot = {}
         self.rfid_seen_invalid = set()
         self.box_replies = None  # until the first poll; then address -> reply
@@ -793,6 +835,14 @@ class Box:
         self.finish_unload_job = None
         self.finish_unload_ready = False
         self._register_commands()
+        self.has_stock_cfs_macro = any(
+            section.get_name().upper() == "GCODE_MACRO M8200"
+            for section in config.get_prefix_sections("gcode_macro "))
+        if not self.has_stock_cfs_macro:
+            self.gcode.register_command(
+                "M8200", self.cmd_unsupported_stock_cfs,
+                desc="Report unsupported stock Creality CFS choreography",
+            )
         self.printer.register_event_handler(
             "serial_485:ready", self._serial_ready
         )
@@ -998,7 +1048,7 @@ class Box:
                 raise
             except Exception as exc:
                 raise gcmd.error(
-                    "[BOX]: " + box_protocol.format_failed(name, exc)
+                    "[CFS]: " + box_protocol.format_failed(name, exc)
                 )
 
         return guarded
@@ -1121,6 +1171,14 @@ class Box:
         if original_handler is not None:
 
             def handler(eventtime):
+                # Toolhead inspection still updates the sensor, but only a
+                # running job needs an automatic runout action. Resume checks
+                # the filament path after a pause; idle_timeout also reports
+                # Printing during service motion after cancellation.
+                if (not self.change_engine._is_print_active()
+                        or self.change_engine._is_print_paused()):
+                    self.cancel_runout_defer()
+                    return
                 if self._sensor_runout_taken:
                     return
                 if (self.runout_defer_active
@@ -1166,11 +1224,15 @@ class Box:
             armed = (
                 sd is not None
                 and sd.is_active()
+                # External runout belongs to the switch's immediate pause.
+                # It must never schedule another swap at the next infill.
+                and bool(self.drivers)
+                and self.last_loaded_slot != self.external_slot
                 and self.filament_sensor_enabled()
             )
             self._sensor_runout_taken = False
+            self.runout_defer_active = armed
             if armed:
-                self.runout_defer_active = True
                 if self.runout_defer_distance > 0.:
                     try:
                         self._deferred_runout_origin = (
@@ -1286,6 +1348,8 @@ class Box:
         self.spoolman_generation += 1
         self.spoolman_tokens.clear()
         self.serial = None
+        self.rfid_busy.clear()
+        self.rfid_forced = ()
         # Nothing is polled after this; report no data rather than the last.
         self.drivers_ready = False
         self.snapshot = BoxSnapshot(loaded_slot=None)
@@ -1296,6 +1360,28 @@ class Box:
         self.path_conflict = None
         self.conflict_paused = None
         self.reactor.update_timer(self.poll_timer, self.reactor.NEVER)
+        self.printer.send_event("box:telemetry_disconnected")
+
+    def get_activity(self):
+        operation = self.change_engine.running_operation()
+        if operation is None:
+            return None
+        if operation.active is None:
+            return {'runout': 'changing_filament',
+                    'change': 'changing_filament',
+                    'resume': 'resuming_print',
+                    'unload': 'unloading_filament'}.get(
+                        operation.kind, 'loading_filament')
+        step = operation.steps[operation.active]['name']
+        if step in ('heat', 'temperature') and operation.kind == 'resume':
+            return 'reheating_to_resume'
+        return {
+            'heat': 'heating_nozzle', 'temperature': 'waiting_for_nozzle',
+            'cut': 'cutting_filament', 'unload': 'unloading_filament',
+            'pull': 'pulling_filament', 'insert': 'inserting_filament',
+            'load': 'loading_filament', 'purge': 'purging_filament',
+            'return': 'returning_to_print',
+        }.get(step, 'changing_filament')
 
     def get_status(self, eventtime):
         """printer.box status; documented in docs/K2-adaptation/cfs.md.
@@ -1305,15 +1391,49 @@ class Box:
         """
         try:
             status = self._status(eventtime)
+            inventory = (self._slicer_inventory(status)
+                         if status["data_ready"] else {})
         except Exception as exc:
             # Served several times a second: log once until it recovers.
             self._log_contained("status", exc, repeat=False)
             if self.last_status is not None:
-                return dict(self.last_status, data_ready=False)
+                return dict(self.last_status, data_ready=False,
+                            slots=[dict(slot, rfid_reading=False)
+                                   for slot in self.last_status["slots"]],
+                            print_locked_slots=None)
             return self._empty_status()
         self._clear_contained("status")
         self.last_status = status
-        return status
+        return {**status, **inventory}
+
+    @staticmethod
+    def _slicer_inventory(status):
+        # Orca's generic Moonraker agent reads the stock K2 projection.
+        # Native clients still receive the full boxes and slots above.
+        slots = {slot["index"]: slot for slot in status["slots"]}
+        inventory = {}
+        materials = {}
+        for unit in status["boxes"]:
+            address = unit["address"]
+            if not unit["online"] or not 1 <= address <= 4:
+                continue
+            types, colors = [], []
+            for local, index in enumerate(unit["slots"]):
+                slot = slots[index]
+                material = slot["material"] if slot["present"] else ""
+                color = slot["color"].lstrip("#")[-6:] if material else ""
+                types.append(material)
+                colors.append(color)
+                if material:
+                    group = materials.setdefault(
+                        material, [material, color, [], material])
+                    group[2].append("T%d%s" % (address, "ABCD"[local]))
+            inventory["T%d" % address] = {
+                "state": "connect", "material_type": types,
+                "color_value": colors,
+            }
+        inventory["same_material"] = list(materials.values())
+        return inventory
 
     def _empty_status(self):
         """Every field clients read unconditionally, nothing to show.
@@ -1331,6 +1451,7 @@ class Box:
                 "active_tool": None,
                 "active_slot": None,
             },
+            "print_locked_slots": None,
             "data_ready": False,
             "temp_c": None,
             "humidity_pct": None,
@@ -1381,6 +1502,7 @@ class Box:
             "print_mapping_version": 1,
             "print_info": self.print_info,
             "print_mapping": self.change_engine.mapping_status(),
+            "print_locked_slots": self._print_locked_slots(),
             "data_ready": snap.data_ready,
             # Legacy, see docs/K2-adaptation/cfs.md: per-box data is in boxes.
             "temp_c": snap.temp_c,
@@ -1411,7 +1533,8 @@ class Box:
 
     def _boxes_status(self):
         """Per-CFS readings from the last poll, keyed by RS-485 address."""
-        if self.box_replies is None:
+        if (self.box_replies is None
+                and not (self.rfid_forced or self.rfid_busy)):
             return []
         boxes = []
         for address in sorted(self.drivers):
@@ -1498,8 +1621,18 @@ class Box:
             "brand": profile["brand"],
             "name": profile["name"],
             "spoolman_id": profile["spoolman_id"],
+            "rfid_reading": not external and (
+                slot in self.rfid_forced or (
+                    slot in self.rfid_busy
+                    and self._box_online(self._address_slot(slot)[0])
+                )
+            ),
             "rfid_percent": None if external else self.rfid_percent.get(slot),
             "rfid_reserve": profile["rfid_reserve"],
+            "rfid_identified": (
+                profile.get("rfid_identified", False) if external
+                else self.rfid_percent.get(slot) is not None
+            ),
             "external": external,
             "target_temp": self.slot_target_temp(slot, profile),
         }
@@ -1901,10 +2034,10 @@ class Box:
             self.change_engine._is_print_active()
             or self.change_engine._is_print_paused()
         ):
-            raise gcmd.error("[BOX]: Finish or cancel the current print first")
+            raise gcmd.error("[CFS]: Finish or cancel the current print first")
         if self.operation_depth:
             raise gcmd.error(
-                "[BOX]: Wait for the current Box operation to finish"
+                "[CFS]: Wait for the CFS to finish its current operation."
             )
         return self.printer.lookup_object("virtual_sdcard")
 
@@ -1922,7 +2055,7 @@ class Box:
             or not filename.lower().endswith((".gcode", ".gco", ".g"))
         ):
             raise gcmd.error(
-                "[BOX]: Select a text G-code file inside Virtual SD"
+                "[CFS]: Select a text G-code file inside Virtual SD"
             )
         return filename, path
 
@@ -1931,7 +2064,9 @@ class Box:
         try:
             metadata = read_metadata(path)
         except OSError as exc:
-            raise gcmd.error("[BOX]: Unable to inspect print: %s" % exc)
+            raise gcmd.error("[CFS]: Unable to inspect print: %s" % exc)
+        if metadata["stock_cfs_commands"] and not self.has_stock_cfs_macro:
+            raise gcmd.error(STOCK_CFS_ERROR)
         self.print_info = {"filename": filename, "tools": metadata["tools"]}
         return self.print_info
 
@@ -1951,42 +2086,42 @@ class Box:
                 mapping[tool] = slot
         except ValueError:
             raise gcmd.error(
-                "[BOX]: MAP must contain unique tool:slot pairs, e.g. 2:0,3:1"
+                "[CFS]: MAP must contain unique tool:slot pairs, e.g. 2:0,3:1"
             )
         return mapping
 
     def _used_tools(self, error, tools):
         if not tools:
             raise error(
-                "[BOX]: No filament usage metadata; start this file normally"
+                "[CFS]: No filament usage metadata; start this file normally"
             )
         return {item["tool"] for item in tools}
 
     def _check_map_tools(self, error, used, mapping):
         if set(mapping) != used:
             raise error(
-                "[BOX]: Map every tool used by this file: %s"
+                "[CFS]: Map every tool used by this file: %s"
                 % ", ".join("T%d" % tool for tool in sorted(used))
             )
 
     def _check_print_targets(self, error, mapping):
         if not self.drivers_ready:
-            raise error("[BOX]: Filament slots are not ready")
+            raise error("[CFS]: Filament slots are not ready")
         try:
             live = self.read_live_state()
         except Exception as exc:
-            raise error("[BOX]: Unable to read CFS state: %s" % exc)
+            raise error("[CFS]: Unable to read CFS state: %s" % exc)
         for slot in mapping.values():
             if not self.is_valid_slot(slot) or (
                 self.is_physical_slot(slot)
                 and not self._box_online(self._address_slot(slot)[0])
             ):
-                raise error("[BOX]: %s is offline" % self.slot_label(slot))
+                raise error("[CFS]: %s is offline" % self.slot_label(slot))
             if self.is_physical_slot(slot) and not live.slot_mask & (
                 1 << slot
             ):
                 raise error(
-                    "[BOX]: %s has no filament" % self.slot_label(slot)
+                    "[CFS]: %s has no filament" % self.slot_label(slot)
                 )
 
     def cmd_print_start(self, gcmd):
@@ -1994,6 +2129,7 @@ class Box:
         # merged.
         self.discard_next_print_map("cleared by BOX_PRINT_START")
         sd = self._print_idle(gcmd)
+        calibrate = sd.requested_calibration(gcmd)
         info = self._inspect_print(gcmd, sd)
         used = self._used_tools(gcmd.error, info["tools"])
         mapping = self._parse_print_map(gcmd)
@@ -2002,12 +2138,14 @@ class Box:
         try:
             self._register_tools(used)
         except Exception as exc:
-            raise gcmd.error("[BOX]: Unable to register print tools: %s" % exc)
+            raise gcmd.error("[CFS]: Unable to register print tools: %s" % exc)
         # Load/reset events clear the old map. Install the new job's map only
         # after those events and before Virtual SD schedules its first command.
         sd._reset_file()
         try:
-            sd._load_file(gcmd, info["filename"], check_subdirs=True)
+            sd._load_file(
+                gcmd, info["filename"], check_subdirs=True, calibrate=calibrate
+            )
             self._install_print_map(mapping, info["filename"])
             sd.do_resume()
         except Exception as exc:
@@ -2016,7 +2154,7 @@ class Box:
                 raise
             # Any other exception from a G-code handler shuts Klipper down.
             raise gcmd.error(
-                "[BOX]: Unable to start %s: %s" % (info["filename"], exc)
+                "[CFS]: Unable to start %s: %s" % (info["filename"], exc)
             )
 
     def cmd_print_map(self, gcmd):
@@ -2096,9 +2234,18 @@ class Box:
             if isinstance(exc, error):
                 raise
             # Any other exception from a G-code handler shuts Klipper down.
-            raise error("[BOX]: Unable to start %s: %s" % (filename, exc))
+            raise error("[CFS]: Unable to start %s: %s" % (filename, exc))
+
+    def _require_manual_filament_operation(self, gcmd):
+        try:
+            self.api.require_manual_operation()
+            if self.api.active is not None:
+                raise APIError("busy", "A CFS request is already in progress")
+        except APIError as exc:
+            raise gcmd.error("[CFS]: " + str(exc))
 
     def cmd_select_slot(self, gcmd):
+        self._require_manual_filament_operation(gcmd)
         purge = gcmd.get_float("PURGE", None, minval=0.0)
         if purge is not None and not math.isfinite(purge):
             raise gcmd.error("Purge length must be finite")
@@ -2110,6 +2257,7 @@ class Box:
         )
 
     def cmd_load(self, gcmd):
+        self._require_manual_filament_operation(gcmd)
         slot = gcmd.get_int(
             "SLOT", 0, minval=0, maxval=MAX_ADDRESSES * SLOTS_PER_BOX - 1
         )
@@ -2117,7 +2265,7 @@ class Box:
             already_loaded = self.physical_load(slot)
         except Exception as exc:
             raise gcmd.error(
-                "[BOX]: "
+                "[CFS]: "
                 + box_protocol.format_failed(
                     "%s load" % self.slot_label(slot), exc
                 )
@@ -2133,8 +2281,9 @@ class Box:
         self.activate_spool(slot)
 
     def cmd_unload(self, gcmd):
+        self._require_manual_filament_operation(gcmd)
         if "SLOT" in gcmd.get_command_parameters():
-            raise gcmd.error("[BOX]: BOX_UNLOAD no longer accepts SLOT")
+            raise gcmd.error("[CFS]: BOX_UNLOAD no longer accepts SLOT")
         manual = bool(gcmd.get_int("MANUAL", 0, minval=0, maxval=1))
         cfs_only = bool(gcmd.get_int("CFS_ONLY", 0, minval=0, maxval=1))
         self.change_engine.unload(gcmd, manual=manual, cfs_only=cfs_only)
@@ -2173,7 +2322,7 @@ class Box:
                     )
                 else:
                     if not self.drivers:
-                        raise BoxError("No CFS box is online")
+                        raise BoxError("No CFS unit is online")
                     address = min(self.drivers)
                     driver = self.drivers[address]
                 self._set_tracking(
@@ -2185,9 +2334,11 @@ class Box:
                 )
         except Exception as exc:
             raise gcmd.error(
-                "[BOX]: " + box_protocol.format_failed("Buffer retract", exc)
+                "[CFS]: " + box_protocol.format_failed("Buffer retract", exc)
             )
-        self._info(gcmd, "Box %d buffer retract complete" % address)
+        self._info(
+            gcmd, "CFS unit %d finished retracting filament into the buffer."
+            % address)
 
     def cmd_cfs_select_tool(self, gcmd):
         tool = gcmd.get_int("TOOL", minval=0, maxval=255)
@@ -2195,6 +2346,9 @@ class Box:
         if volume is not None and not math.isfinite(volume):
             raise gcmd.error("Chute flush volume must be finite")
         self.change_engine.select_tool(gcmd, tool, chute_flush_volume=volume)
+
+    def cmd_unsupported_stock_cfs(self, gcmd):
+        raise gcmd.error(STOCK_CFS_ERROR)
 
     def cmd_cfs_purge_at_chute(self, gcmd):
         length = gcmd.get_float(
@@ -2281,37 +2435,121 @@ class Box:
         try:
             self.cut_filament(force=bool(gcmd.get_int("FORCE", 0)))
         except Exception as exc:
-            raise gcmd.error("[BOX]: BOX_CUT failed: %s" % exc)
+            raise gcmd.error("[CFS]: BOX_CUT failed: %s" % exc)
 
     def cmd_nozzle_clean(self, gcmd):
         # RETURN=1 ends at the exact toolhead position the clean started
         # from, as a probe's nozzle_scrubber_gcode must.
         come_back = gcmd.get_int("RETURN", 0, minval=0, maxval=1)
+        scrub_pad = bool(gcmd.get_int("SCRUB", 1, minval=0, maxval=1))
         toolhead = self.printer.lookup_object("toolhead")
-        start = toolhead.get_position()[:3]
-        self.nozzle_clean()
+        start = self._prepare_nozzle_clean(gcmd, come_back)
+        self.nozzle_clean(scrub_pad=scrub_pad)
         if come_back:
-            self._zone().manual_move(start, self.travel_velocity / 60.0)
+            # Cross the plate at clearance height, then restore contact Z.
+            self._zone().manual_move(start[:2] + [None],
+                                     self.travel_velocity / 60.0)
             toolhead.wait_moves()
+            self._zone().manual_move([None, None, start[2]],
+                                     self.service_park_z_speed / 60.0)
+            toolhead.wait_moves()
+
+    def _prepare_nozzle_clean(self, gcmd, come_back):
+        toolhead = self.printer.lookup_object("toolhead")
+        toolhead.wait_moves()
+        now = self.reactor.monotonic()
+        status = toolhead.get_status(now)
+        homed = status["homed_axes"]
+        start = list(toolhead.get_position()[:3])
+        if "x" not in homed or "y" not in homed:
+            raise gcmd.error("Home XYZ before cleaning the nozzle")
+        if "z" not in homed:
+            homing = self.printer.lookup_object("homing")
+            align = self.printer.lookup_object("z_align", None)
+            # G28 cleans with the bed at its confirmed bottom switches.
+            if (come_back or align is None
+                    or not homing.has_active_homing_session()
+                    or homing.is_homing_session_aborted()
+                    or align.get_status(now)["state"] != "prepared"):
+                raise gcmd.error("Home XYZ before cleaning the nozzle")
+            return start
+        # A caller already parked at the chute needs no further plate crossing.
+        if (abs(start[0] - self.wastebin_x) < 1.e-6
+                and abs(start[1] - self.wastebin_y) < 1.e-6):
+            return start
+        target = start[2] + self.service_park_lift
+        if not math.isfinite(target) or target > status["axis_maximum"][2]:
+            raise gcmd.error("Insufficient Z clearance to clean the nozzle")
+        toolhead.manual_move([None, None, target],
+                             self.service_park_z_speed / 60.0)
+        toolhead.wait_moves()
+        return start
 
     def cmd_wastebin(self, gcmd):
         self.move_to_wastebin()
-        self._info(gcmd, "Moved to wastebin")
+
+    def _print_locked_slots(self):
+        engine = self.change_engine
+        if not engine._is_print_active():
+            return []
+        if engine.mapping_filename is None:
+            # Tool commands can still select physical slots by index.
+            return None
+        slots = set(engine.tool_map.values())
+        slots.update((engine.active_slot, self.snapshot.loaded_slot,
+                      self.path_owner))
+        if engine.pending is not None and engine.pending.print_context:
+            slots.update((engine.pending.source, engine.pending.target))
+        if engine.resume_recovery is not None:
+            slots.add(engine.resume_recovery.target)
+        return sorted(slot for slot in slots if slot is not None and slot >= 0)
+
+    def slot_print_edit_blocker(self, slot):
+        locked = self._print_locked_slots()
+        if locked is None:
+            return "The current print has no confirmed slot assignments"
+        if slot in locked:
+            return "This slot is assigned to the current print"
+        return None
+
+    def _check_slot_edit(self, gcmd, slot):
+        if not gcmd.get_int("GUARD_PRINT", 0, minval=0, maxval=1):
+            return
+        blocker = self.slot_print_edit_blocker(slot)
+        if blocker:
+            raise gcmd.error("[CFS]: " + blocker)
+        if self.operation_depth or self.change_engine.running_operation():
+            raise gcmd.error("[CFS]: Wait for the filament operation to finish")
+
+    def save_manual_profile(self, slot, profile):
+        previous = self.profile(slot)
+        external_changed = slot == self.external_slot and any(
+            profile[field] != previous[field]
+            for field in ("material", "color", "brand", "name", "spoolman_id")
+        )
+        if external_changed:
+            profile.pop("rfid_identified", None)
+            profile.pop("rfid_reserve", None)
+        self.set_profile(slot, profile)
+        self._invalidate_spoolman(slot)
+        if external_changed:
+            self.unknown_rfid.pop(EXTERNAL_PROFILE_KEY, None)
 
     def cmd_slot_set(self, gcmd):
         slot = gcmd.get_int(
             "SLOT", None, minval=0, maxval=MAX_ADDRESSES * SLOTS_PER_BOX
         )
         if slot is None:
-            raise gcmd.error("[BOX]: SLOT is required")
+            raise gcmd.error("[CFS]: SLOT is required")
         if not self.is_valid_slot(slot):
-            raise gcmd.error("[BOX]: %s is not online" % self.slot_label(slot))
+            raise gcmd.error("[CFS]: %s is not online" % self.slot_label(slot))
+        self._check_slot_edit(gcmd, slot)
         material = self._param(gcmd, "MATERIAL")
         if not material:
-            raise gcmd.error("[BOX]: MATERIAL is required")
+            raise gcmd.error("[CFS]: MATERIAL is required")
         color = self._normal_color(self._param(gcmd, "COLOR"))
         if color is None:
-            raise gcmd.error("[BOX]: COLOR must be #RRGGBB")
+            raise gcmd.error("[CFS]: COLOR must be #RRGGBB")
         profile = self.profile(slot)
         params = gcmd.get_command_parameters()
         material = str(material).strip().upper()
@@ -2330,9 +2568,9 @@ class Box:
             try:
                 spool = int(self._param(gcmd, "SPOOLMAN_ID"))
             except (TypeError, ValueError):
-                raise gcmd.error("[BOX]: SPOOLMAN_ID must be an integer")
+                raise gcmd.error("[CFS]: SPOOLMAN_ID must be an integer")
             profile["spoolman_id"] = None if spool < 0 else spool
-        self.set_profile(slot, profile)
+        self.save_manual_profile(slot, profile)
         self._info(gcmd, "Saved %s profile" % self.slot_label(slot))
 
     def cmd_slot_clear(self, gcmd):
@@ -2340,17 +2578,21 @@ class Box:
             "SLOT", None, minval=0, maxval=MAX_ADDRESSES * SLOTS_PER_BOX
         )
         if slot is None:
-            raise gcmd.error("[BOX]: SLOT is required")
+            raise gcmd.error("[CFS]: SLOT is required")
         if not self.is_valid_slot(slot):
-            raise gcmd.error("[BOX]: %s is not online" % self.slot_label(slot))
+            raise gcmd.error("[CFS]: %s is not online" % self.slot_label(slot))
+        self._check_slot_edit(gcmd, slot)
         self.clear_profile(slot)
+        self._invalidate_spoolman(slot)
+        if slot == self.external_slot:
+            self.unknown_rfid.pop(EXTERNAL_PROFILE_KEY, None)
         self._info(gcmd, "Cleared %s profile" % self.slot_label(slot))
 
     def cmd_material_set(self, gcmd):
         material = self._param(gcmd, "MATERIAL")
         target = gcmd.get_int("TARGET_TEMP", None, minval=170, maxval=350)
         if not material or target is None:
-            raise gcmd.error("[BOX]: MATERIAL and TARGET_TEMP are required")
+            raise gcmd.error("[CFS]: MATERIAL and TARGET_TEMP are required")
         key = self.store.set_material(material, target)
         self._info(gcmd, "Saved material %s: %dC" % (key, target))
 
@@ -2393,7 +2635,7 @@ class Box:
     def cmd_rfid_insert(self, gcmd):
         enabled = bool(gcmd.get_int("ENABLE", 0, minval=0, maxval=1))
         if not self.drivers:
-            raise BoxError("No CFS box is connected")
+            raise BoxError("No CFS unit is connected")
         previous = self.rfid_insert_reading_enabled
         attempted = {}
         context = "CFS"
@@ -2412,6 +2654,7 @@ class Box:
             raise BoxError("; ".join(errors))
         if not enabled:
             self.rfid_pending.clear()
+            self.rfid_busy.clear()
             self.rfid_snapshot.clear()
             self.rfid_seen_invalid.clear()
         self._info(
@@ -2435,16 +2678,16 @@ class Box:
         name = self._param(gcmd, "NAME")
         if not all((code, material, brand, name)):
             raise gcmd.error(
-                "[BOX]: CODE, MATERIAL, BRAND, and NAME are required"
+                "[CFS]: CODE, MATERIAL, BRAND, and NAME are required"
             )
         target = self._param(gcmd, "TARGET_TEMP")
         if target not in (None, ""):
             try:
                 target = int(target)
             except (TypeError, ValueError):
-                raise gcmd.error("[BOX]: TARGET_TEMP must be an integer")
+                raise gcmd.error("[CFS]: TARGET_TEMP must be an integer")
             if not 170 <= target <= 350:
-                raise gcmd.error("[BOX]: TARGET_TEMP must be 170..350")
+                raise gcmd.error("[CFS]: TARGET_TEMP must be 170..350")
         else:
             target = None
         normalized = self.store.set_rfid_mapping(
@@ -2467,7 +2710,7 @@ class Box:
     def cmd_rfid_map_delete(self, gcmd):
         code = self._param(gcmd, "CODE")
         if not code:
-            raise gcmd.error("[BOX]: CODE is required")
+            raise gcmd.error("[CFS]: CODE is required")
         normalized = self.store.delete_rfid_mapping(code)
         self._info(gcmd, "Deleted RFID mapping %s" % normalized)
 
@@ -2512,7 +2755,7 @@ class Box:
     def _initialize_rfid(self):
         """Apply persisted reader policy and establish presence baselines.
 
-        With startup reading on, unread spools are then read, but only when
+        With startup reading on, present spools are read, but only when
         no box's hub and not the printhead hold filament: a read spins
         filament out toward the shared path, and CFS boxes don't know about
         each other, so it could hit what another box or the External spool
@@ -2521,7 +2764,7 @@ class Box:
         self.rfid_identified.clear()
         self.rfid_percent.clear()
         reading = self.rfid_startup_reading_enabled
-        unread = {}
+        startup_masks = {}
         clear = True
         for address, driver in sorted(self.drivers.items()):
             try:
@@ -2533,7 +2776,7 @@ class Box:
                     )
                     clear = clear and not hub.value & 0x0F
                     if local_mask:
-                        unread[address] = self._unread_rfid(
+                        startup_masks[address] = self._startup_rfid_mask(
                             address, driver, local_mask
                         )
             except Exception as exc:
@@ -2541,8 +2784,10 @@ class Box:
                 self._warn(
                     "RFID initialization failed on box %d: %s" % (address, exc)
                 )
-        unread = {address: mask for address, mask in unread.items() if mask}
-        if unread:
+        startup_masks = {
+            address: mask for address, mask in startup_masks.items() if mask
+        }
+        if startup_masks:
             detected, error = self.get_filament_sensor_state()
             if not clear or detected is not False or error:
                 _klog(
@@ -2553,8 +2798,8 @@ class Box:
                     error or "",
                     level=logging.info,
                 )
-                unread = {}
-        for address, mask in sorted(unread.items()):
+                startup_masks = {}
+        for address, mask in sorted(startup_masks.items()):
             try:
                 self._force_rfid_results(
                     address, self.drivers[address], mask, "startup"
@@ -2577,25 +2822,46 @@ class Box:
         )
         local_mask = slots.value & 0x0F
         self.rfid_presence[address] = local_mask
+        self._restore_rfid_percentages(address, local_mask)
         return local_mask
 
-    def _unread_rfid(self, address, driver, local_mask):
-        """Present slots the CFS holds no RFID record for."""
+    def _restore_rfid_percentages(self, address, present):
+        # Publish the last reading without trusting the controller's cache
+        # for live percentage updates until a new scan identifies the slot.
+        for local in range(SLOTS_PER_BOX):
+            slot = self._global_slot(address, local)
+            if not present & (1 << local):
+                self._save_rfid_percentage(slot, None)
+                continue
+            value = self.store.rfid_percentage(self._profile_key(slot))
+            if value is not None:
+                self.rfid_percent[slot] = value
+
+    def _save_rfid_percentage(self, slot, value):
+        key = self._profile_key(slot)
+        # Only identified CFS units have a stable key across restarts.
+        if not isinstance(key, str) or key == EXTERNAL_PROFILE_KEY:
+            return
+        try:
+            self.store.set_rfid_percentage(key, value)
+        except OSError as exc:
+            self._warn("Unable to save RFID status for %s: %s"
+                       % (self.slot_label(slot), exc))
+
+    def _startup_rfid_mask(self, address, driver, local_mask):
+        """Present slots with no RFID read already in progress."""
         cached = self._require_reply(
             driver.query_rfid_records(local_mask, timeout=0.5),
             "box %d cached RFID query" % address,
         )
-        unread = 0
+        mask = local_mask
+        # A complete cached record can belong to a previous spool.
         for local, name in enumerate(box_protocol.RFID_SLOT_NAMES):
-            bit = 1 << local
-            if not local_mask & bit:
-                continue
             record = cached.records.get(name, "").strip("\x00")
-            if record.lower() != "busy" and not self._rfid_record_ready(
-                (record, cached.fields.get(name))
-            ):
-                unread |= bit
-        return unread
+            if local_mask & (1 << local) and record.lower() == "busy":
+                self.rfid_busy.add(self._global_slot(address, local))
+                mask &= ~(1 << local)
+        return mask
 
     def _presence_mask(self):
         mask = 0
@@ -2605,6 +2871,7 @@ class Box:
         return mask
 
     def _clear_rfid_watch(self, slot):
+        self.rfid_busy.discard(slot)
         self.rfid_pending.discard(slot)
         self.rfid_snapshot.pop(slot, None)
         self.rfid_seen_invalid.discard(slot)
@@ -2616,6 +2883,8 @@ class Box:
             return
         if sample is None:
             return
+        if sample[0].lower() == "busy":
+            self.rfid_busy.add(slot)
         self.rfid_snapshot[slot] = self._rfid_cache_key(sample)
         if not self._rfid_record_ready(sample):
             self.rfid_seen_invalid.add(slot)
@@ -2624,8 +2893,12 @@ class Box:
         self.rfid_identified.discard(slot)
         self.rfid_percent.pop(slot, None)
 
-    def _rfid_inserted(self, slot):
+    def _invalidate_rfid_identity(self, slot):
         self._forget_rfid_identity(slot)
+        self._save_rfid_percentage(slot, None)
+
+    def _rfid_inserted(self, slot):
+        self._invalidate_rfid_identity(slot)
         self._invalidate_spoolman(slot)
         self._clear_rfid_watch(slot)
         # Keep the outgoing profile through runout for matching. A new
@@ -2638,7 +2911,7 @@ class Box:
 
     def _rfid_removed(self, slot):
         self._clear_rfid_watch(slot)
-        self._forget_rfid_identity(slot)
+        self._invalidate_rfid_identity(slot)
         self._invalidate_spoolman(slot)
 
     def _reconcile_presence(self, address, current):
@@ -2705,7 +2978,10 @@ class Box:
         return self._rfid_cache_key(sample) != self.rfid_snapshot[slot]
 
     def _watch_pending_rfid(self, address, driver):
-        slots = self._pending_rfid_slots(address)
+        # Startup can discover an existing read. Observe it without
+        # queueing an insertion or applying its cached profile.
+        slots = {slot for slot in self.rfid_pending | self.rfid_busy
+                 if self._address_slot(slot)[0] == address}
         if not slots:
             return
         try:
@@ -2721,13 +2997,23 @@ class Box:
                 reply.records.get(name, "").strip("\x00"),
                 reply.fields.get(name),
             )
-            if not self._rfid_record_ready(sample):
+            if sample[0].lower() == "busy":
+                self.rfid_busy.add(slot)
+            else:
+                self.rfid_busy.discard(slot)
+            if (slot in self.rfid_pending
+                    and not self._rfid_record_ready(sample)):
                 self.rfid_seen_invalid.add(slot)
 
     def _finish_pending_rfid(self, address, state_reply):
+        slots = self._pending_rfid_slots(address)
         if state_reply.box_state == box_protocol.BOX_STATE_PRELOAD:
+            # Preload identifies the unit only. With several pending tags
+            # rely on the per-slot busy records from the watch above.
+            if len(slots) == 1:
+                self.rfid_busy.add(slots[0])
             return
-        for slot in self._pending_rfid_slots(address):
+        for slot in slots:
             self._read_rfid_result(slot)
 
     def _stalled_motors(self, address, driver):
@@ -2899,6 +3185,10 @@ class Box:
         )
         if not resolved:
             return None
+        if self._runtime_slot_key(slot) == EXTERNAL_PROFILE_KEY:
+            if self.slot_print_edit_blocker(self.external_slot):
+                return None
+            profile["rfid_identified"] = True
         self._ensure_material(profile["material"], target)
         self.unknown_rfid.pop(self._runtime_slot_key(slot), None)
         self.set_profile(slot, profile)
@@ -2977,11 +3267,14 @@ class Box:
         )
 
     def _read_rfid_result(self, slot):
+        self.rfid_busy.discard(slot)
         sample = self._query_rfid_sample(slot)
         if sample is None:
             return "error"
         record, fields = sample
         if record.lower() == "busy":
+            if slot in self.rfid_pending:
+                self.rfid_busy.add(slot)
             self.rfid_seen_invalid.add(slot)
             return "busy"
         if record.lower() == "none":
@@ -2989,13 +3282,13 @@ class Box:
             return "none"
         if not self._rfid_record_ready(sample):
             self.rfid_seen_invalid.add(slot)
-            self._forget_rfid_identity(slot)
+            self._invalidate_rfid_identity(slot)
             return record.lower() or "unknown"
         if not self._rfid_should_apply(slot, sample):
             return "stale"
         self._clear_rfid_watch(slot)
         if not self._apply_rfid_record(slot, record, fields):
-            self._forget_rfid_identity(slot)
+            self._invalidate_rfid_identity(slot)
             return "invalid"
         address, local = self._address_slot(slot)
         self.rfid_identified.add(slot)
@@ -3011,16 +3304,22 @@ class Box:
         tools = tuple(self._global_slot(address, local) for local in selected)
         self._info(
             self.gcode,
-            "Reading RFID for Box %d slot %s (%s)"
+            "Reading the spool tag in CFS unit %d, slot %s (%s)."
             % (
                 address,
                 ", ".join(str(local + 1) for local in selected),
                 reason,
             ),
         )
-        self._require_reply(
-            driver.force_rfid_read(mask), "box %d forced RFID read" % address
-        )
+        # A startup command can select several slots before the first poll.
+        self.rfid_forced = tools
+        try:
+            self._require_reply(
+                driver.force_rfid_read(mask),
+                "box %d forced RFID read" % address,
+            )
+        finally:
+            self.rfid_forced = ()
         if validate is not None:
             validate()
         after = self._require_reply(
@@ -3033,7 +3332,7 @@ class Box:
         for local, slot in zip(selected, tools):
             name = box_protocol.RFID_SLOT_NAMES[local]
             record = after.records.get(name, "").strip("\x00")
-            self._forget_rfid_identity(slot)
+            self._invalidate_rfid_identity(slot)
             fields = after.fields.get(name)
             if not self._rfid_record_ready((record, fields)):
                 _klog(
@@ -3079,7 +3378,7 @@ class Box:
             for local in range(SLOTS_PER_BOX):
                 slot = self._global_slot(address, local)
                 if not present & (1 << local):
-                    self._forget_rfid_identity(slot)
+                    self._invalidate_rfid_identity(slot)
                 elif slot in self.rfid_identified:
                     identified |= 1 << local
             try:
@@ -3106,7 +3405,9 @@ class Box:
             if len(record) == 40:
                 held |= bit
             elif record.lower() != "busy":
-                self._forget_rfid_identity(self._global_slot(address, local))
+                self._invalidate_rfid_identity(
+                    self._global_slot(address, local)
+                )
         if not held:
             return
         reply = driver.query_rfid_remaining(held, timeout=0.5)
@@ -3117,12 +3418,18 @@ class Box:
                 continue
             slot = self._global_slot(address, local)
             value = reply.values.get(names[local])
-            if isinstance(value, int) and 0 <= value <= 100:
+            if type(value) is int and 0 <= value <= 100:
                 self.rfid_percent[slot] = value
+                self._save_rfid_percentage(slot, value)
             else:
                 self.rfid_percent.pop(slot, None)
+                self._save_rfid_percentage(slot, None)
 
     def _external_rfid_record(self, event):
+        blocker = self.slot_print_edit_blocker(self.external_slot)
+        if blocker:
+            self._info(self.gcode, "External spool RFID ignored: " + blocker)
+            return
         self._apply_rfid_record(
             EXTERNAL_PROFILE_KEY, event["record_ascii"], event["fields"]
         )
@@ -3148,6 +3455,7 @@ class Box:
                 spool = None
 
             def resolve(eventtime):
+                display_slot = self._runtime_slot(slot_key)
                 if (
                     generation != self.spoolman_generation
                     or self.spoolman_tokens.get(slot_key) != token
@@ -3157,6 +3465,10 @@ class Box:
                         "%s: Spoolman ID %d result discarded; slot changed"
                         % (self.slot_label(display_slot), requested_id),
                     )
+                    return "stale"
+
+                if (slot_key == EXTERNAL_PROFILE_KEY
+                        and self.slot_print_edit_blocker(display_slot)):
                     return "stale"
 
                 try:
@@ -3205,6 +3517,8 @@ class Box:
                     "name": str(filament.get("name") or "").strip(),
                     "rfid_reserve": reserve,
                 }
+                if slot_key == EXTERNAL_PROFILE_KEY:
+                    profile["rfid_identified"] = True
                 self._ensure_material(material)
                 self.unknown_rfid.pop(slot_key, None)
                 self.set_profile(slot_key, profile)
@@ -3392,11 +3706,11 @@ class Box:
         self._info(gcmd, "=== END DEBUG DUMP ===")
 
     def _info(self, responder, message):
-        responder.respond_info(self.CONSOLE_PREFIX + str(message))
+        responder.respond_info(box_protocol.CONSOLE_PREFIX + str(message))
 
     def _warn(self, message):
         for line in str(message).splitlines():
-            self.gcode.respond_raw("!! " + self.CONSOLE_PREFIX + line)
+            self.gcode.respond_raw("!! " + box_protocol.CONSOLE_PREFIX + line)
 
     # ------------------------------------------------------------------
     # Box-owned cutter, cleaning, and wastebin motion
@@ -3443,6 +3757,11 @@ class Box:
         zone = self._zone()
         with self._clean_motion("_box_clean_limits"):
             self.move_to_wastebin()
+            self.gcode.respond_info("Cleaning the nozzle.")
+            if self.clean_brush_y is not None:
+                self._wipe_chute_and_brush(zone, scrub_pad)
+                toolhead.wait_moves()
+                return
             left = self.clean_pad_left_x
             right = self.clean_pad_right_x
             front = self.clean_pad_front_y
@@ -3461,7 +3780,7 @@ class Box:
                 )
                 zone.service_move(x=left, velocity=self.clean_velocity)
             if not scrub_pad:
-                self.move_to_wastebin()
+                self.move_to_wastebin(announce=False)
                 toolhead.wait_moves()
                 return
             # The scraper leaves the nozzle at the left edge; slide along the
@@ -3482,10 +3801,38 @@ class Box:
                     zone.service_move(x=x, y=y, velocity=self.clean_velocity)
                 zone.service_move(x=center_x, velocity=self.clean_velocity)
                 zone.service_move(y=back, velocity=self.clean_velocity)
-            self.move_to_wastebin()
+            self.move_to_wastebin(announce=False)
             toolhead.wait_moves()
 
-    def flush_clean_snap(self, fan_after=None, final_chunk=True):
+    def _wipe_chute_and_brush(self, zone, scrub_pad):
+        right = self.clean_chute_right_x
+        velocity = self.clean_velocity
+        zone.service_move(x=right, y=self.wastebin_y, velocity=velocity)
+        zone.service_move(x=self.clean_chute_left_x, velocity=velocity)
+        if scrub_pad:
+            # Creality Print uses two 4 mm radius circles in opposite
+            # directions. Segment them through service_move so they use
+            # the same rear-zone routing as the rest of the wipe.
+            for start_x, inward in (
+                (self.clean_pad_left_x, 1), (self.clean_pad_right_x, -1)
+            ):
+                zone.service_move(
+                    x=start_x, y=self.clean_brush_y, velocity=velocity
+                )
+                for step in range(1, 25):
+                    angle = math.tau * step / 24
+                    zone.service_move(
+                        x=start_x + inward * 4.0 * (1.0 - math.cos(angle)),
+                        y=self.clean_brush_y + 4.0 * math.sin(angle),
+                        velocity=velocity,
+                    )
+        for _index in range(CLEAN_SCRAPER_PASSES):
+            zone.service_move(x=right, y=self.wastebin_y, velocity=velocity)
+            zone.service_move(x=self.wastebin_x, velocity=velocity)
+
+    def flush_clean_snap(
+        self, fan_after=None, final_chunk=True, scrub_intermediate=True
+    ):
         # The final wipe can keep a longer cooling dwell even when an
         # intermediate blob releases reliably with a shorter pulse.
         dwell = self.snap_fan_dwell_ms
@@ -3510,7 +3857,9 @@ class Box:
                 )
                 toolhead.wait_moves()
                 self.nozzle_clean(
-                    scrub_pad=final_chunk or self.scrub_between_purge_chunks
+                    scrub_pad=final_chunk or (
+                        scrub_intermediate and self.scrub_between_purge_chunks
+                    )
                 )
                 toolhead.wait_moves()
         finally:
@@ -3518,11 +3867,14 @@ class Box:
                 "RESTORE_GCODE_STATE NAME=_box_snap_clean MOVE=0"
             )
 
-    def move_to_wastebin(self):
+    def move_to_wastebin(self, *, announce=True):
         toolhead = self.printer.lookup_object("toolhead")
         homed = toolhead.get_status(self.reactor.monotonic()).get(
             "homed_axes", ""
         )
+        sequence = self.printer.lookup_object("k2_homing_sequence", None)
+        if sequence is not None:
+            sequence.ensure_service_clearance()
         # Cleaning may run inside HOME_IF_NEEDED during Z homing.
         if "x" not in homed or "y" not in homed:
             self.gcode.run_script_from_command("HOME_IF_NEEDED AXIS=XY")
@@ -3533,6 +3885,8 @@ class Box:
             and abs(position[1] - self.wastebin_y) < 1.0e-6
         ):
             return
+        if announce:
+            self.gcode.respond_info("Moving the toolhead to the waste bin.")
         with self._clean_motion("_box_wastebin_limits"):
             # The flapper must be struck in X. It reaches forward to about
             # Y355 left of about X140, so stage diagonally at the approach
@@ -3574,14 +3928,20 @@ class Box:
         detected, sensor_error = self.get_filament_sensor_state()
         if not force and sensor_error is None and not detected:
             self._info(self.gcode, "No filament loaded; skipping cut")
-            return
+            return False
+        if not force and sensor_error is not None:
+            raise BoxError("Printhead filament sensor is unavailable: %s"
+                           % sensor_error)
         if self.cut_x is None:
             raise BoxError("cut_pos_x is not defined in [box]")
 
         toolhead = self.printer.lookup_object("toolhead")
         zone = self._zone()
         with saved_motion(self.printer, self.gcode, "_box_cut_limits"):
-            lifted_z = self._lift_for_cut(toolhead)
+            sequence = self.printer.lookup_object("k2_homing_sequence", None)
+            guarded = (sequence is not None
+                       and sequence.ensure_service_clearance())
+            lifted_z = None if guarded else self._lift_for_cut(toolhead)
             try:
                 self.gcode.run_script_from_command("HOME_IF_NEEDED AXIS=XY")
                 with zone.widened_x_min(self.cut_x - 5.0):
@@ -3606,6 +3966,7 @@ class Box:
                             "failed restoring cut Z", level=logging.exception
                         )
                         raise
+        return True
 
     def _cut_strokes(self, toolhead, zone):
         zone.service_move(
@@ -3681,6 +4042,7 @@ class Box:
         synchronous=False,
         skip_retract_wipe=False,
         release_extruder=False,
+        after_pause=None,
     ):
         if synchronous:
             if not self.pause_resume.is_paused:
@@ -3690,6 +4052,8 @@ class Box:
                     else "PAUSE"
                 )
                 self.gcode.run_script_from_command(command)
+            if self.pause_resume.is_paused and after_pause is not None:
+                after_pause()
             return self.pause_resume.is_paused
         if self.pause_resume.is_paused or self.pause_resume.pause_command_sent:
             return False
@@ -3702,9 +4066,12 @@ class Box:
                 "PAUSE SKIP_RETRACT_WIPE=1\n"
                 "SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0"
             )
-        self.reactor.register_async_callback(
-            lambda _eventtime: self.gcode.run_script(script)
-        )
+        def pause_and_notify(_eventtime):
+            self.gcode.run_script(script)
+            if after_pause is not None:
+                after_pause()
+
+        self.reactor.register_async_callback(pause_and_notify)
         return True
 
     def _clear_runout_state(self):
@@ -4182,6 +4549,8 @@ class Box:
     def _operation(self):
         self.operation_depth += 1
         try:
+            if self.operation_depth == 1:
+                self.printer.send_event("box:operation_started")
             yield
         finally:
             self.operation_depth -= 1
@@ -4266,7 +4635,7 @@ class Box:
             else:
                 self.box_misses[address] = self.box_misses.get(address, 0) + 1
                 if self.box_misses[address] == OFFLINE_POLLS:
-                    self._warn("Box %d disconnected" % address)
+                    self._warn("CFS unit %d disconnected." % address)
         conflict = self._update_path_conflict(lanes, replies)
         if conflict is not None:
             # Nothing is inferred from an ambiguous path: ownership, tail
@@ -4321,6 +4690,7 @@ class Box:
         state_reply = replies.get(path_address)
         relay_reply = replies.get(relay_address)
         encoder_reply = None
+        encoder_request_time = encoder_reply_time = None
         buffer_reply = None
         # Like the state reads above, a failed query leaves its value unknown
         # rather than keeping the previous snapshot.
@@ -4341,9 +4711,11 @@ class Box:
             and state_reply.box_state == box_protocol.BOX_STATE_PRINT
         ):
             try:
+                encoder_request_time = self.reactor.monotonic()
                 encoder_reply = self.drivers[path_address].query_encoder(
                     timeout=0.5
                 )
+                encoder_reply_time = self.reactor.monotonic()
             except Exception as exc:
                 _klog(
                     "box %d encoder query failed: %s",
@@ -4376,6 +4748,8 @@ class Box:
             filament_sensor_error=sensor_error,
             path_box=path_address,
             encoder_mm=encoder_reply.value if encoder_reply else None,
+            encoder_request_time=encoder_request_time,
+            encoder_reply_time=encoder_reply_time,
             buffer_status=buffer_reply.status if buffer_reply else None,
             buffer_state=buffer_reply.value if buffer_reply else None,
             relay_status_code=relay_reply.status if relay_reply else None,
@@ -4484,6 +4858,7 @@ class Box:
             self._log_contained("status poll", exc)
             return eventtime + ERROR_BACKOFF
         self._clear_contained("status poll")
+        self.printer.send_event("box:poll_sample", self, snap)
         if include_topology:
             self.last_topology_refresh = eventtime
         # Each step on its own: one failing never starves the rest.
@@ -4595,11 +4970,12 @@ class Box:
         # A recovery already waiting keeps its own instructions.
         if self.change_engine.resume_recovery is None:
             self.change_engine.block_resume(
-                "Box %d went offline with %s loaded"
+                "CFS unit %d went offline with %s loaded."
                 % (address, self.slot_label(slot)),
                 target=slot,
                 automatic=True,
-                action="Wait for Box %d to reconnect, then resume." % address,
+                action=("Wait for CFS unit %d to reconnect, then resume."
+                        % address),
             )
             self._warn(self.change_engine.recovery_notice())
         if stats.state == "printing":
@@ -4655,8 +5031,8 @@ class Box:
         self._clear_tracking_owner(address)
         # The CFS restarted with its default reader policy and no RFID
         # records, so tag reads and Spoolman lookups under way are stale.
-        # It reads no tags here (reading after Klipper starts is the
-        # startup setting); the % refresh clears what it no longer holds.
+        # Reinitialize the slot baseline and restore saved percentages for
+        # occupied slots. Reconnecting does not trigger a scan.
         first = (address - 1) * SLOTS_PER_BOX
         for slot in range(first, first + SLOTS_PER_BOX):
             self._clear_rfid_watch(slot)
@@ -4671,7 +5047,7 @@ class Box:
             )
         self.snapshot = replace(self.snapshot, slot_mask=self._presence_mask())
         self._refresh_rfid_remaining((address,))
-        self._info(self.gcode, "Box %d reconnected" % address)
+        self._info(self.gcode, "CFS unit %d reconnected." % address)
 
     def _observe_fault(self, address, reply):
         status = reply.status
@@ -4900,7 +5276,7 @@ class Box:
         driver = self.drivers.get(address)
         if driver is None:
             raise BoxError(
-                "Box %d is offline (%s)" % (address, self.slot_label(slot))
+                "CFS unit %d is offline (%s)" % (address, self.slot_label(slot))
             )
         return driver, address, local
 
@@ -4929,7 +5305,7 @@ class Box:
         driver, address, local = self._driver_for_slot(slot)
         if not self._box_online(address):
             raise BoxError(
-                "Box %d is not responding (%s)"
+                "CFS unit %d is not responding (%s)"
                 % (address, self.slot_label(slot))
             )
         with self._operation():
@@ -5183,6 +5559,10 @@ class Box:
                     return
                 if not self.is_physical_slot(live.loaded_slot):
                     raise BoxError("CFS loaded-slot state is unavailable")
+                if live.filament_detected is None:
+                    raise BoxError(
+                        "Printhead filament sensor state is unavailable"
+                    )
                 slot = live.loaded_slot
                 driver, address, local = self._driver_for_slot(slot)
                 if self.snapped_slot(live) == slot:
@@ -5201,10 +5581,7 @@ class Box:
                 )
                 self.check_operation_abort(fault_generation)
 
-                if (
-                    allow_extruder_retract
-                    and live.filament_detected is not False
-                ):
+                if allow_extruder_retract and full_unload:
                     if not self._extruder_can_move():
                         raise BoxError(
                             "Heat the extruder before releasing CFS filament")

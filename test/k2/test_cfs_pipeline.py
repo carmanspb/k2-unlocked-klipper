@@ -5,14 +5,15 @@ from contextlib import nullcontext
 from pathlib import Path
 import struct
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'klippy'))
-from extras import box, box_protocol as protocol
+from extras import box, box_gcode, box_protocol as protocol
 from extras.serial_485 import build_485_frame
-from gcode import Coord
+from gcode import CommandError, Coord, GCodeCommand
 import test_cfs_lifecycle as lifecycle
 
 
@@ -203,6 +204,10 @@ class CFSPipelineTests(unittest.TestCase):
         extruder = self.printer.objects['toolhead'].get_extruder()
         extruder.find_past_position.return_value = 0.
         snapshot = self.box.read_live_state(include_topology=False)
+        self.assertFalse(self.box.clog_detection)
+        self.box._poll_clog(99., snapshot)
+        self.assertIsNone(self.box.clog_baseline)
+        self.box.clog_detection = True
         self.box._poll_clog(100., snapshot)
         extruder.find_past_position.return_value = 100.
         self.box._poll_clog(101., snapshot)
@@ -275,6 +280,34 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertIn('M83\nM220 S100\nM221 S100', scripts)
         self.assertIn('M104 S0', scripts)
 
+    def test_print_change_publishes_slicer_flush_length_during_moves(self):
+        from extras.box_change import FILAMENT_AREA
+        from extras.display_status import DisplayStatus
+        from test_thermal_supervision import config_for
+
+        command = self.configure_hotend()
+        display = DisplayStatus(config_for(self.printer, "display_status"))
+        self.printer.objects["display_status"] = display
+        self.printer.objects["print_stats"].state = "printing"
+        sd = self.printer.objects["virtual_sdcard"]
+        sd.is_cmd_from_sd = lambda: True
+        sd.get_status = lambda now: {"progress": 0.5}
+        engine = self.box.change_engine
+        engine.flush_multiplier = 1.
+        seen = []
+        original_purge = engine._purge_moves
+
+        def observe(distance, *args, **kwargs):
+            seen.append((distance, display.get_status(0.)["message"]))
+            return original_purge(distance, *args, **kwargs)
+
+        with mock.patch.object(engine, "_purge_moves", side_effect=observe):
+            success = engine.change(command, 0, flush=True,
+                                    chute_flush_volume=42.5 * FILAMENT_AREA)
+        self.assertTrue(success, engine.pending and engine.pending.last_error)
+        self.assertIn((42.5, "Flushing 42.5 mm of filament"), seen)
+        self.assertIsNone(display.get_status(0.)["message"])
+
     def configure_cutter(self):
         self.box.cut_x = -7.
         self.box.cut_sensor_state = True
@@ -290,6 +323,21 @@ class CFSPipelineTests(unittest.TestCase):
             get_heater=lambda: SimpleNamespace(
                 get_status=lambda time: {'temperature': 20.}))
         return toolhead
+
+    def test_standby_cut_stops_before_motion_on_clearance_error(self):
+        self.configure_cutter()
+        sequence = self.printer.objects['k2_homing_sequence'] = mock.Mock()
+        sequence.ensure_service_clearance.side_effect = RuntimeError("bottom")
+        with self.assertRaisesRegex(RuntimeError, "bottom"):
+            self.box.cut_filament(force=True)
+        self.box.service_zone.service_move.assert_not_called()
+
+    def test_standby_service_skips_relative_hop_after_clearance(self):
+        sequence = self.printer.objects['k2_homing_sequence'] = mock.Mock()
+        request = SimpleNamespace(print_context=False, service_z=None)
+        self.box.change_engine._enter_service(request)
+        sequence.ensure_service_clearance.assert_called_once_with()
+        self.assertIsNone(request.service_z)
 
     def test_cut_uses_service_corridor_and_requires_standby_return(self):
         self.configure_cutter()
@@ -370,6 +418,41 @@ class CFSPipelineTests(unittest.TestCase):
         self.box._watch_loaded_box_offline(box.BoxSnapshot(loaded_slot=None))
         self.box.pause_print.assert_called_once()
 
+    def test_loaded_unload_parks_before_wait_and_shapes_after_cut(self):
+        from extras.box_change import ChangeRequest
+
+        engine = self.box.change_engine
+        request = ChangeRequest(target=None, source=0, flush=False,
+                                print_context=False)
+        live = box.BoxSnapshot(loaded_slot=0, filament_detected=True)
+        motion = mock.Mock()
+        engine._remember_hotend_filament = mock.Mock()
+        engine._clear_active_spool = mock.Mock()
+        engine._purge_temperature = mock.Mock(return_value=220)
+        engine._enter_service = mock.Mock()
+        engine._start_heat = motion.heat
+        engine._wait_for_heat = motion.wait
+        engine._move_to_wastebin = motion.park
+        engine._cutter_ready = lambda: True
+        engine._cut_filament = motion.cut
+        engine._relative_extrude = motion.extrude
+        self.box.tail_loaded = lambda snapshot: False
+        self.box.filament_detected = lambda: True
+        self.box.retract_for_cut = motion.retract
+        self.box.physical_unload = motion.rewind
+        generation = self.box.fault_generation
+
+        engine._unload_physical(None, request, live, generation)
+
+        self.assertEqual([call[0] for call in motion.mock_calls], [
+            'heat', 'park', 'wait', 'retract', 'cut', 'park',
+            'extrude', 'extrude', 'rewind',
+        ])
+        self.assertEqual(
+            [call.args[1] for call in motion.extrude.call_args_list],
+            [2.0, -2.0],
+        )
+
     def test_unload_retry_requires_independent_release_checkpoint(self):
         from extras.box_change import ChangeRequest
         engine = self.box.change_engine
@@ -436,12 +519,62 @@ class CFSPipelineTests(unittest.TestCase):
         command.get_int.return_value = 1
         engine.select_tool(command, 0)
         engine.change.assert_called_once_with(
-            command, 2, True, logical_tool=0, chute_flush_volume=None
+            command, 2, True, logical_tool=0, chute_flush_volume=None,
+            purge_in_prime_tower=False,
         )
         request.runout_recovery = False
         request.target = 3
         engine._commit_print_tool(request)
         self.assertEqual(engine.tool_map, {0: 2, 1: 1})
+
+    def test_stock_m8200_prefers_an_early_profile_error(self):
+        engine = self.box.change_engine
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'stock.gcode'
+            path.write_text('; M8200 P S0\nSTART_PRINT\nT0\n')
+            metadata = box_gcode.read_metadata(path)
+            self.assertFalse(metadata['stock_cfs_commands'])
+            path.write_text('START_PRINT\nM8200 P S0\nT0\n')
+            sd = self.printer.objects['virtual_sdcard']
+            sd.get_status = lambda now: {'file_path': str(path)}
+            name = 'CFS_READ_PRINT_SETTINGS'
+            command = GCodeCommand(self.printer.gcode, name, name, {}, False)
+            with self.assertRaisesRegex(CommandError, 'stock Creality M8200'):
+                engine.parse_flush_volumes(command)
+
+    def test_slicer_flush_multiplier_is_applied_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'slicer.gcode'
+            for slicer, matrix in (
+                ('Creality_Print V7.3.3', '0,80,120,0'),
+                ('OrcaSlicer 2.5.4', '0,40,60,0'),
+            ):
+                with self.subTest(slicer=slicer):
+                    path.write_text(
+                        '; generated by %s\n; flush_multiplier = 0.5\n'
+                        '; flush_volumes_matrix = %s\n' % (slicer, matrix)
+                    )
+                    self.assertEqual(
+                        box_gcode.read_metadata(path)['matrix'],
+                        [[0., 40.], [60., 0.]],
+                    )
+
+    def test_slicer_inventory_uses_physical_slot_order_and_skips_empty(self):
+        projection = self.box._slicer_inventory({
+            'boxes': [{'address': 2, 'online': True, 'slots': [4, 5, 6, 7]}],
+            'slots': [
+                {'index': index, 'material': 'PLA Matte', 'color': '#0012AB',
+                 'present': index == 6}
+                for index in range(4, 8)
+            ],
+        })
+        self.assertEqual(projection['T2'], {
+            'state': 'connect', 'material_type': ['', '', 'PLA Matte', ''],
+            'color_value': ['', '', '0012AB', ''],
+        })
+        self.assertEqual(
+            projection['same_material'],
+            [['PLA Matte', '0012AB', ['T2C'], 'PLA Matte']])
 
     def test_external_color_change_resumes_at_incoming_temperature(self):
         from extras.box_change import ChangeRequest, PauseThermalState
