@@ -76,6 +76,11 @@ from an earlier connection cannot restore readiness after disconnect.
 RFID startup and insertion reads are optional persisted settings. Forced reads
 can move filament and occupy the shared transport for a long time; qualify
 these operations and controller response times before enabling automatic reads.
+Each physical slot reports `rfid_reading` while a forced read selects it or
+the controller reports a busy tag or preload for a pending insertion. Several
+slots can read at once. During startup, `boxes` can appear before `data_ready`
+so clients can display those slots. The readiness checks still apply.
+
 Optional Spoolman integration uses Moonraker; it is not required for motion.
 
 ## Loading, feeding and unloading

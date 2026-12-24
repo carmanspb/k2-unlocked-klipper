@@ -150,6 +150,42 @@ class CFSLifecycleTests(unittest.TestCase):
                 else:
                     read.assert_not_called()
 
+    def test_startup_reports_only_forced_slots_until_timeout(self):
+        driver = mock.Mock()
+        self.box.drivers = {2: driver}
+        self.box.store.set_setting("rfid_startup_reading_enabled", True)
+        driver.set_rfid_insert_reading.return_value = SimpleNamespace(status=0)
+        driver.query_slot_mask.return_value = SimpleNamespace(status=0, value=9)
+        driver.query_hub_mask.return_value = SimpleNamespace(status=0, value=0)
+        driver.query_rfid_records.return_value = SimpleNamespace(
+            status=0, records={}, fields={})
+        self.box.get_filament_sensor_state = lambda: (False, None)
+        during = []
+
+        def read(mask):
+            during.append(self.box.get_status(0))
+            raise RuntimeError("timeout")
+
+        driver.force_rfid_read.side_effect = read
+        self.box._initialize_rfid()
+        self.assertFalse(during[0]["data_ready"])
+        self.assertEqual(during[0]["boxes"][0]["address"], 2)
+        self.assertEqual([s["index"] for s in during[0]["slots"]
+                          if s["rfid_reading"]], [4, 7])
+        self.assertFalse(any(s["rfid_reading"]
+                             for s in self.box.get_status(1)["slots"]))
+
+    def test_insertion_read_tracks_busy_record_and_clears_on_removal(self):
+        driver = mock.Mock()
+        self.box.drivers = {1: driver}
+        self.box.store.set_setting("rfid_insert_reading_enabled", True)
+        driver.query_rfid_records.return_value = SimpleNamespace(
+            status=0, records={"A": "busy"}, fields={})
+        self.box._handle_slot_events(1, (1, 0, 0, 0))
+        self.assertTrue(self.box.get_status(0)["slots"][0]["rfid_reading"])
+        self.box._handle_slot_events(1, (2, 0, 0, 0))
+        self.assertFalse(self.box.get_status(1)["slots"][0]["rfid_reading"])
+
     def test_rfid_percentage_survives_startup_without_scanning(self):
         driver = mock.Mock()
         self.box.drivers = {1: driver}
