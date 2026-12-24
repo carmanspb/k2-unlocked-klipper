@@ -2,8 +2,13 @@
 # Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging
+import math
 
 from .print_watch_motion import PrintWatchMotion
+
+NO_EXTRUSION_PARK_LIFT = 50.
+MIN_SERVICE_CLEARANCE = 10.
+POSITION_EPSILON = .01
 
 
 class PrintWatch:
@@ -21,6 +26,8 @@ class PrintWatch:
         self.pause_delivered = False
         self.failed_prompt_active = False
         self.no_extrusion_prompt_active = False
+        self.no_extrusion_park_z = None
+        self.no_extrusion_parking = False
         self.motion = PrintWatchMotion(self.printer)
         self.printer.add_object("print_watch_motion", self.motion)
         self.gcode.register_command(
@@ -31,6 +38,10 @@ class PrintWatch:
             "PRINT_WATCH_START", self.cmd_PRINT_WATCH_START)
         self.gcode.register_command(
             "PRINT_WATCH_END", self.cmd_PRINT_WATCH_END)
+        self.gcode.register_command(
+            "PRINT_WATCH_SERVICE_MOVE", self.cmd_PRINT_WATCH_SERVICE_MOVE)
+        self.gcode.register_command(
+            "PRINT_WATCH_SERVICE_EXTRUDE", self.cmd_PRINT_WATCH_SERVICE_EXTRUDE)
         for name, callback in (
             ("debris", self._handle_debris),
             ("failed", self._handle_failed),
@@ -152,7 +163,10 @@ class PrintWatch:
                                                          generation))):
                     self.pause_requested = False
                     return
-                self.gcode.run_script_from_command("PAUSE")
+                if no_extrusion:
+                    self._pause_for_no_extrusion()
+                else:
+                    self.gcode.run_script_from_command("PAUSE")
                 self.pause_delivered = True
                 self._show_failed_prompt(no_extrusion)
         except Exception:
@@ -164,6 +178,84 @@ class PrintWatch:
             self.pause_requested = pause.is_paused
             if pause.is_paused:
                 self._show_failed_prompt(no_extrusion)
+
+    def _pause_for_no_extrusion(self):
+        toolhead = self.printer.lookup_object("toolhead")
+        gcode_move = self.printer.lookup_object("gcode_move")
+        before = toolhead.get_status(self.reactor.monotonic())
+        start_z = before["position"][2]
+        start_gcode_z = gcode_move.get_status()["gcode_position"][2]
+        lift = min(NO_EXTRUSION_PARK_LIFT, before["axis_maximum"][2] - start_z)
+        self.no_extrusion_park_z = None
+        self.no_extrusion_parking = True
+        try:
+            self.gcode.run_script_from_command(
+                "PAUSE PARK_LIFT=%g" % NO_EXTRUSION_PARK_LIFT)
+            toolhead.wait_moves()
+            after = toolhead.get_status(self.reactor.monotonic())
+            actual_lift = after["position"][2] - start_z
+            end_gcode_z = gcode_move.get_status()["gcode_position"][2]
+            if (before["homed_axes"] == after["homed_axes"] == "xyz"
+                    and actual_lift >= MIN_SERVICE_CLEARANCE - POSITION_EPSILON
+                    and abs(end_gcode_z - start_gcode_z - lift)
+                    <= POSITION_EPSILON):
+                self.no_extrusion_park_z = after["position"][2]
+        finally:
+            self.no_extrusion_parking = False
+
+    def _has_service_clearance(self, toolhead_status):
+        return (
+            self.no_extrusion_park_z is not None
+            and toolhead_status["homed_axes"] == "xyz"
+            and (toolhead_status["position"][2] + POSITION_EPSILON
+                 >= self.no_extrusion_park_z)
+        )
+
+    def _service_toolhead(self, gcmd):
+        pause = self.printer.lookup_object("pause_resume")
+        toolhead = self.printer.lookup_object("toolhead")
+        state = toolhead.get_status(self.reactor.monotonic())
+        if (not self.no_extrusion_prompt_active or not pause.is_paused
+                or not self._has_service_clearance(state) or self.blocked):
+            raise gcmd.error("No-extrusion service motion is unavailable")
+        box = self.printer.lookup_object("box", None)
+        if box is not None and box.operation_depth:
+            raise gcmd.error("Wait for the filament change to finish")
+        return toolhead, state
+
+    def cmd_PRINT_WATCH_SERVICE_MOVE(self, gcmd):
+        toolhead, state = self._service_toolhead(gcmd)
+        axis = gcmd.get("AXIS", "").upper()
+        if axis not in ("X", "Y"):
+            raise gcmd.error(
+                "Only X and Y can move during no-extrusion service")
+        value = gcmd.get_float("POSITION")
+        speed = gcmd.get_float("SPEED", above=0., maxval=50.)
+        if not math.isfinite(value) or not math.isfinite(speed):
+            raise gcmd.error("Invalid service move")
+        index = "XY".index(axis)
+        gcode_move = self.printer.lookup_object("gcode_move")
+        gcode_pos = gcode_move.get_status()["gcode_position"]
+        target = state["position"][index] + value - gcode_pos[index]
+        if not (state["axis_minimum"][index] <= target
+                <= state["axis_maximum"][index]):
+            raise gcmd.error("Position is outside configured travel")
+        point = [None, None]
+        point[index] = target
+        # Use the XY safety corridor without applying mesh Z compensation.
+        zone = self.printer.lookup_object("extended_zone_transform")
+        zone.manual_move(point, speed)
+        toolhead.wait_moves()
+
+    def cmd_PRINT_WATCH_SERVICE_EXTRUDE(self, gcmd):
+        toolhead, state = self._service_toolhead(gcmd)
+        length = gcmd.get_float("LENGTH", minval=-100., maxval=100.)
+        speed = gcmd.get_float("SPEED", above=0., maxval=5.)
+        if not length or not math.isfinite(length) or not math.isfinite(speed):
+            raise gcmd.error("Invalid service extrusion")
+        toolhead.manual_move([None, None, None, state["position"][3] + length],
+                             speed)
+        toolhead.wait_moves()
 
     def _show_failed_prompt(self, no_extrusion=False):
         if self.failed_prompt_active or self.no_extrusion_prompt_active:
@@ -190,6 +282,7 @@ class PrintWatch:
         if not (self.failed_prompt_active or self.no_extrusion_prompt_active):
             return
         self.failed_prompt_active = self.no_extrusion_prompt_active = False
+        self.no_extrusion_park_z = None
         self.gcode.respond_raw("// action:prompt_end")
 
     def _handle_cancelled(self):
@@ -285,8 +378,14 @@ class PrintWatch:
     def _handle_status(self, request):
         request.send(self.get_status(self.reactor.monotonic()))
 
-    def get_status(self, _eventtime):
+    def get_status(self, eventtime):
         sd = self.printer.lookup_object("virtual_sdcard", None)
+        service_ready = False
+        if (self.no_extrusion_prompt_active
+                and self.no_extrusion_park_z is not None):
+            toolhead = self.printer.lookup_object("toolhead")
+            service_ready = self._has_service_clearance(
+                toolhead.get_status(eventtime))
         return {
             "startup_retry_pending": bool(
                 self.blocked and sd is not None
@@ -299,6 +398,8 @@ class PrintWatch:
             "pause_requested": self.pause_requested,
             "failed_prompt_active": self.failed_prompt_active,
             "no_extrusion_prompt_active": self.no_extrusion_prompt_active,
+            "no_extrusion_service_ready": service_ready,
+            "no_extrusion_parking": self.no_extrusion_parking,
         }
 
     def cmd_CANCEL_BED_INSPECTION(self, gcmd):
