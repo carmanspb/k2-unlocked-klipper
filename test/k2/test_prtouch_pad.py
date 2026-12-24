@@ -73,7 +73,7 @@ class PadTests(unittest.TestCase):
         printer.gcode.create_gcode_command.side_effect = self.command
         printer.gcode.run_script_from_command.side_effect = self.run_script
         printer.objects['k2_homing_sequence'] = mock.Mock(
-            clearance=5., probe_max_temperature=150.)
+            clearance=5., travel_clearance=60., probe_max_temperature=150.)
         printer.objects['k2_print_warmup'] = mock.Mock(
             max_chamber_target=60., warmup=mock.Mock(
                 side_effect=lambda *args: args[-1](lambda: None)))
@@ -347,10 +347,10 @@ class PadTests(unittest.TestCase):
                     self.assertEqual(self.moves[self.contact_move_index],
                                      (x, self.pad_y, wipe_z))
                     self.assertEqual(self.motion[-4:], [
-                        ('move', (left, self.pad_y, 5.)),
-                        ('wait', (left, self.pad_y, 5.)),
-                        ('move', (center, center, 5.)),
-                        ('wait', (center, center, 5.))])
+                        ('move', (left, self.pad_y, 60.)),
+                        ('wait', (left, self.pad_y, 60.)),
+                        ('move', (center, center, 60.)),
+                        ('wait', (center, center, 60.))])
                     self.assertEqual(self.events[-3:], [
                         'HOME_Z_PRECISE CLEAN=0', 'final', 'M104 S140'])
                     self.printer.gcode.respond_info.assert_any_call(

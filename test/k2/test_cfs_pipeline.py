@@ -324,6 +324,21 @@ class CFSPipelineTests(unittest.TestCase):
                 get_status=lambda time: {'temperature': 20.}))
         return toolhead
 
+    def test_standby_cut_stops_before_motion_on_clearance_error(self):
+        self.configure_cutter()
+        sequence = self.printer.objects['k2_homing_sequence'] = mock.Mock()
+        sequence.ensure_service_clearance.side_effect = RuntimeError("bottom")
+        with self.assertRaisesRegex(RuntimeError, "bottom"):
+            self.box.cut_filament(force=True)
+        self.box.service_zone.service_move.assert_not_called()
+
+    def test_standby_service_skips_relative_hop_after_clearance(self):
+        sequence = self.printer.objects['k2_homing_sequence'] = mock.Mock()
+        request = SimpleNamespace(print_context=False, service_z=None)
+        self.box.change_engine._enter_service(request)
+        sequence.ensure_service_clearance.assert_called_once_with()
+        self.assertIsNone(request.service_z)
+
     def test_cut_uses_service_corridor_and_requires_standby_return(self):
         self.configure_cutter()
         self.box.cut_filament(force=True)

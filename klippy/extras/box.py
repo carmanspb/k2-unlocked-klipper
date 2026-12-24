@@ -3872,6 +3872,9 @@ class Box:
         homed = toolhead.get_status(self.reactor.monotonic()).get(
             "homed_axes", ""
         )
+        sequence = self.printer.lookup_object("k2_homing_sequence", None)
+        if sequence is not None:
+            sequence.ensure_service_clearance()
         # Cleaning may run inside HOME_IF_NEEDED during Z homing.
         if "x" not in homed or "y" not in homed:
             self.gcode.run_script_from_command("HOME_IF_NEEDED AXIS=XY")
@@ -3935,7 +3938,10 @@ class Box:
         toolhead = self.printer.lookup_object("toolhead")
         zone = self._zone()
         with saved_motion(self.printer, self.gcode, "_box_cut_limits"):
-            lifted_z = self._lift_for_cut(toolhead)
+            sequence = self.printer.lookup_object("k2_homing_sequence", None)
+            guarded = (sequence is not None
+                       and sequence.ensure_service_clearance())
+            lifted_z = None if guarded else self._lift_for_cut(toolhead)
             try:
                 self.gcode.run_script_from_command("HOME_IF_NEEDED AXIS=XY")
                 with zone.widened_x_min(self.cut_x - 5.0):
