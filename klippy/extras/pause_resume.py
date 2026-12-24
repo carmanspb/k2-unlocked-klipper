@@ -85,6 +85,13 @@ class PauseResume:
         self.gcode.run_script_from_command(
             "RESTORE_GCODE_STATE NAME=PAUSE_STATE MOVE=1 MOVE_SPEED=%.4f"
             % (velocity))
+        watch = self.printer.lookup_object("print_watch", None)
+        if watch is not None and watch.no_extrusion_prompt_active:
+            # The CFS has already returned XY at clearance height. Finish
+            # restoring Z before the file can send its first resumed move.
+            self.printer.lookup_object("toolhead").wait_moves()
+            if self.printer.is_shutdown():
+                raise gcmd.error("The printer stopped before returning to the print")
         self.send_resume_command()
         self.is_paused = False
         self.printer.send_event("pause_resume:resumed")
