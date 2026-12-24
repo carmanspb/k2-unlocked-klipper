@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/carmanspb/k2-unlocked-klipper/releases/latest"><img alt="K2 Klipper stable release" src="https://img.shields.io/github/v/release/carmanspb/k2-unlocked-klipper?filter=k2-v%2A&amp;label=K2%20stable&amp;color=238636"></a>
+  <a href="https://github.com/carmanspb/k2-unlocked-klipper/releases/latest"><img alt="K2 Klipper stable release" src="https://img.shields.io/github/v/release/carmanspb/k2-unlocked-klipper?filter=k2-v%2A&amp;label=Stable&amp;color=238636"></a>
   &ensp;
   <a href="COPYING"><img alt="License GPL-3.0" src="https://img.shields.io/badge/License-GPL--3.0-0969DA?style=flat"></a>
   &ensp;
