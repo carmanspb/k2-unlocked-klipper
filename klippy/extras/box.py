@@ -791,6 +791,8 @@ class Box:
         self.unknown_rfid = {}
         self.rfid_presence = {}
         self.rfid_pending = set()
+        self.rfid_busy = set()
+        self.rfid_forced = ()
         self.rfid_snapshot = {}
         self.rfid_seen_invalid = set()
         self.box_replies = None  # until the first poll; then address -> reply
@@ -1346,6 +1348,8 @@ class Box:
         self.spoolman_generation += 1
         self.spoolman_tokens.clear()
         self.serial = None
+        self.rfid_busy.clear()
+        self.rfid_forced = ()
         # Nothing is polled after this; report no data rather than the last.
         self.drivers_ready = False
         self.snapshot = BoxSnapshot(loaded_slot=None)
@@ -1394,6 +1398,8 @@ class Box:
             self._log_contained("status", exc, repeat=False)
             if self.last_status is not None:
                 return dict(self.last_status, data_ready=False,
+                            slots=[dict(slot, rfid_reading=False)
+                                   for slot in self.last_status["slots"]],
                             print_locked_slots=None)
             return self._empty_status()
         self._clear_contained("status")
@@ -1527,7 +1533,8 @@ class Box:
 
     def _boxes_status(self):
         """Per-CFS readings from the last poll, keyed by RS-485 address."""
-        if self.box_replies is None:
+        if (self.box_replies is None
+                and not (self.rfid_forced or self.rfid_busy)):
             return []
         boxes = []
         for address in sorted(self.drivers):
@@ -1614,6 +1621,12 @@ class Box:
             "brand": profile["brand"],
             "name": profile["name"],
             "spoolman_id": profile["spoolman_id"],
+            "rfid_reading": not external and (
+                slot in self.rfid_forced or (
+                    slot in self.rfid_busy
+                    and self._box_online(self._address_slot(slot)[0])
+                )
+            ),
             "rfid_percent": None if external else self.rfid_percent.get(slot),
             "rfid_reserve": profile["rfid_reserve"],
             "rfid_identified": (
@@ -2641,6 +2654,7 @@ class Box:
             raise BoxError("; ".join(errors))
         if not enabled:
             self.rfid_pending.clear()
+            self.rfid_busy.clear()
             self.rfid_snapshot.clear()
             self.rfid_seen_invalid.clear()
         self._info(
@@ -2844,7 +2858,8 @@ class Box:
         # A complete cached record can belong to a previous spool.
         for local, name in enumerate(box_protocol.RFID_SLOT_NAMES):
             record = cached.records.get(name, "").strip("\x00")
-            if record.lower() == "busy":
+            if local_mask & (1 << local) and record.lower() == "busy":
+                self.rfid_busy.add(self._global_slot(address, local))
                 mask &= ~(1 << local)
         return mask
 
@@ -2856,6 +2871,7 @@ class Box:
         return mask
 
     def _clear_rfid_watch(self, slot):
+        self.rfid_busy.discard(slot)
         self.rfid_pending.discard(slot)
         self.rfid_snapshot.pop(slot, None)
         self.rfid_seen_invalid.discard(slot)
@@ -2867,6 +2883,8 @@ class Box:
             return
         if sample is None:
             return
+        if sample[0].lower() == "busy":
+            self.rfid_busy.add(slot)
         self.rfid_snapshot[slot] = self._rfid_cache_key(sample)
         if not self._rfid_record_ready(sample):
             self.rfid_seen_invalid.add(slot)
@@ -2960,7 +2978,10 @@ class Box:
         return self._rfid_cache_key(sample) != self.rfid_snapshot[slot]
 
     def _watch_pending_rfid(self, address, driver):
-        slots = self._pending_rfid_slots(address)
+        # Startup can discover an existing read. Observe it without
+        # queueing an insertion or applying its cached profile.
+        slots = {slot for slot in self.rfid_pending | self.rfid_busy
+                 if self._address_slot(slot)[0] == address}
         if not slots:
             return
         try:
@@ -2976,13 +2997,23 @@ class Box:
                 reply.records.get(name, "").strip("\x00"),
                 reply.fields.get(name),
             )
-            if not self._rfid_record_ready(sample):
+            if sample[0].lower() == "busy":
+                self.rfid_busy.add(slot)
+            else:
+                self.rfid_busy.discard(slot)
+            if (slot in self.rfid_pending
+                    and not self._rfid_record_ready(sample)):
                 self.rfid_seen_invalid.add(slot)
 
     def _finish_pending_rfid(self, address, state_reply):
+        slots = self._pending_rfid_slots(address)
         if state_reply.box_state == box_protocol.BOX_STATE_PRELOAD:
+            # Preload identifies the unit only. With several pending tags
+            # rely on the per-slot busy records from the watch above.
+            if len(slots) == 1:
+                self.rfid_busy.add(slots[0])
             return
-        for slot in self._pending_rfid_slots(address):
+        for slot in slots:
             self._read_rfid_result(slot)
 
     def _stalled_motors(self, address, driver):
@@ -3236,11 +3267,14 @@ class Box:
         )
 
     def _read_rfid_result(self, slot):
+        self.rfid_busy.discard(slot)
         sample = self._query_rfid_sample(slot)
         if sample is None:
             return "error"
         record, fields = sample
         if record.lower() == "busy":
+            if slot in self.rfid_pending:
+                self.rfid_busy.add(slot)
             self.rfid_seen_invalid.add(slot)
             return "busy"
         if record.lower() == "none":
@@ -3277,9 +3311,15 @@ class Box:
                 reason,
             ),
         )
-        self._require_reply(
-            driver.force_rfid_read(mask), "box %d forced RFID read" % address
-        )
+        # A startup command can select several slots before the first poll.
+        self.rfid_forced = tools
+        try:
+            self._require_reply(
+                driver.force_rfid_read(mask),
+                "box %d forced RFID read" % address,
+            )
+        finally:
+            self.rfid_forced = ()
         if validate is not None:
             validate()
         after = self._require_reply(

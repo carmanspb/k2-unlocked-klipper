@@ -150,6 +150,81 @@ class CFSLifecycleTests(unittest.TestCase):
                 else:
                     read.assert_not_called()
 
+    def test_startup_watches_an_existing_read_without_queueing_it(self):
+        driver = mock.Mock()
+        self.box.drivers = {1: driver}
+        records = {"A": "busy", "B": "busy"}
+        driver.query_rfid_records.return_value = SimpleNamespace(
+            status=0, records=records, fields={})
+        self.assertEqual(self.box._startup_rfid_mask(1, driver, 1), 0)
+        status = self.box.get_status(0)
+        self.assertEqual([s["index"] for s in status["slots"]
+                          if s["rfid_reading"]], [0])
+        self.assertEqual(status["boxes"][0]["address"], 1)
+        self.box._watch_pending_rfid(1, driver)
+        self.assertEqual(self.box.rfid_busy, {0})
+        self.assertFalse(self.box.rfid_pending)
+        records["A"] = "none"
+        self.box._watch_pending_rfid(1, driver)
+        self.assertFalse(self.box.rfid_busy)
+
+    def test_startup_reports_only_forced_slots_until_timeout(self):
+        driver = mock.Mock()
+        self.box.drivers = {2: driver}
+        self.box.store.set_setting("rfid_startup_reading_enabled", True)
+        driver.set_rfid_insert_reading.return_value = SimpleNamespace(status=0)
+        driver.query_slot_mask.return_value = SimpleNamespace(status=0, value=9)
+        driver.query_hub_mask.return_value = SimpleNamespace(status=0, value=0)
+        driver.query_rfid_records.return_value = SimpleNamespace(
+            status=0, records={}, fields={})
+        self.box.get_filament_sensor_state = lambda: (False, None)
+        during = []
+
+        def read(mask):
+            during.append(self.box.get_status(0))
+            raise RuntimeError("timeout")
+
+        driver.force_rfid_read.side_effect = read
+        self.box._initialize_rfid()
+        self.assertFalse(during[0]["data_ready"])
+        self.assertEqual(during[0]["boxes"][0]["address"], 2)
+        self.assertEqual([s["index"] for s in during[0]["slots"]
+                          if s["rfid_reading"]], [4, 7])
+        self.assertFalse(any(s["rfid_reading"]
+                             for s in self.box.get_status(1)["slots"]))
+
+    def test_insertion_read_tracks_busy_record_and_clears_on_removal(self):
+        driver = mock.Mock()
+        self.box.drivers = {1: driver}
+        self.box.store.set_setting("rfid_insert_reading_enabled", True)
+        driver.query_rfid_records.return_value = SimpleNamespace(
+            status=0, records={"A": "busy"}, fields={})
+        self.box._handle_slot_events(1, (1, 0, 0, 0))
+        self.assertTrue(self.box.get_status(0)["slots"][0]["rfid_reading"])
+        self.box._handle_slot_events(1, (2, 0, 0, 0))
+        self.assertFalse(self.box.get_status(1)["slots"][0]["rfid_reading"])
+
+    def test_preload_does_not_animate_an_unrelated_pending_slot(self):
+        driver = mock.Mock()
+        self.box.drivers = {1: driver}
+        self.box.store.set_setting("rfid_insert_reading_enabled", True)
+        records = {"A": "unknown", "B": "unknown"}
+        driver.query_rfid_records.return_value = SimpleNamespace(
+            status=0, records=records, fields={})
+        preload = SimpleNamespace(box_state=box.box_protocol.BOX_STATE_PRELOAD)
+        self.box._handle_slot_events(1, (1, 0, 0, 0))
+        self.box._finish_pending_rfid(1, preload)
+        self.assertEqual(self.box.rfid_busy, {0})
+        self.box._handle_slot_events(1, (0, 1, 0, 0))
+        records["B"] = "busy"
+        self.box._watch_pending_rfid(1, driver)
+        self.box._finish_pending_rfid(1, preload)
+        self.assertEqual(self.box.rfid_busy, {1})
+        records["B"] = "unknown"
+        idle = SimpleNamespace(box_state=box.box_protocol.BOX_STATE_IDLE)
+        self.box._finish_pending_rfid(1, idle)
+        self.assertFalse(self.box.rfid_busy)
+
     def test_rfid_percentage_survives_startup_without_scanning(self):
         driver = mock.Mock()
         self.box.drivers = {1: driver}
