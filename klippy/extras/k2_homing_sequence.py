@@ -3,7 +3,7 @@
 # Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
-from contextlib import nullcontext
+from contextlib import ExitStack
 import logging
 import math
 import gcode
@@ -32,6 +32,8 @@ class K2Homing:
                 "[k2_homing_sequence] requires CoreXY kinematics")
         self.clearance = config.getfloat(
             "clearance", DEFAULT_CLEARANCE, above=0.)
+        self.rise_center_z = config.getfloat(
+            "rise_center_z", 30., above=0.)
         self.xy_backoff = config.getfloat("xy_backoff", 10., above=0.)
         self.xy_service_speed = config.getfloat(
             "xy_service_speed", 60., above=0.)
@@ -249,37 +251,34 @@ class K2Homing:
                 if not standby:
                     z_align.wait_prepare_complete()
                 # Clean in the rear service area while the bed is down.
-                # Keep the camera view clear until the blow-off stage.
+                # Keep the camera view clear until the center move.
                 self.gcode.run_script_from_command(
                     "NOZZLE_CLEAN RETURN=0")
 
-                def center_at_blow_height():
+                def center_head():
+                    # Stop accepting camera reports before the head enters
+                    # the frame. A blocked scan must still prevent travel.
+                    watch.close()
                     if inspection is not None:
                         inspection.require_clear()
                     self._move(toolhead, zone, [*probe.home_xy, None],
                                self.xy_service_speed)
-                    if inspection is not None:
-                        inspection.require_clear()
 
-                scan = (inspection.start_bed_rise()
-                        if inspection is not None else None)
-                try:
+                # Also close the scan if the rise aborts before travel.
+                with ExitStack() as watch:
                     if inspection is not None:
+                        scan = inspection.start_bed_rise()
+                        watch.callback(inspection.end_bed_rise, scan)
                         inspection.begin_monitored_rise(scan)
-                    try:
-                        status = (activity(self.printer, 'checking_bed')
-                                  if scan else nullcontext())
-                        with status:
-                            z_align.perform_blocking_rise(
-                                travel_at=(travel_z, center_at_blow_height))
-                    finally:
-                        if inspection is not None:
-                            inspection.finish_monitored_rise(scan)
-                    if inspection is not None:
-                        inspection.require_clear()
-                finally:
-                    if inspection is not None:
-                        inspection.end_bed_rise(scan)
+                        watch.callback(inspection.finish_monitored_rise, scan)
+                        if scan:
+                            watch.enter_context(
+                                activity(self.printer, 'checking_bed'))
+                    z_align.perform_blocking_rise(
+                        travel_at=(max(clearance, self.rise_center_z),
+                                   center_head))
+                if inspection is not None:
+                    inspection.require_clear()
             else:
                 if z_unknown:
                     # Older profiles without bottom preparation need an
