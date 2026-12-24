@@ -91,7 +91,8 @@ class PauseResume:
             # restoring Z before the file can send its first resumed move.
             self.printer.lookup_object("toolhead").wait_moves()
             if self.printer.is_shutdown():
-                raise gcmd.error("The printer stopped before returning to the print")
+                raise gcmd.error(
+                    "The printer stopped before returning to the print")
         self.send_resume_command()
         self.is_paused = False
         self.printer.send_event("pause_resume:resumed")

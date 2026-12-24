@@ -26,7 +26,7 @@ class PrintWatch:
         self.pause_delivered = False
         self.failed_prompt_active = False
         self.no_extrusion_prompt_active = False
-        self.no_extrusion_service_ready = False
+        self.no_extrusion_park_z = None
         self.no_extrusion_parking = False
         self.motion = PrintWatchMotion(self.printer)
         self.printer.add_object("print_watch_motion", self.motion)
@@ -184,7 +184,7 @@ class PrintWatch:
         start_z = before["position"][2]
         start_gcode_z = gcode_move.get_status()["gcode_position"][2]
         lift = min(NO_EXTRUSION_PARK_LIFT, before["axis_maximum"][2] - start_z)
-        self.no_extrusion_service_ready = False
+        self.no_extrusion_park_z = None
         self.no_extrusion_parking = True
         try:
             self.gcode.run_script_from_command(
@@ -192,22 +192,29 @@ class PrintWatch:
             toolhead.wait_moves()
             after = toolhead.get_status(self.reactor.monotonic())
             actual_lift = after["position"][2] - start_z
-            gcode_lift = gcode_move.get_status()["gcode_position"][2] - start_gcode_z
-            self.no_extrusion_service_ready = (
-                before["homed_axes"] == after["homed_axes"] == "xyz"
-                and actual_lift >= MIN_SERVICE_CLEARANCE - POSITION_EPSILON
-                and abs(gcode_lift - lift) <= POSITION_EPSILON
-            )
+            end_gcode_z = gcode_move.get_status()["gcode_position"][2]
+            if (before["homed_axes"] == after["homed_axes"] == "xyz"
+                    and actual_lift >= MIN_SERVICE_CLEARANCE - POSITION_EPSILON
+                    and abs(end_gcode_z - start_gcode_z - lift)
+                    <= POSITION_EPSILON):
+                self.no_extrusion_park_z = after["position"][2]
         finally:
             self.no_extrusion_parking = False
+
+    def _has_service_clearance(self, toolhead_status):
+        return (
+            self.no_extrusion_park_z is not None
+            and toolhead_status["homed_axes"] == "xyz"
+            and (toolhead_status["position"][2] + POSITION_EPSILON
+                 >= self.no_extrusion_park_z)
+        )
 
     def _service_toolhead(self, gcmd):
         pause = self.printer.lookup_object("pause_resume")
         toolhead = self.printer.lookup_object("toolhead")
         state = toolhead.get_status(self.reactor.monotonic())
-        if (not self.no_extrusion_prompt_active or not self.no_extrusion_service_ready
-                or not pause.is_paused or state["homed_axes"] != "xyz"
-                or self.blocked):
+        if (not self.no_extrusion_prompt_active or not pause.is_paused
+                or not self._has_service_clearance(state) or self.blocked):
             raise gcmd.error("No-extrusion service motion is unavailable")
         box = self.printer.lookup_object("box", None)
         if box is not None and box.operation_depth:
@@ -218,20 +225,24 @@ class PrintWatch:
         toolhead, state = self._service_toolhead(gcmd)
         axis = gcmd.get("AXIS", "").upper()
         if axis not in ("X", "Y"):
-            raise gcmd.error("Only X and Y can move during no-extrusion service")
+            raise gcmd.error(
+                "Only X and Y can move during no-extrusion service")
         value = gcmd.get_float("POSITION")
         speed = gcmd.get_float("SPEED", above=0., maxval=50.)
         if not math.isfinite(value) or not math.isfinite(speed):
             raise gcmd.error("Invalid service move")
         index = "XY".index(axis)
-        gcode_pos = self.printer.lookup_object("gcode_move").get_status()["gcode_position"]
+        gcode_move = self.printer.lookup_object("gcode_move")
+        gcode_pos = gcode_move.get_status()["gcode_position"]
         target = state["position"][index] + value - gcode_pos[index]
-        if not state["axis_minimum"][index] <= target <= state["axis_maximum"][index]:
+        if not (state["axis_minimum"][index] <= target
+                <= state["axis_maximum"][index]):
             raise gcmd.error("Position is outside configured travel")
         point = [None, None]
         point[index] = target
-        # Use the frame's XY safety corridor without applying mesh Z compensation.
-        self.printer.lookup_object("extended_zone_transform").manual_move(point, speed)
+        # Use the XY safety corridor without applying mesh Z compensation.
+        zone = self.printer.lookup_object("extended_zone_transform")
+        zone.manual_move(point, speed)
         toolhead.wait_moves()
 
     def cmd_PRINT_WATCH_SERVICE_EXTRUDE(self, gcmd):
@@ -269,7 +280,7 @@ class PrintWatch:
         if not (self.failed_prompt_active or self.no_extrusion_prompt_active):
             return
         self.failed_prompt_active = self.no_extrusion_prompt_active = False
-        self.no_extrusion_service_ready = False
+        self.no_extrusion_park_z = None
         self.gcode.respond_raw("// action:prompt_end")
 
     def _handle_cancelled(self):
@@ -364,8 +375,14 @@ class PrintWatch:
     def _handle_status(self, request):
         request.send(self.get_status(self.reactor.monotonic()))
 
-    def get_status(self, _eventtime):
+    def get_status(self, eventtime):
         sd = self.printer.lookup_object("virtual_sdcard", None)
+        service_ready = False
+        if (self.no_extrusion_prompt_active
+                and self.no_extrusion_park_z is not None):
+            toolhead = self.printer.lookup_object("toolhead")
+            service_ready = self._has_service_clearance(
+                toolhead.get_status(eventtime))
         return {
             "startup_retry_pending": bool(
                 self.blocked and sd is not None
@@ -378,7 +395,7 @@ class PrintWatch:
             "pause_requested": self.pause_requested,
             "failed_prompt_active": self.failed_prompt_active,
             "no_extrusion_prompt_active": self.no_extrusion_prompt_active,
-            "no_extrusion_service_ready": self.no_extrusion_service_ready,
+            "no_extrusion_service_ready": service_ready,
             "no_extrusion_parking": self.no_extrusion_parking,
         }
 

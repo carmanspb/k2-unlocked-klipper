@@ -136,7 +136,8 @@ class PrintWatchTests(unittest.TestCase):
         }
 
         def pause_then_fail(command):
-            self.assertEqual(command, ('PAUSE PARK_LIFT=50' if no_extrusion else 'PAUSE'))
+            expected = 'PAUSE PARK_LIFT=50' if no_extrusion else 'PAUSE'
+            self.assertEqual(command, expected)
             pause.is_paused = True
             raise RuntimeError("Parking failed")
 
@@ -152,7 +153,7 @@ class PrintWatchTests(unittest.TestCase):
                     self.inspection.no_extrusion_prompt_active, no_extrusion)
                 self.assertEqual(
                     self.inspection.failed_prompt_active, not no_extrusion)
-                self.assertFalse(self.inspection.no_extrusion_service_ready)
+                self.assertIsNone(self.inspection.no_extrusion_park_z)
                 self.assertFalse(self.inspection.no_extrusion_parking)
                 gcode.respond_raw.assert_any_call(
                     '// action:prompt_button Continue print|RESUME|primary')
@@ -240,19 +241,21 @@ class PrintWatchTests(unittest.TestCase):
         self.inspection._handle_no_extrusion(request)
         request.send.assert_called_with({"accepted": False})
         toolhead = self.printer.objects["toolhead"]
-        toolhead.get_status.side_effect = [
-            {"position": (100, 100, 20, 0), "axis_maximum": (350, 350, 350),
-             "homed_axes": "xyz"},
-            {"position": (100, 100, 70, 0), "homed_axes": "xyz"},
-        ]
+        start = {"position": (100, 100, 20, 0),
+                 "axis_maximum": (350, 350, 350), "homed_axes": "xyz"}
+        parked = {"position": (100, 100, 70, 0), "homed_axes": "xyz"}
+        toolhead.get_status.side_effect = [start, parked]
         self.printer.objects["gcode_move"] = mock.Mock()
         self.printer.objects["gcode_move"].get_status.side_effect = [
             {"gcode_position": (100, 100, 20, 0)},
             {"gcode_position": (100, 100, 70, 0)},
         ]
         self.printer.reactor.callbacks.pop()(0.)
+        toolhead.get_status.side_effect = None
+        toolhead.get_status.return_value = parked
         gcode = self.printer.objects["gcode"]
-        gcode.run_script_from_command.assert_called_once_with("PAUSE PARK_LIFT=50")
+        gcode.run_script_from_command.assert_called_once_with(
+            "PAUSE PARK_LIFT=50")
         toolhead.wait_moves.assert_called_once()
         gcode.respond_raw.assert_any_call(
             "// action:prompt_begin Filament may not be extruding")
@@ -269,7 +272,7 @@ class PrintWatchTests(unittest.TestCase):
         gcode.respond_raw.assert_called_with("// action:prompt_end")
         self.assertFalse(
             self.inspection.get_status(0.)["no_extrusion_prompt_active"])
-        self.assertFalse(self.inspection.no_extrusion_service_ready)
+        self.assertIsNone(self.inspection.no_extrusion_park_z)
 
     def test_no_extrusion_service_requires_verified_z_clearance(self):
         toolhead = self.printer.objects["toolhead"]
@@ -287,11 +290,12 @@ class PrintWatchTests(unittest.TestCase):
                     {"gcode_position": (0, 0, end)},
                 ]
                 self.inspection._pause_for_no_extrusion()
-                self.assertEqual(self.inspection.no_extrusion_service_ready, ready)
+                expected = end if ready else None
+                self.assertEqual(self.inspection.no_extrusion_park_z, expected)
 
     def test_service_move_changes_one_xy_axis_without_mesh_z_motion(self):
         self.inspection.no_extrusion_prompt_active = True
-        self.inspection.no_extrusion_service_ready = True
+        self.inspection.no_extrusion_park_z = 100.
         self.printer.objects["pause_resume"].is_paused = True
         toolhead = self.printer.objects["toolhead"]
         toolhead.get_status.return_value = {
@@ -305,7 +309,8 @@ class PrintWatchTests(unittest.TestCase):
         zone = self.printer.objects["extended_zone_transform"] = mock.Mock()
         gcmd = self.request()
         gcmd.get.return_value = "X"
-        gcmd.get_float.side_effect = lambda key, **kw: {"POSITION": 25., "SPEED": 50.}[key]
+        move_params = {"POSITION": 25., "SPEED": 50.}
+        gcmd.get_float.side_effect = lambda key, **kw: move_params[key]
         self.inspection.cmd_PRINT_WATCH_SERVICE_MOVE(gcmd)
         zone.manual_move.assert_called_once_with([30., None], 50.)
         toolhead.wait_moves.assert_called_once()
@@ -314,11 +319,22 @@ class PrintWatchTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Only X and Y"):
             self.inspection.cmd_PRINT_WATCH_SERVICE_MOVE(gcmd)
         zone.manual_move.assert_called_once()
-        gcmd.get_float.side_effect = lambda key, **kw: {"LENGTH": 5., "SPEED": 2.}[key]
+        extrude_params = {"LENGTH": 5., "SPEED": 2.}
+        gcmd.get_float.side_effect = lambda key, **kw: extrude_params[key]
         self.inspection.cmd_PRINT_WATCH_SERVICE_EXTRUDE(gcmd)
-        toolhead.manual_move.assert_called_once_with([None, None, None, 55.], 2.)
+        toolhead.manual_move.assert_called_once_with(
+            [None, None, None, 55.], 2.)
+        gcmd.get.return_value = "X"
+        gcmd.get_float.side_effect = lambda key, **kw: move_params[key]
+        toolhead.get_status.return_value["position"] = (20, 30, 95, 50)
+        with self.assertRaisesRegex(RuntimeError, "service motion"):
+            self.inspection.cmd_PRINT_WATCH_SERVICE_MOVE(gcmd)
+        self.assertFalse(
+            self.inspection.get_status(0.)["no_extrusion_service_ready"])
+        zone.manual_move.assert_called_once()
+        toolhead.get_status.return_value["position"] = (20, 30, 100, 50)
         self.printer.objects["pause_resume"].is_paused = False
-        with self.assertRaisesRegex(RuntimeError, "service motion is unavailable"):
+        with self.assertRaisesRegex(RuntimeError, "service motion"):
             self.inspection.cmd_PRINT_WATCH_SERVICE_EXTRUDE(gcmd)
         toolhead.manual_move.assert_called_once()
 
@@ -420,11 +436,15 @@ class PrintWatchTests(unittest.TestCase):
         gcode = self.printer.objects["gcode"]
         move.cmd_SAVE_GCODE_STATE(GCodeCommand(
             gcode, "SAVE_GCODE_STATE", "", {"NAME": "PAUSE_STATE"}, False))
-        move.last_position[:] = [140., 170., 62., 29.]  # Parked, then jogged and extruded.
+        # Parked, then jogged and extruded.
+        move.last_position[:] = [140., 170., 62., 29.]
         timeline = []
         toolhead = self.printer.objects["toolhead"]
         toolhead.wait_moves.side_effect = lambda: timeline.append("wait")
-        move.move_with_transform = lambda position, _: timeline.append(tuple(position))
+        def record_move(position, _speed):
+            timeline.append(tuple(position))
+
+        move.move_with_transform = record_move
         pause.v_sd.do_resume.side_effect = lambda: timeline.append("resume")
         gcode.run_script_from_command.side_effect = lambda command: (
             move.cmd_RESTORE_GCODE_STATE(GCodeCommand(
@@ -435,13 +455,14 @@ class PrintWatchTests(unittest.TestCase):
         Box.cmd_filament_return_from_pause(box, command)
         pause.cmd_RESUME(command)
         self.assertEqual(timeline, [
-            (80., 100., 62., 29.), "wait", (80., 100., 12., 29.), "wait", "resume",
+            (80., 100., 62., 29.), "wait",
+            (80., 100., 12., 29.), "wait", "resume",
         ])
         self.assertEqual(move._get_gcode_position(), [80., 100., 12., 25.])
         self.assertFalse(pause.is_paused)
         self.assertFalse(self.inspection.no_extrusion_prompt_active)
 
-    def test_no_extrusion_resume_keeps_file_paused_when_return_is_interrupted(self):
+    def test_interrupted_no_extrusion_return_keeps_file_paused(self):
         pause = PauseResume(config_for(self.printer, "pause_resume", {}))
         pause.v_sd = mock.Mock()
         pause.is_paused = pause.sd_paused = pause.pause_command_sent = True
