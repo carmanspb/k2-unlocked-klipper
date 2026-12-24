@@ -193,6 +193,27 @@ class CFSLifecycleTests(unittest.TestCase):
         self.assertFalse(any(s["rfid_reading"]
                              for s in self.box.get_status(1)["slots"]))
 
+    def test_presence_then_insertion_event_keeps_first_read(self):
+        driver = mock.Mock()
+        self.box.drivers = {1: driver}
+        self.box.store.set_setting("rfid_insert_reading_enabled", True)
+        driver.query_rfid_records.return_value = SimpleNamespace(
+            status=0, records={"A": "busy"}, fields={})
+        self.box._reconcile_presence(1, 0)
+        self.box._reconcile_presence(1, 1)
+        self.assertTrue(self.box.get_status(0)["slots"][0]["rfid_pending"])
+        driver.query_rfid_records.return_value = SimpleNamespace(
+            status=0, records={"A": "X" * 40},
+            fields={"A": {"mat_id": "101001"}})
+        driver.query_rfid_remaining.return_value = SimpleNamespace(
+            status=0, values={"A": 65})
+        with mock.patch.object(self.box, "_apply_rfid_record",
+                               return_value=True) as apply:
+            self.box._handle_slot_events(1, (1, 0, 0, 0))
+            self.box._handle_slot_events(1, (3, 0, 0, 0))
+            apply.assert_called_once()
+        self.assertFalse(self.box.get_status(1)["slots"][0]["rfid_pending"])
+
     def test_insertion_read_tracks_busy_record_and_clears_on_removal(self):
         driver = mock.Mock()
         self.box.drivers = {1: driver}

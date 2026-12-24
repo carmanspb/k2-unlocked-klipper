@@ -1621,6 +1621,7 @@ class Box:
             "brand": profile["brand"],
             "name": profile["name"],
             "spoolman_id": profile["spoolman_id"],
+            "rfid_pending": not external and slot in self.rfid_pending,
             "rfid_reading": not external and (
                 slot in self.rfid_forced or (
                     slot in self.rfid_busy
@@ -2941,7 +2942,10 @@ class Box:
                 continue
             slot = self._global_slot(address, local)
             if event == 1:
-                self._rfid_inserted(slot)
+                # Presence polling can see this insertion before its event.
+                # Preserve the original cache baseline across that duplicate.
+                if slot not in self.rfid_pending:
+                    self._rfid_inserted(slot)
             elif event == 2:
                 self._rfid_removed(slot)
             elif event == 3 and self.rfid_insert_reading_enabled:
