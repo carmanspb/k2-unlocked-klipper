@@ -107,7 +107,7 @@ class Activity:
         self.foreground = foreground
         self.set(phase, message=message)
 
-    def set(self, phase, duration=None, message=None):
+    def set(self, phase, duration=None, message=None, *, remaining=False):
         label = message or PRINTER_ACTIVITIES.get(phase)
         if (phase == 'soaking_bed' and duration
                 and math.isfinite(duration) and duration > 0):
@@ -115,7 +115,11 @@ class Activity:
             count, unit = (seconds // 60, 'minute') if seconds % 60 == 0 else (
                 seconds, 'second')
             suffix = '' if count == 1 else 's'
-            label = f'{label} for {count} {unit}{suffix}'
+            interval = f'{count} {unit}{suffix}'
+            if remaining:
+                label = f'{label} — {interval} remaining'
+            else:
+                label = f'{label} for {interval}'
         self.status = {'phase': phase, 'duration': duration, 'message': label}
 
 

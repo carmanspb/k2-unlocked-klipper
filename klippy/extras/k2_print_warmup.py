@@ -236,8 +236,9 @@ class PrintWarmup:
             now = self.reactor.monotonic()
             waiting = nullcontext(current)
             if not ready(now):
-                if stable_since is not None and duration:
-                    current.set('soaking_bed', duration - (now - stable_since))
+                if stable_since is not None and now > stable_since:
+                    current.set('soaking_bed', duration - (now - stable_since),
+                                remaining=True)
                 waiting = activity(self.printer, current.status['phase'],
                                    current.status['message'])
             with waiting as visible:
