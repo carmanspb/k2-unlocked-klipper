@@ -330,6 +330,38 @@ class PadTests(unittest.TestCase):
         self.assertNotIn('final', self.events)
         self.assertEqual(self.events[-1], 'M104 S140')
 
+    def test_chamber_return_stages_at_clearance_before_pad_contact(self):
+        for center in (150, 175):
+            with self.subTest(center=center):
+                self.build(center, 'right')
+                self.route_cleaning()
+                self.position[2] = float(center)
+                align = self.printer.objects['z_align'] = mock.Mock(
+                    fast_drop_speed=15.)
+
+                def rise(height, blow_off):
+                    self.assertFalse(blow_off)
+                    self.assertEqual(self.position[1], self.pad_y)
+                    self.assertEqual(self.contacts, [])
+                    self.move([None, None, height], 10.)
+
+                align.perform_known_z_rise.side_effect = rise
+                self.invoke()
+                align.perform_known_z_rise.assert_called_once_with(
+                    30., blow_off=False)
+                self.assertEqual(len(self.contacts), 1)
+
+    def test_failed_chamber_return_prevents_pad_and_final_contact(self):
+        self.build(175, 'right')
+        self.route_cleaning()
+        self.position[2] = 175.
+        align = self.printer.objects['z_align'] = mock.Mock()
+        align.perform_known_z_rise.side_effect = CommandError("interrupted")
+        with self.assertRaisesRegex(CommandError, "interrupted"):
+            self.invoke()
+        self.assertEqual(self.contacts, [])
+        self.assertNotIn('final', self.events)
+
     def test_auto_wipe_does_not_return_to_chamber_park(self):
         self.build(150, 'right')
         self.route_cleaning()

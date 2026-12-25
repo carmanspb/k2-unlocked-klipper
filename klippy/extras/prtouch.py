@@ -1551,6 +1551,16 @@ class PRTouchEndstopWrapper:
             self._zone_manual_move([None, None, travel_z], self.lift_speed)
             self._zone_manual_move(
                 [line.center, line.y, None], self.home_travel_speed)
+            if not return_to_start:
+                sequence = self.printer.lookup_object("k2_homing_sequence")
+                align = self.printer.lookup_object("z_align", None)
+                if align is not None and travel_z > sequence.travel_clearance:
+                    # Finish routed XY travel before arming the nozzle probe.
+                    toolhead.wait_moves()
+                    self._check_pad_contact(gcmd, toolhead, max_temperature)
+                    align.perform_known_z_rise(
+                        sequence.travel_clearance, blow_off=False)
+                    self._check_pad_contact(gcmd, toolhead, max_temperature)
             self._zone_manual_move(
                 [None, None, clearance], self.lift_speed)
             toolhead.wait_moves()
@@ -1571,7 +1581,6 @@ class PRTouchEndstopWrapper:
             self._scrub_strokes(toolhead, line, wipe_z)
             speed = self.lift_speed
             if not return_to_start:
-                sequence = self.printer.lookup_object("k2_homing_sequence")
                 travel_z = sequence.travel_clearance
                 if travel_z > clearance:
                     # Release the pad at probe lift speed, then accelerate.

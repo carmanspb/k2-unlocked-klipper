@@ -48,6 +48,7 @@ class ZAlignTests(unittest.TestCase):
     def setup_clearance(self, readings):
         a = self.align
         a._state = "idle"
+        a._service_drop = None
         a.endstop_pin_z = ["PA15", "PA8"][:len(readings[0])]
         a._bottom_guard = mock.Mock()
         a._bottom_guard.read.side_effect = readings
@@ -111,6 +112,30 @@ class ZAlignTests(unittest.TestCase):
                 kin = a._toolhead.get_kinematics()
                 kin.clear_homing_state.assert_called_with('z')
                 a._toolhead.set_position.assert_called_with([8., 9., 45., 11.])
+
+    def test_service_rechecks_switches_and_reuses_only_unmoved_z(self):
+        for event in ("release", "position", "fault"):
+            with self.subTest(event=event), mock.patch(
+                    "extras.homing.HomingMove") as move:
+                a = self.setup_clearance([(0, 0)] * 10)
+                move.return_value.triggered_endstops = ()
+                move.return_value.stepper_positions = [
+                    mock.Mock(start_pos=0, halt_pos=3000) for _ in range(2)]
+                a.prepare_xy_clearance(30.)
+                a.prepare_xy_clearance(30., reuse=True)
+                self.assertEqual(a._bottom_guard.read.call_count, 6)
+                self.assertEqual(move.call_count, 1)
+                if event == "release":
+                    a._z_enable_changed(0., False)
+                elif event == "position":
+                    a._z_steppers()[1].get_mcu_position.return_value = 8
+                else:
+                    a._z_protection_active.return_value = True
+                    with self.assertRaises(RuntimeError):
+                        a.prepare_xy_clearance(30., reuse=True)
+                    a._z_protection_active.return_value = False
+                a.prepare_xy_clearance(30., reuse=True)
+                self.assertEqual(move.call_count, 2)
 
     def test_short_travel_on_either_motor_prevents_xy(self):
         with mock.patch("extras.homing.HomingMove") as move:
@@ -812,6 +837,19 @@ class ZRiseTests(unittest.TestCase):
         align._apply_tilt_bias.assert_not_called()
         kin = align._toolhead.get_kinematics()
         self.assertEqual((kin.max_z_velocity, kin.max_z_accel), (20., 50.))
+
+    def test_pad_rise_monitors_contact_without_running_blow_off(self):
+        align = self.align
+        align._is_toolhead_z_homed = lambda: True
+        align._toolhead.get_position.return_value = [198., 354., 175., 0.]
+        align._rise_fan = mock.Mock()
+        move = mock.Mock(triggered_endstops=("probe",))
+        with mock.patch("extras.homing.HomingMove", return_value=move):
+            with self.assertRaisesRegex(RuntimeError, "endstop triggered"):
+                align.perform_known_z_rise(30., blow_off=False)
+        align._rise_fan.assert_not_called()
+        align._toolhead.get_kinematics().clear_homing_state.assert_called_with(
+            "z")
 
     def test_known_z_rise_rejects_invalid_or_downward_target(self):
         align = self.align

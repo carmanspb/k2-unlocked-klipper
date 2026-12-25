@@ -286,7 +286,9 @@ class K2HomingTest(unittest.TestCase):
     def test_service_with_known_xy_only_prepares_bed(self):
         self.homed = "xy"
         self.sequence.ensure_service_clearance()
-        self.z_align.wait_prepare_complete.assert_called_once_with()
+        self.z_align.prepare_xy_clearance.assert_called_once_with(
+            30., reuse=True)
+        self.z_align.start_prepare.assert_not_called()
         self.assertEqual(self.moves, [])
 
     def test_repeated_service_reuses_bottom_until_z_home(self):

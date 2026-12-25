@@ -132,9 +132,20 @@ Full Z homing and print-start inspection still require bottom preparation.
 When XY is already homed, filament service, cutter calibration and wastebin
 travel check clearance even if the homing macro skips both axes. With known
 Z they keep at least 10 mm of machine Z or the configured clearance if larger.
-This is a minimum position, not a relative hop on every call. XY homing
-retains its existing travel height. Print and pause routines keep their own
-clearance rules. Nested cleaning during homing uses the outer sequence.
+With unknown Z, service uses the guarded XY drop. It checks both switch
+samples again before reusing clearance. Reuse requires the same requested
+gap and unchanged step counts on every Z motor. Motor release, failed
+clearance checks and Z reference invalidation discard the saved gap.
+Print and pause routines keep their own clearance rules. Nested cleaning
+during homing uses the outer sequence.
+
+## Returning from chamber warm-up
+
+Automatic rear-pad cleaning first routes XY to the pad with the bed down.
+If the bed is below the centering height, a monitored rise at
+`z_align.rise_speed` ends at `rise_center_z` without starting blow-off.
+The rest of the approach uses the probe lift speed. Verify the pad position,
+contact interlock and abort behavior separately on each printer before use.
 
 ## Abort and failure cleanup
 
