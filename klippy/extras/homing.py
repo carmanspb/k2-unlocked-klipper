@@ -52,6 +52,7 @@ class HomingMove:
         self.toolhead = toolhead
         self.stepper_positions = []
         self.force_stop_requested = False
+        self.clean_external_stop = False
         self.force_stop_reason = None
         self.drip_completion = None
         self._end_event_sent = False
@@ -169,6 +170,7 @@ class HomingMove:
         self.trigger_times = dict(trigger_times)
         self.triggered_endstops = tuple(sorted(trigger_times))
         if self.force_stop_requested:
+            self.clean_external_stop = error is None and not trigger_times
             raise self.printer.command_error(self.force_stop_reason)
         if probe_pos:
             halt_steps = {sp.stepper_name: sp.halt_pos - sp.start_pos

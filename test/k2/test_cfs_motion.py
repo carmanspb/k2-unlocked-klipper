@@ -95,7 +95,7 @@ class NozzleCleanClearanceTests(unittest.TestCase):
         self.homing.is_homing_session_aborted.return_value = False
         self.align = mock.Mock()
         self.align.get_status.return_value = {'state': 'idle'}
-        objects = {'toolhead': self.toolhead, 'homing': self.homing,
+        self.objects = objects = {'toolhead': self.toolhead, 'homing': self.homing,
                    'z_align': self.align}
         self.box.printer = mock.Mock()
         self.box.printer.lookup_object.side_effect = (
@@ -112,6 +112,17 @@ class NozzleCleanClearanceTests(unittest.TestCase):
         self.command.get_int.side_effect = (
             lambda key, default=0, **kw: default)
         self.command.error.side_effect = lambda message: RuntimeError(message)
+
+    def test_repeat_home_uses_existing_clearance_only_during_homing(self):
+        self.objects['k2_homing_sequence'] = mock.Mock(travel_clearance=30.)
+        for active, height, lift in ((True, 30., False), (True, 29., True),
+                                     (False, 30., True), (True, 350., False)):
+            self.homing.has_active_homing_session.return_value = active
+            self.position[2] = height
+            self.events.clear()
+            self.box.cmd_nozzle_clean(self.command)
+            expected = [('lift', height + 5.)] if lift else []
+            self.assertEqual(self.events, expected + [('clean',)])
 
     def test_lifts_before_cleaning_at_bed_or_print_height(self):
         for height in (0., 100.):

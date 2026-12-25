@@ -3,15 +3,28 @@
 # Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import logging
 import math
 import gcode
+import stepper
 from .display_status import activity
 
 
 DEFAULT_CLEARANCE = 5.
 DEFAULT_PROBE_MAX_TEMPERATURE = 150.
+
+
+def bed_drop_speed(printer):
+    align = printer.lookup_object("z_align", None)
+    if align is not None:
+        # Known-Z travel uses the planner. quick_speed is for MCU homing.
+        return printer.lookup_object("toolhead").get_kinematics().max_z_velocity
+    sequence = printer.lookup_object("k2_homing_sequence", None)
+    if sequence is not None:
+        return sequence.z_service_speed
+    toolhead = printer.lookup_object("toolhead")
+    return toolhead.get_kinematics().rails[2].get_homing_info().speed
 
 
 def require_z_homing_allowed(printer, gcmd):
@@ -32,12 +45,23 @@ class K2Homing:
                 "[k2_homing_sequence] requires CoreXY kinematics")
         self.clearance = config.getfloat(
             "clearance", DEFAULT_CLEARANCE, above=0.)
+        self.service_clearance = max(self.clearance, config.getfloat(
+            "service_clearance", 10., above=0.))
         self.rise_center_z = config.getfloat(
             "rise_center_z", 30., above=0.)
         self.xy_backoff = config.getfloat("xy_backoff", 10., above=0.)
+        xy_speed = min((config.getsection(axis).getfloat(
+            "homing_speed", stepper.DEFAULT_HOMING_SPEED, above=0.)
+            for axis in ("stepper_x", "stepper_y") if config.has_section(axis)),
+            default=60.)
         self.xy_service_speed = config.getfloat(
-            "xy_service_speed", 60., above=0.)
-        self.z_service_speed = config.getfloat("z_service_speed", 5., above=0.)
+            "xy_service_speed", xy_speed, above=0.)
+        self.xy_backoff_speed = config.getfloat(
+            "xy_backoff_speed", self.xy_service_speed, above=0.)
+        z_speed = config.getsection("stepper_z").getfloat(
+            "homing_speed", stepper.DEFAULT_HOMING_SPEED, above=0.)
+        self.z_service_speed = config.getfloat(
+            "z_service_speed", z_speed, above=0.)
         self.xy_backoff_accel = config.getfloat(
             "xy_backoff_accel", 500., above=0.)
         self.probe_max_temperature = config.getfloat(
@@ -45,22 +69,41 @@ class K2Homing:
         self.reactor = self.printer.get_reactor()
         self.homing = self.printer.load_object(config, "homing")
         self.printer.load_object(config, "print_watch")
+        self.printer.register_event_handler("klippy:ready", self._track_xy)
         self.gcode = self.printer.lookup_object("gcode")
         self.gcode.register_command("G28", None)
         self.gcode.register_command("G28", self.cmd_G28)
         self.gcode.register_command("HOME_FOR_PRINT", self.cmd_HOME_FOR_PRINT,
                                     desc=self.cmd_HOME_FOR_PRINT_help)
 
+    def _track_xy(self):
+        enables = self.printer.lookup_object("stepper_enable")
+        for name in ("stepper_x", "stepper_y"):
+            enables.lookup_enable(name).register_state_callback(
+                self._xy_enable_changed)
+
+    def _xy_enable_changed(self, print_time, enabled):
+        if not enabled:
+            self.homing.discard_debris_park()
+
+    def _retry_wipe_valid(self, toolhead, park):
+        pos = toolhead.get_position()
+        if tuple(pos[:2]) != park[:2] or pos[3] != park[3]:
+            return False
+        heater = self.printer.lookup_object("heaters").lookup_heater("extruder")
+        temp, target = heater.get_temp(self.reactor.monotonic())
+        return target == 0. and 0. < temp <= self.probe_max_temperature
+
     def cmd_G28(self, gcmd):
         self._home(gcmd)
 
-    cmd_HOME_FOR_PRINT_help = "Home missing axes while cooling for Z contact"
+    cmd_HOME_FOR_PRINT_help = "Home missing XY and inspect the full Z rise"
 
     def cmd_HOME_FOR_PRINT(self, gcmd):
         require_z_homing_allowed(self.printer, gcmd)
         self.gcode.run_script_from_command("M104 S0")
-        self._home(gcmd, cool_nozzle=True)
-        # Already-homed printers still need to cool before PREPARE_PRINT_Z.
+        self._home(gcmd, print_start=True)
+        # Profiles without bottom alignment may skip Z homing entirely.
         self._wait_for_probe_temperature()
 
     def _wait_for_probe_temperature(self):
@@ -68,7 +111,8 @@ class K2Homing:
             "TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=%g "
             "ACTIVITY=cooling_nozzle_to_probe" % self.probe_max_temperature)
 
-    def _home(self, gcmd, cool_nozzle=False):
+    def _home(self, gcmd, print_start=False):
+        cool_nozzle = print_start
         toolhead = self.printer.lookup_object("toolhead")
         probe = self.printer.lookup_object("prtouch")
         zone = self.printer.lookup_object("extended_zone_transform")
@@ -81,10 +125,14 @@ class K2Homing:
                 raise self._bed_inspection_error(error) from error
         standby = not cool_nozzle and self._standby()
         homed = toolhead.get_status(self.reactor.monotonic())["homed_axes"]
+        refresh_z = (print_start and "z" in homed
+                     and self.printer.lookup_object("z_align", None) is not None)
         axes = [axis for axis in "yxz"
                 if gcmd.get(axis.upper(), None) is not None]
         if not axes:
             axes = [axis for axis in "yxz" if axis not in homed]
+        if refresh_z and "z" not in axes:
+            axes.append("z")
         if "z" in axes:
             require_z_homing_allowed(self.printer, gcmd)
             if not cool_nozzle:
@@ -99,7 +147,7 @@ class K2Homing:
             return
 
         self._run_managed(toolhead, probe, zone, homed, axes, inspection,
-                          cool_nozzle, standby)
+                          cool_nozzle, standby, refresh_z)
 
     def _standby(self):
         pause = self.printer.lookup_object("pause_resume", None)
@@ -121,7 +169,7 @@ class K2Homing:
             if "x" not in homed or "y" not in homed:
                 # The upcoming XY home already lifts to travel_clearance.
                 return True
-            target = max(10., self.clearance)
+            target = self.service_clearance
             if toolhead.get_position()[2] < target:
                 self._move(toolhead, zone, [None, None, target],
                            self.z_service_speed)
@@ -135,17 +183,31 @@ class K2Homing:
         return True
 
     def _run_managed(self, toolhead, probe, zone, homed, axes, inspection,
-                     cool_nozzle, standby):
+                     cool_nozzle, standby, refresh_z=False):
         managed = self.printer.lookup_object("motor_control", None)
         if managed is not None:
             managed.wait_for_homing_ready()
         owned = (managed is not None
                  and not self.homing.has_active_homing_session())
+        retry = (inspection is not None and inspection.is_retrying() is True
+                 and axes == ["z"] and "z" not in homed)
         try:
             if owned:
                 self.homing._start_managed_homing_session("".join(axes) or "z")
+            park = self.homing.debris_park if retry else None
+            self.homing.debris_park = None
+            if retry and (park is None
+                          or tuple(toolhead.get_position()[:2]) != park[:2]):
+                # A motor release or protection recovery invalidates XY.
+                axes = list("yxz")
+                park = None
+            if refresh_z:
+                # Print start always inspects from the bottom. Preserve XY.
+                toolhead.wait_moves()
+                self.printer.lookup_object("z_align").invalidate_homing_state()
+                homed = homed.replace("z", "")
             self._run_sequence(toolhead, probe, zone, homed, axes,
-                               inspection, cool_nozzle, standby)
+                               inspection, cool_nozzle, standby, park)
             if owned:
                 self.homing._finish_managed_homing_session()
         except Exception as error:
@@ -196,19 +258,19 @@ class K2Homing:
         align = self.printer.lookup_object("z_align", None)
         if align is None:
             return self.clearance
-        return max(self.clearance, align.blow_bed_start_z)
+        return self.center_height
+
+    @property
+    def center_height(self):
+        return max(self.clearance, self.rise_center_z)
 
     def _run_sequence(self, toolhead, probe, zone, homed, axes,
-                      inspection, cool_nozzle, standby):
+                      inspection, cool_nozzle, standby, park=None):
         clearance = self.clearance
         z_unknown = "z" in axes and "z" not in homed
         configured_align = self.printer.lookup_object("z_align", None)
         z_align = (configured_align
                    if "z" not in homed and (z_unknown or standby) else None)
-        inspect_known_z = (
-            "z" in axes and "z" in homed and configured_align is not None
-            and toolhead.get_position()[2]
-            > max(clearance, self.rise_center_z))
         if not axes:
             if z_align is None:
                 raise self.printer.command_error("Cannot verify bed clearance")
@@ -218,16 +280,21 @@ class K2Homing:
         self.gcode.respond_info(
             "Homing %s so the printer knows its starting position."
             % ", ".join(axis.upper() for axis in axes))
-        if z_align is not None:
+        if z_align is not None and not z_unknown:
+            z_align.prepare_xy_clearance(self.center_height)
+        elif z_align is not None:
             z_align.start_prepare()
-            # The MCU reports completion, not intermediate travel distance.
+            # Full Z homing needs the bottom reference.
             if standby:
                 z_align.wait_prepare_complete()
         center = "z" not in axes and "x" in axes and "y" in axes
         travel_z = self.travel_clearance
+        if ("z" in axes and configured_align is not None
+                and configured_align.blow_bed):
+            travel_z = max(travel_z, configured_align.blow_bed_start_z)
         if "z" in homed and toolhead.get_position()[2] < travel_z:
-            self._move(toolhead, zone, [None, None, travel_z],
-                       self.z_service_speed)
+            speed = bed_drop_speed(self.printer)
+            self._move(toolhead, zone, [None, None, travel_z], speed)
 
         # Back away from each switch at reduced acceleration.
         _, previous_accel = toolhead.get_max_velocity()
@@ -244,7 +311,7 @@ class K2Homing:
                 target = [None, None, None]
                 target[index] = (toolhead.get_position()[index]
                                  + direction * self.xy_backoff)
-                self._move(toolhead, zone, target, self.xy_service_speed)
+                self._move(toolhead, zone, target, self.xy_backoff_speed)
             if center:
                 self._move(toolhead, zone, [*probe.home_xy, None],
                            self.xy_service_speed)
@@ -252,41 +319,30 @@ class K2Homing:
             toolhead.set_max_velocities(None, previous_accel, None, None)
 
         if "z" in axes:
-            if z_align is not None:
-                if not standby:
-                    z_align.wait_prepare_complete()
-                # Clean in the rear service area while the bed is down.
-                # Keep the camera view clear until the center move.
-                self.gcode.run_script_from_command(
-                    "NOZZLE_CLEAN RETURN=0")
+            if configured_align is not None:
+                if z_unknown and not standby:
+                    configured_align.wait_prepare_complete()
+                if park is None or not self._retry_wipe_valid(toolhead, park):
+                    self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=0")
 
                 def center_head():
-                    # Stop accepting camera reports before the head enters
-                    # the frame. A blocked scan must still prevent travel.
-                    watch.close()
-                    if inspection is not None:
-                        inspection.require_clear()
                     self._move(toolhead, zone, [*probe.home_xy, None],
                                self.xy_service_speed)
 
-                # Also close the scan if the rise aborts before travel.
-                with ExitStack() as watch:
-                    if inspection is not None:
-                        scan = inspection.start_bed_rise()
-                        watch.callback(inspection.end_bed_rise, scan)
-                        inspection.begin_monitored_rise(scan)
-                        watch.callback(inspection.finish_monitored_rise, scan)
-                        if scan:
-                            watch.enter_context(
-                                activity(self.printer, 'checking_bed'))
-                    z_align.perform_blocking_rise(
-                        travel_at=(max(clearance, self.rise_center_z),
-                                   center_head))
-                if inspection is not None:
-                    inspection.require_clear()
-            elif inspect_known_z:
-                self._inspect_known_z_rise(toolhead, probe, zone,
-                                           configured_align, inspection)
+                if z_unknown:
+                    with self._watch_rise(inspection) as finish:
+                        def center_after_scan():
+                            finish()
+                            center_head()
+                        configured_align.perform_blocking_rise(
+                            travel_at=(self.center_height, center_after_scan))
+                else:
+                    # Repeat homes retain physical endstop protection only.
+                    if toolhead.get_position()[2] > self.center_height:
+                        configured_align.perform_known_z_rise(
+                            self.center_height, center_head=center_head)
+                    else:
+                        center_head()
             else:
                 if z_unknown:
                     # Older profiles without bottom preparation need an
@@ -312,8 +368,8 @@ class K2Homing:
             self._move(toolhead, zone, [None, None, clearance],
                        self.z_service_speed)
 
-    def _inspect_known_z_rise(self, toolhead, probe, zone, align, inspection):
-        self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=0")
+    @contextmanager
+    def _watch_rise(self, inspection):
         with ExitStack() as watch:
             if inspection is not None:
                 scan = inspection.start_bed_rise()
@@ -322,16 +378,12 @@ class K2Homing:
                 watch.callback(inspection.finish_monitored_rise, scan)
                 if scan:
                     watch.enter_context(activity(self.printer, 'checking_bed'))
-            # The endstop-monitor setup may yield to a debris report. Recheck
-            # the interlock after setup, immediately before scheduling the rise.
-            align.perform_known_z_rise(
-                max(self.clearance, self.rise_center_z),
-                before_move=(inspection.require_clear
-                             if inspection is not None else None))
-        if inspection is not None:
-            inspection.require_clear()
-        self._move(toolhead, zone, [*probe.home_xy, None],
-                   self.xy_service_speed)
+
+            def finish():
+                watch.close()
+                if inspection is not None:
+                    inspection.require_clear()
+            yield finish
 
     def _home_axis(self, axis):
         self.homing._check_homing_cancelled()

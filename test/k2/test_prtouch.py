@@ -391,7 +391,9 @@ class PRTouchTests(unittest.TestCase):
 
     def test_precise_home_cleans_after_k2_initial_home_wipe(self):
         self.printer.objects['k2_homing_sequence'] = mock.Mock(
-            probe_max_temperature=150., clearance=5., travel_clearance=60.)
+            probe_max_temperature=150., clearance=5., travel_clearance=30., xy_service_speed=120.)
+        self.printer.objects["z_align"] = mock.Mock(fast_drop_speed=15.)
+        self.printer.objects["toolhead"].get_kinematics().max_z_velocity = 10.
         heaters = self.printer.objects['heaters'] = mock.Mock()
         heaters.lookup_heater.return_value.get_temp.return_value = (25., 0.)
         self.printer.objects['toolhead'].get_status.return_value = {
@@ -405,7 +407,7 @@ class PRTouchTests(unittest.TestCase):
                     self.printer.gcode.run_script_from_command.call_args_list]
         self.assertEqual(commands, ['G28 Z'] + self.TOUCH_CLEAN)
         self.printer.objects['toolhead'].manual_move.assert_called_once_with(
-            [None, None, 60.], self.wrapper.lift_speed)
+            [None, None, 30.], 10.)
 
     def test_precise_home_lifts_before_wiping_known_z(self):
         toolhead = self.printer.objects['toolhead']
@@ -692,6 +694,29 @@ class PRTouchTests(unittest.TestCase):
             self.wrapper._cmd_HOME_Z_PRECISE(command, current_xy=True)
         toolhead.manual_move.assert_not_called()
         toolhead.set_position.assert_not_called()
+
+    def test_precise_home_does_not_stack_hop_on_clearance(self):
+        self.printer.objects['k2_homing_sequence'] = mock.Mock(
+            travel_clearance=30., xy_service_speed=120.)
+        self.printer.objects['z_align'] = mock.Mock(rise_slow_speed=10.)
+        self.wrapper._check_operation = mock.Mock()
+        self.wrapper._multi_sample_probe_z = mock.Mock(
+            return_value=(0., [0.], [0.]))
+        toolhead = self.printer.objects['toolhead']
+        toolhead.get_status.return_value = {'homed_axes': 'xyz'}
+        toolhead.get_position.return_value = [120., 130., 30., 0.]
+        command = mock.Mock(error=RuntimeError)
+        command.get.side_effect = lambda key, default=None: default
+        command.get_float.side_effect = lambda key, default=None, **kw: default
+        self.wrapper._cmd_HOME_Z_PRECISE(command)
+        moves = toolhead.manual_move.call_args_list
+        self.assertEqual(moves[0].args[1], 120.)
+        self.assertIsNone(moves[0].args[0][2])
+        self.assertEqual(len(moves), 2)
+        self.assertEqual(moves[1].args[1], self.wrapper.lift_speed)
+        toolhead.get_position.return_value = [120., 130., 30., 0.]
+        self.wrapper.stage_contact_approach(toolhead)
+        self.assertEqual(toolhead.manual_move.call_args.args[1], 10.)
 
     def test_current_xy_contact_uses_zero_without_home_xy_travel(self):
         wrapper = self.wrapper

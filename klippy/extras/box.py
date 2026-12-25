@@ -2480,6 +2480,15 @@ class Box:
         if (abs(start[0] - self.wastebin_x) < 1.e-6
                 and abs(start[1] - self.wastebin_y) < 1.e-6):
             return start
+        # G28 already lowered the bed. Standalone wipes still need a
+        # relative lift because a partially printed object may be present.
+        sequence = self.printer.lookup_object("k2_homing_sequence", None)
+        if not come_back and sequence is not None:
+            homing = self.printer.lookup_object("homing")
+            if (homing.has_active_homing_session()
+                    and not homing.is_homing_session_aborted()
+                    and start[2] >= sequence.travel_clearance):
+                return start
         target = start[2] + self.service_park_lift
         if not math.isfinite(target) or target > status["axis_maximum"][2]:
             raise gcmd.error("Insufficient Z clearance to clean the nozzle")

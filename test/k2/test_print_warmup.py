@@ -60,6 +60,7 @@ class PrintWarmupTest(unittest.TestCase):
         self.toolhead.get_position.return_value = [175., 175., 5., 0.]
         rails = [mock.Mock(), mock.Mock(), mock.Mock()]
         rails[2].get_range.return_value = (0., 350.)
+        rails[2].get_homing_info.return_value.speed = 5.
         self.toolhead.get_kinematics.return_value.rails = rails
         self.auxiliary = mock.Mock()
         printer.objects["fan_generic auxiliary_fan"] = self.auxiliary
@@ -377,6 +378,15 @@ class PrintWarmupTest(unittest.TestCase):
             call.args[0] for call in
             self.auxiliary.fan.set_speed_from_command.call_args_list],
             [1., 0.])
+
+    def test_chamber_park_uses_profile_drop_speed(self):
+        self.printer.objects["z_align"] = mock.Mock(fast_drop_speed=15.)
+        self.toolhead.get_kinematics().max_z_velocity = 10.
+        rails = self.toolhead.get_kinematics().rails
+        rails[2].get_range.return_value = (0., 300.)
+        self.run_warmup(90., 50., park=1)
+        self.toolhead.manual_move.assert_called_once_with(
+            [None, None, 150.], 10.)
 
     def test_chamber_assist_parks_homed_bed_at_mid_travel(self):
         self.run_warmup(90., 50., park=1)

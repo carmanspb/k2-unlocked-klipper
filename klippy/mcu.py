@@ -343,7 +343,7 @@ class TriggerDispatch:
         return res[0]
 
 class MCU_endstop:
-    def __init__(self, mcu, pin_params):
+    def __init__(self, mcu, pin_params, dispatch=None):
         self._mcu = mcu
         self._pin = pin_params['pin']
         self._pullup = pin_params['pullup']
@@ -352,7 +352,7 @@ class MCU_endstop:
         self._home_cmd = self._query_cmd = None
         self._mcu.register_config_callback(self._build_config)
         self._rest_ticks = 0
-        self._dispatch = TriggerDispatch(mcu)
+        self._dispatch = dispatch if dispatch is not None else TriggerDispatch(mcu)
     def get_mcu(self):
         return self._mcu
     def add_stepper(self, stepper):
@@ -387,19 +387,24 @@ class MCU_endstop:
             oid=self._oid, cq=cmd_queue)
     def home_start(self, print_time, sample_time, sample_count, rest_time,
                    triggered=True):
+        trigger_completion = self._dispatch.start(print_time)
+        self.arm(print_time, sample_time, sample_count, rest_time, triggered)
+        return trigger_completion
+    def arm(self, print_time, sample_time, sample_count, rest_time, triggered):
+        # A group of guard inputs can share a single stop dispatch.
         clock = self._mcu.print_time_to_clock(print_time)
         rest_ticks = self._mcu.print_time_to_clock(print_time+rest_time) - clock
         self._rest_ticks = rest_ticks
-        trigger_completion = self._dispatch.start(print_time)
         self._home_cmd.send(
             [self._oid, clock, self._mcu.seconds_to_clock(sample_time),
              sample_count, rest_ticks, triggered ^ self._invert,
              self._dispatch.get_oid(), MCU_trsync.REASON_ENDSTOP_HIT],
             reqclock=clock)
-        return trigger_completion
+    def disarm(self):
+        self._home_cmd.send([self._oid, 0, 0, 0, 0, 0, 0, 0])
     def home_wait(self, home_end_time):
         self._dispatch.wait_end(home_end_time)
-        self._home_cmd.send([self._oid, 0, 0, 0, 0, 0, 0, 0])
+        self.disarm()
         res = self._dispatch.stop()
         if res >= MCU_trsync.REASON_COMMS_TIMEOUT:
             cmderr = self._mcu.get_printer().command_error

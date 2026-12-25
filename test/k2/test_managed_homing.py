@@ -162,6 +162,49 @@ class HomingTests(unittest.TestCase):
         self.assertFalse(self.phoming.is_homing_abort_in_progress())
         self.assertEqual(self.control._homing_move_depth, 0)
 
+    def debris_stop(self, triggered=False):
+        self.phoming._start_managed_homing_session("Z")
+        align = self.printer.objects["z_align"] = mock.Mock()
+        align.invalidate_homing_state.side_effect = (
+            lambda: self.kin.clear_homing_state("z"))
+        self.toolhead.get_position.return_value = [170., 375., 150., 0.]
+        move, endstop = self.make_move()
+        endstop.home_wait.return_value = 1. if triggered else 0.
+        self.toolhead.drip_move.side_effect = lambda *args: (
+            self.phoming.request_homing_abort(
+                "debris", detail={"source": "bed_inspection"},
+                keep_z_enabled=True))
+        with self.assertRaisesRegex(RuntimeError, "debris"):
+            move.homing_move([170., 375., 30., 0.], 20., check_triggered=False)
+        return self.printer.objects["stepper_enable"]
+
+    def test_camera_stop_preserves_energized_xy_and_park(self):
+        steppers = self.debris_stop()
+        self.kin.clear_homing_state.assert_called_once_with("z")
+        steppers.set_motors_enable.assert_not_called()
+        steppers.motor_off.assert_not_called()
+        self.phoming.end_homing_session()
+        self.assertEqual(self.phoming.debris_park, (170., 375., 150., 0.))
+        self.phoming.discard_debris_park()
+        self.kin.clear_homing_state.assert_called_with("xyz")
+        self.assertIsNone(self.phoming.debris_park)
+
+    def test_debris_with_switch_trigger_drops_xy(self):
+        steppers = self.debris_stop(triggered=True)
+        self.kin.clear_homing_state.assert_called_with("xyz")
+        steppers.set_motors_enable.assert_called_once_with(
+            ["stepper_x", "stepper_y"], False)
+        self.assertIsNone(self.phoming.debris_park)
+
+    def test_debris_with_motor_fault_before_clear_drops_xy(self):
+        query = self.phoming._query_kinematic_protection
+        fault = {axis: {"active": True} for axis in self.control.kinematic_axes}
+        self.phoming._query_kinematic_protection = mock.Mock(
+            side_effect=[fault, query()])
+        self.debris_stop()
+        self.kin.clear_homing_state.assert_called_with("xyz")
+        self.assertIsNone(self.phoming.debris_park)
+
     def test_debris_abort_leaves_z_steppers_enabled(self):
         self.phoming._start_managed_homing_session("XYZ")
         steppers = self.printer.objects["stepper_enable"]

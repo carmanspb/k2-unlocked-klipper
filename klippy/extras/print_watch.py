@@ -19,6 +19,7 @@ class PrintWatch:
         self.webhooks = self.printer.lookup_object("webhooks")
         self.active = False
         self.rising = False
+        self.manual_retry = False
         self.blocked = False
         self.reason = None
         self.print_active = False
@@ -288,6 +289,7 @@ class PrintWatch:
     def _handle_cancelled(self):
         self._close_failed_prompt()
         if self.blocked:
+            self.printer.lookup_object("homing").discard_debris_park()
             # Dismiss the previous job's controls, not the homing interlock.
             self.gcode.respond_raw("// action:prompt_end")
 
@@ -411,8 +413,7 @@ class PrintWatch:
                 "Cancel the print before cancelling bed inspection")
         if not self.blocked:
             return
-        # The failed homing already invalidated its axes. Dismiss the warning
-        # without moving, marking axes homed, or retrying the interrupted work.
+        self.printer.lookup_object("homing").discard_debris_park()
         self.blocked = False
         self.reason = None
         self.gcode.respond_raw("// action:prompt_end")
@@ -433,7 +434,17 @@ class PrintWatch:
         self.reason = None
         self.gcode.respond_raw("// action:prompt_end")
         # G28 re-establishes the bottom switch before any upward bed rise.
-        self.gcode.run_script_from_command("G28")
+        self.manual_retry = True
+        try:
+            self.gcode.run_script_from_command("G28")
+        finally:
+            self.manual_retry = False
+
+    def is_retrying(self):
+        sd = self.printer.lookup_object("virtual_sdcard", None)
+        return self.manual_retry or bool(sd is not None
+                                         and sd.retrying_bed_inspection
+                                         and sd.is_dispatching_print_start())
 
 
 def load_config(config):

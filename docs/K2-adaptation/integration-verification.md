@@ -84,7 +84,7 @@ Both K2 profiles load `[print_watch]`. During an unknown-Z `G28`, bottom-switch
 preparation runs while Y and X home. The nozzle wipes with the bed down and
 stays in the rear service area. Klipper calls the Moonraker agent method
 `print_watch.bed_rise_start` immediately before the monitored rise, then
-`print_watch.bed_rise_end` when the rise ends or fails. The service may ignore
+`print_watch.bed_rise_end` at the centering cutoff or on failure. The service may ignore
 these events when bed inspection is disabled. There is no readiness handshake
 or confidence value in Klipper's contract.
 
@@ -92,16 +92,19 @@ If the service detects debris, it sends `{}` to
 `POST /printer/print_watch/debris`. Klipper accepts a report only while the
 bed-rise window is active. It acknowledges with `accepted` and
 `stop_requested`, aborts the active homing move, leaves Z enabled, and shows a
-retry prompt. `RETRY_BED_INSPECTION` starts a new `G28` from the bottom-switch
-reference.
+retry prompt. For a camera-only interruption with healthy motors, verify
+that XY stays energized. `RETRY_BED_INSPECTION` repeats the bottom reference
+and full inspection. Test both manual retry and replay of `START_PRINT`.
+Confirm that releasing an XY motor, changing the parked XY position or
+detecting a simultaneous switch or motor fault prevents the fast retry.
+A hot nozzle or changed extrusion position must repeat the wipe.
 
-An explicit Z home with Z already homed also opens the window if its starting Z
-is greater than `max(clearance, rise_center_z)`. The single existing nozzle wipe
-leaves the head in the rear service area; a referenced, safety-endstop-monitored
-rise reaches the cutoff, then inspection closes before XY centering. The
-coordinate frame and normal Z limits are preserved. Starts at or above the
-cutoff skip camera inspection. A print start that homes no missing axes remains
-a no-op for bed inspection.
+Verify that a repeat `G28 Z` from Z5 or a larger gap emits no camera
+events and retains physical endstop protection. Start a print with XYZ
+already homed and again with Z unknown. In both cases verify one bottom
+preparation and one inspection window ending before XY travel at Z30.
+Check that debris blocks centering, late reports are ignored and no
+additional window opens during warmup, pad cleaning or pause/resume.
 
 For manual homing, the shared prompt also offers **Cancel homing** through
 `CANCEL_BED_INSPECTION`. Once bed-rise cleanup finishes, it clears the warning
@@ -112,7 +115,7 @@ Disabling debris detection controls future monitoring and does not retry a
 blocked home or resume a print.
 
 `START_PRINT` uses `HOME_FOR_PRINT` when available. It turns off nozzle heat
-and homes missing axes together, allowing bottom-switch preparation and XY
+and refreshes Z on K2 profiles, allowing bottom-switch preparation and XY
 homing to run during cooldown. Temperature waits gate every nozzle contact and
 also run when all axes are already homed, before final Z preparation. Older
 Klipper versions retain the macro's wait before Z homing. Regression coverage
