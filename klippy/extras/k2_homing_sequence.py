@@ -275,8 +275,7 @@ class K2Homing:
         if not axes:
             if z_align is None:
                 raise self.printer.command_error("Cannot verify bed clearance")
-            z_align.start_prepare()
-            z_align.wait_prepare_complete()
+            z_align.prepare_xy_clearance(self.center_height, reuse=True)
             return
         self.gcode.respond_info(
             "Homing %s so the printer knows its starting position."

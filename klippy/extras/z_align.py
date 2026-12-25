@@ -284,6 +284,7 @@ class ZAlign:
                 "endstop", safety_pin)
             self.printer.register_event_handler(
                 "klippy:mcu_identify", self._attach_safety_steppers)
+        self._service_drop = None
         self._step_distance = None
         self._z_align_status = {}
         self._status_subscription = None
@@ -534,6 +535,7 @@ class ZAlign:
             self._handle_motor_off()
 
     def _handle_motor_off(self, *_args):
+        self._service_drop = None
         if self._state == "prepared":
             self._reset_runtime()
         self._learn_delta = None
@@ -993,8 +995,20 @@ class ZAlign:
             raise self.printer.command_error("Unstable bottom switch readings")
         return first
 
-    def prepare_xy_clearance(self, distance):
+    def _service_position(self, distance):
+        # A relative drop gives clearance, never an absolute Z reference.
+        return (distance, tuple(s.get_mcu_position()
+                                for s in self._z_steppers()))
+
+    def prepare_xy_clearance(self, distance, reuse=False):
         """Establish a gap for an idle XY home without referencing Z."""
+        try:
+            self._prepare_xy_clearance(distance, reuse)
+        except Exception:
+            self._service_drop = None
+            raise
+
+    def _prepare_xy_clearance(self, distance, reuse):
         from .homing import HomingMove
         self._ensure_ready()
         homing = self.printer.lookup_object("homing")
@@ -1007,6 +1021,10 @@ class ZAlign:
         toolhead.wait_moves()
         switches = self._read_bottom(homing)
         if all(switches):
+            self._service_drop = None
+            return
+        if (reuse and not any(switches) and self._state == "idle"
+                and self._service_drop == self._service_position(distance)):
             return
         self.invalidate_homing_state()
         if not any(switches):
@@ -1051,6 +1069,7 @@ class ZAlign:
                         for sp in positions):
                     raise self.printer.command_error(
                         "Incomplete Z clearance move")
+                self._service_drop = self._service_position(distance)
                 return
         # One side of a dual-Z bed is down. Only the alignment routine
         # can move the other side independently.
@@ -1257,7 +1276,7 @@ class ZAlign:
             raise self.printer.command_error("Bed rise aborted")
 
     def perform_known_z_rise(self, target_z, before_move=None,
-                             center_head=None):
+                             center_head=None, *, blow_off=True):
         """Monitor endstops during a rise in the existing coordinate frame."""
         self._ensure_ready()
         if not self._is_toolhead_z_homed():
@@ -1284,7 +1303,7 @@ class ZAlign:
                     if endpoint is None:
                         endpoint = max(10., self.zmax - self.rise_distance)
                     end_z = min(target_z, max(endpoint, z_min))
-                blower = self._rise_fan(pos[2], end_z)
+                blower = self._rise_fan(pos[2], end_z) if blow_off else None
                 if blower:
                     cleanup.callback(blower.restore)
                 self._known_rise_stage(endstops, pos, target_z,
@@ -1532,6 +1551,7 @@ class ZAlign:
         return self.perform_blocking_rise(monitored=False)
 
     def invalidate_homing_state(self):
+        self._service_drop = None
         if self._state == "prepared":
             self._reset_runtime()
         if self._toolhead is not None:
