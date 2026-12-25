@@ -34,7 +34,10 @@ filament service, and active-print tool changes.
   blocking bed heater command.
 - **Heat soaking the bed for 90 seconds** or **Heat soaking the bed for
   5 minutes** uses the configured soak duration. Exact multiples of one
-  minute are shown in minutes.
+  minute are shown in minutes. If nozzle preparation takes the first
+  12 seconds of a 90-second soak, the next status reads **Heat soaking
+  the bed — 78 seconds remaining**. This value reflects the time left
+  when the bed status appears.
 - **Flushing 42.5 mm of filament** uses the planned extrusion length at
   the chute. The length reflects the slicer request or flush matrix, the
   fallback policy, and the configured multiplier. Feed and prime are
