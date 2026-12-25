@@ -707,6 +707,57 @@ class HostTests(unittest.TestCase):
                          "Motor bus disconnected: reader_error")
         self.assertFalse(self.control.is_ready)
 
+    def test_small_offset_errors_allow_startup_and_status_on_all_axes(self):
+        firmware = self.printer.firmware
+        for addr in (0x81, 0x82, 0x83, 0x84, 0x85):
+            firmware.values[(addr, 9)] = 12.
+            firmware.values[(addr, 25)] = .06 if addr == 0x85 else .15
+        self.start()
+        self.assertTrue(self.control.motor_params_init)
+        gcmd = mock.Mock()
+        gcmd.get.side_effect = {}.get
+        status = self.control.cmd_MOTOR_STATUS(gcmd)
+        self.assertTrue(status["motor_ready"])
+        self.assertEqual(len(status["calibration"]), 5)
+        for entry in status["calibration"]:
+            error = entry["values"]["param_elec_offset_err_deg"]
+            self.assertAlmostEqual(error["value"],
+                                   .06 if entry["axis"] == "e" else .15)
+            self.assertEqual(error["near_zero_threshold"], 1e-6)
+            self.assertFalse(entry["near_zero"])
+        for call in gcmd.respond_info.call_args_list:
+            self.assertNotIn("UNSAFE", call.args[0])
+        forbidden = (motor.FUNC_FLASH_PARAM, motor.FUNC_ENCODER_CALIBRATE,
+                     motor.FUNC_ELEC_OFFSET_CALIBRATE)
+        self.assertFalse(any(func in forbidden
+                             for _, func, _ in firmware.requests))
+
+    def test_invalid_calibration_still_blocks_startup(self):
+        for param_id, value in ((9, .15), (9, -.06), (25, 0.), (25, 1e-7),
+                                (25, 1e-6), (25, -1e-6),
+                                (25, float("nan")), (25, float("inf"))):
+            with self.subTest(param_id=param_id, value=value):
+                printer = Printer()
+                control = motor.MotorControl(make_config(printer))
+                for callback in printer.nozzle.callbacks:
+                    callback()
+                control.auto_retry = False
+                printer.firmware.values[(0x82, param_id)] = value
+                control._handle_serial485_ready()
+                for _ in range(20):
+                    if control._startup_handler(100.) == printer.reactor.NEVER:
+                        break
+                self.assertFalse(control.is_ready)
+                self.assertIn("calibration", control._startup_error)
+
+    def test_offset_error_keeps_sign_and_precision_in_status(self):
+        self.printer.firmware.values[(0x85, 25)] = -2e-6
+        self.start()
+        entry = self.control._read_axis_calibration_status("e")
+        line = self.control._format_calibration_status_line(entry)
+        self.assertIn("offset_err=-0.000002 deg", line)
+        self.assertNotIn("UNSAFE", line)
+
     def test_unknown_or_near_zero_calibration_blocks_startup(self):
         self.control.auto_retry = False
         self.printer.firmware.values[(0x82, 9)] = 0.
