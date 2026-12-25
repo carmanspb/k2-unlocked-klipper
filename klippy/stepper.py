@@ -327,6 +327,17 @@ def parse_step_distance(config, units_in_radians=None, note_valid=False):
 # Stepper controlled rails
 ######################################################################
 
+DEFAULT_HOMING_SPEED = 5.
+
+def _homing_retract_distance(config):
+    default = 5.
+    if (config.get_name() in ('stepper_x', 'stepper_y')
+            and config.has_section('k2_homing_sequence')):
+        default = config.getsection('k2_homing_sequence').getfloat(
+            'xy_backoff', default, above=0.)
+    return config.getfloat('homing_retract_dist', default, minval=0.)
+
+
 # A motor control carriage with one (or more) steppers and one (or more)
 # endstops.
 class GenericPrinterRail:
@@ -363,13 +374,13 @@ class GenericPrinterRail:
                 "position_endstop in section '%s' must be between"
                 " position_min and position_max" % config.get_name())
         # Homing mechanics
-        self.homing_speed = config.getfloat('homing_speed', 5.0, above=0.)
+        self.homing_speed = config.getfloat(
+            'homing_speed', DEFAULT_HOMING_SPEED, above=0.)
         self.second_homing_speed = config.getfloat(
             'second_homing_speed', self.homing_speed/2., above=0.)
         self.homing_retract_speed = config.getfloat(
             'homing_retract_speed', self.homing_speed, above=0.)
-        self.homing_retract_dist = config.getfloat(
-            'homing_retract_dist', 5., minval=0.)
+        self.homing_retract_dist = _homing_retract_distance(config)
         self.homing_positive_dir = config.getboolean(
             'homing_positive_dir', None)
         if self.homing_positive_dir is None:

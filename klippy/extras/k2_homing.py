@@ -20,6 +20,7 @@ class ManagedHomingMixin:
     def _init_k2_homing(self, config):
         self.config = config
         self.active_hmove = None
+        self.debris_park = None
         self._standalone_session = False
         self.motor_fault_abort_reason = None
         self._session_active = False
@@ -32,6 +33,7 @@ class ManagedHomingMixin:
         self._abort_had_active_hmove = False
         self._abort_z_align_aborted = False
         self._abort_keep_z_enabled = False
+        self._debris_stop = False
         self._session_stall_mode_active = False
         self._reset_startup_motion_primes()
         self.printer.register_event_handler(
@@ -163,6 +165,8 @@ class ManagedHomingMixin:
     def _clear_active_hmove(self, hmove):
         if self.active_hmove is hmove:
             self.active_hmove = None
+            if self._debris_stop and not hmove.clean_external_stop:
+                self._debris_stop = False
             if self._abort_cleanup_pending:
                 self._abort_in_progress = True
                 try:
@@ -211,6 +215,7 @@ class ManagedHomingMixin:
         self._abort_had_active_hmove = False
         self._abort_z_align_aborted = False
         self._abort_keep_z_enabled = False
+        self._debris_stop = False
         self._session_stall_mode_active = False
         self.motor_fault_abort_reason = None
         return True
@@ -227,6 +232,7 @@ class ManagedHomingMixin:
         self._abort_had_active_hmove = False
         self._abort_z_align_aborted = False
         self._abort_keep_z_enabled = False
+        self._debris_stop = False
         self._session_stall_mode_active = False
         self.motor_fault_abort_reason = None
 
@@ -278,20 +284,49 @@ class ManagedHomingMixin:
             "persistent_faults": persistent_faults or {},
         }
 
+    def _can_hold_debris_park(self, status=None):
+        # Check before clearing latches: a concurrent motor fault must
+        # never be mistaken for a camera-only stop.
+        motor = self._lookup_motor_control()
+        try:
+            if status is None:
+                status = self._query_kinematic_protection()
+            if not status or not set(motor.kinematic_axes).issubset(status):
+                return False
+            if any(status[axis].get("active") is not False
+                   or status[axis].get("has_error") is not False
+                   for axis in motor.kinematic_axes):
+                return False
+            enables = self.printer.lookup_object("stepper_enable")
+            return all(enables.lookup_enable(name).is_motor_enabled()
+                       for name in ("stepper_x", "stepper_y"))
+        except Exception:
+            logging.exception("Could not verify motors after debris stop")
+            return False
+
+    def discard_debris_park(self):
+        if self.debris_park is not None:
+            self.debris_park = None
+            self._invalidate_kinematic_homing_state()
+
     def _finish_homing_abort(self):
+        self.debris_park = None
+        hold_xy = False
         try:
             z_align = self.printer.lookup_object("z_align", None)
             if z_align is not None:
                 z_align.invalidate_homing_state()
-            self._invalidate_kinematic_homing_state()
+                hold_xy = self._debris_stop and self._can_hold_debris_park()
             self._mark_motor_control_not_homing()
         finally:
             steppers = self.printer.lookup_object("stepper_enable")
-            if self._abort_keep_z_enabled:
-                steppers.set_motors_enable(
-                    ["stepper_x", "stepper_y"], False)
-            else:
-                steppers.motor_off()
+            if not hold_xy:
+                self._invalidate_kinematic_homing_state()
+                if self._abort_keep_z_enabled:
+                    steppers.set_motors_enable(
+                        ["stepper_x", "stepper_y"], False)
+                else:
+                    steppers.motor_off()
         protection_after_clear = {}
         persistent_faults = {}
         try:
@@ -310,6 +345,14 @@ class ManagedHomingMixin:
             _klog(
                 "failed restoring MOTOR_STALL_MODE DATA=2 "
                 "after abort", level=logging.exception)
+        if hold_xy:
+            if (self._debris_stop and not self._session_stall_mode_active
+                    and self._can_hold_debris_park(protection_after_clear)):
+                toolhead = self.printer.lookup_object("toolhead")
+                self.debris_park = tuple(toolhead.get_position())
+            else:
+                self._invalidate_kinematic_homing_state()
+                steppers.set_motors_enable(["stepper_x", "stepper_y"], False)
         if persistent_faults:
             self.motor_fault_abort_reason = (
                 "Persistent motor protection fault after abort cleanup (%s)"
@@ -338,6 +381,8 @@ class ManagedHomingMixin:
         self._abort_in_progress = True
         self._session_aborted = True
         self._abort_keep_z_enabled = bool(keep_z_enabled)
+        self._debris_stop = (keep_z_enabled and self.active_hmove is not None
+                             and detail == {"source": "bed_inspection"})
         self.motor_fault_abort_reason = reason
         z_align = self.printer.lookup_object("z_align", None)
         try:
@@ -359,6 +404,8 @@ class ManagedHomingMixin:
             self._abort_in_progress = False
 
     def request_motor_fault_abort(self, detail=None):
+        self._debris_stop = False
+        self.discard_debris_park()
         axes = ()
         source = None
         fault_summary = None
@@ -396,6 +443,8 @@ class ManagedHomingMixin:
                     "Motor protection recovery failed before homing: %s"
                     % (err,))
             self._check_homing_cancelled()
+            if recovery.get("active_before") or recovery.get("cleared"):
+                self.discard_debris_park()
             persistent = recovery.get("persistent_errors", {})
             if persistent:
                 reason = (

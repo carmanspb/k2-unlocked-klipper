@@ -33,6 +33,7 @@ class ZAlignTests(unittest.TestCase):
         align.retries = 2
         align.retry_tolerance = 10
         align.zmax = 350.
+        align.rise_end_z = None
         align.rise_distance = 340.
         align._phase_deadline = 130.
         align._state = 'mcu_wait'
@@ -43,6 +44,120 @@ class ZAlignTests(unittest.TestCase):
                                     for axis in ('z', 'z1')]
         align.printer.objects['motor_control'] = mock.Mock(
             kinematic_axes=('x', 'y', 'z', 'z1'))
+
+    def setup_clearance(self, readings):
+        a = self.align
+        a._state = "idle"
+        a._service_drop = None
+        a.endstop_pin_z = ["PA15", "PA8"][:len(readings[0])]
+        a._bottom_guard = mock.Mock()
+        a._bottom_guard.read.side_effect = readings
+        a._bottom_guard.get_steppers.return_value = [
+            mock.Mock() for _ in a.endstop_pin_z]
+        a._is_toolhead_z_homed = lambda: False
+        a._z_protection_active = mock.Mock(return_value=False)
+        a.printer.objects["homing"] = mock.Mock()
+        a.start_prepare = mock.Mock()
+        a.wait_prepare_complete = mock.Mock()
+        t = a._toolhead = a.printer.objects["toolhead"]
+        t.get_position.return_value = [8., 9., 45., 11.]
+        t.get_kinematics().max_z_velocity = 10.
+        return a
+
+    def test_all_switches_blocked_skip_descent(self):
+        for state in ((1,), (1, 1)):
+            a = self.setup_clearance([state, state])
+            a.prepare_xy_clearance(10.)
+            self.assertEqual(a._bottom_guard.read.call_count, 2)
+            a._bottom_guard.reset_steppers.assert_not_called()
+            a._toolhead.set_position.assert_not_called()
+            a.start_prepare.assert_not_called()
+            self.assertEqual(a._state, 'idle')
+
+    def test_split_switches_require_alignment_before_xy(self):
+        for state in ((0, 1), (1, 0)):
+            a = self.setup_clearance([state, state])
+            a.prepare_xy_clearance(10.)
+            a.start_prepare.assert_called_once_with()
+            a.wait_prepare_complete.assert_called_once_with()
+            a._bottom_guard.reset_steppers.assert_not_called()
+
+    def test_unstable_switch_or_motor_fault_blocks_xy(self):
+        a = self.setup_clearance([(0, 0), (1, 0)])
+        with self.assertRaisesRegex(RuntimeError, "Unstable"):
+            a.prepare_xy_clearance(10.)
+        a._bottom_guard.reset_steppers.assert_not_called()
+        a._z_protection_active.return_value = True
+        with self.assertRaisesRegex(RuntimeError, "Cannot verify"):
+            a.prepare_xy_clearance(10.)
+        a.start_prepare.assert_not_called()
+
+    def test_guarded_drop_and_switch_hit_preserve_unhomed_z(self):
+        for after in ((0,), (0, 0), (1,), (1, 1), (0, 1), (1, 0)):
+            with self.subTest(after=after), mock.patch(
+                    "extras.homing.HomingMove") as move:
+                a = self.setup_clearance([(0,) * len(after)] * 2 + [after] * 2)
+                move.return_value.triggered_endstops = (
+                    ("bottom",) if any(after) else ())
+                move.return_value.stepper_positions = [
+                    mock.Mock(start_pos=7, halt_pos=1207) for _ in after]
+                a.prepare_xy_clearance(12.)
+                move.return_value.homing_move.assert_called_once_with(
+                    [8., 9., 12., 11.], 10., probe_pos=True,
+                    check_triggered=False)
+                self.assertEqual(
+                    a.start_prepare.called, any(after) and not all(after))
+                self.assertEqual(
+                    a.wait_prepare_complete.called, a.start_prepare.called)
+                kin = a._toolhead.get_kinematics()
+                kin.clear_homing_state.assert_called_with('z')
+                a._toolhead.set_position.assert_called_with([8., 9., 45., 11.])
+
+    def test_service_rechecks_switches_and_reuses_only_unmoved_z(self):
+        for event in ("release", "position", "fault"):
+            with self.subTest(event=event), mock.patch(
+                    "extras.homing.HomingMove") as move:
+                a = self.setup_clearance([(0, 0)] * 10)
+                move.return_value.triggered_endstops = ()
+                move.return_value.stepper_positions = [
+                    mock.Mock(start_pos=0, halt_pos=3000) for _ in range(2)]
+                a.prepare_xy_clearance(30.)
+                a.prepare_xy_clearance(30., reuse=True)
+                self.assertEqual(a._bottom_guard.read.call_count, 6)
+                self.assertEqual(move.call_count, 1)
+                if event == "release":
+                    a._z_enable_changed(0., False)
+                elif event == "position":
+                    a._z_steppers()[1].get_mcu_position.return_value = 8
+                else:
+                    a._z_protection_active.return_value = True
+                    with self.assertRaises(RuntimeError):
+                        a.prepare_xy_clearance(30., reuse=True)
+                    a._z_protection_active.return_value = False
+                a.prepare_xy_clearance(30., reuse=True)
+                self.assertEqual(move.call_count, 2)
+
+    def test_short_travel_on_either_motor_prevents_xy(self):
+        with mock.patch("extras.homing.HomingMove") as move:
+            a = self.setup_clearance([(0, 0)] * 4)
+            move.return_value.triggered_endstops = ()
+            move.return_value.stepper_positions = [
+                mock.Mock(start_pos=0, halt_pos=count) for count in (1000, 900)]
+            with self.assertRaisesRegex(RuntimeError, "Incomplete Z"):
+                a.prepare_xy_clearance(10.)
+
+    def test_abort_or_lost_switch_does_not_grant_clearance(self):
+        for error in (RuntimeError("cancelled"), None):
+            with mock.patch("extras.homing.HomingMove") as move:
+                a = self.setup_clearance([(0, 0)] * 4)
+                move.return_value.homing_move.side_effect = error
+                move.return_value.triggered_endstops = ("bottom",)
+                with self.assertRaisesRegex(
+                        RuntimeError, "cancelled|did not stay"):
+                    a.prepare_xy_clearance(10.)
+                kin = a._toolhead.get_kinematics()
+                kin.clear_homing_state.assert_called_with('z')
+                a.start_prepare.assert_not_called()
 
     def test_success_applies_only_prepared_reference(self):
         align = self.align
@@ -123,7 +238,7 @@ class ZHomingIntegrationTests(unittest.TestCase):
 
 
 class ZConfigTests(unittest.TestCase):
-    def build(self, directory, single_z=False):
+    def build(self, directory, single_z=False, **settings):
         printer = Printer()
         printer.config_error = RuntimeError
         printer.get_start_args = lambda: {
@@ -136,6 +251,7 @@ class ZConfigTests(unittest.TestCase):
                               else 'x, y, z, z1'},
             'stepper_z': {'step_pin': 'PA1', 'dir_pin': '!PA2'},
             'stepper_z1': {'step_pin': 'PA3', 'dir_pin': 'PA4'}})
+        parser.read_dict({'z_align': settings})
         config = ConfigWrapper(printer, parser, {}, 'z_align')
         mcu = printer.objects['mcu']
         printer.objects['pins'] = PrinterPins()
@@ -146,6 +262,7 @@ class ZConfigTests(unittest.TestCase):
         axes = ('z',) if single_z else ('z', 'z1')
         steppers = [printer.steppers[axis] for axis in axes]
         for stepper in steppers:
+            stepper.get_mcu.return_value = mcu
             stepper.get_step_dist.return_value = .01
             stepper.get_pulse_duration.return_value = (.000002, False)
         kin = printer.objects['toolhead'].get_kinematics()
@@ -156,6 +273,98 @@ class ZConfigTests(unittest.TestCase):
         printer.objects['motor_control'] = mock.Mock(
             kinematic_axes=('x', 'y') if single_z else ('x', 'y', 'z', 'z1'))
         return z_align.ZAlign(config), printer
+
+    def test_configured_rise_endpoint_and_legacy_distance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for height in (350, 300, 260):
+                align, _ = self.build(directory, zmax=height, rise_end_z=12)
+                self.assertEqual(align.rise_distance, height - 12)
+            align, _ = self.build(directory, zmax=300, rise_distance=287)
+            self.assertEqual(align.rise_distance, 287)
+            with self.assertRaisesRegex(configparser.Error, 'only one'):
+                self.build(directory, rise_distance=290, rise_end_z=10)
+
+    def test_bottom_inputs_use_one_dispatch_and_configured_polarity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for inactive in (0, 1):
+                align, printer = self.build(directory, zes_untrig=inactive)
+                align._handle_connect()
+                guard = align._bottom_guard
+                self.assertEqual(len(guard.get_steppers()), 2)
+                dispatch = guard.dispatch
+                dispatch.start = mock.Mock()
+                dispatch.stop = mock.Mock()
+                dispatch.wait_end = mock.Mock()
+                main = printer.objects["mcu"]
+                main.is_fileoutput.return_value = False
+                main.print_time_to_clock.side_effect = lambda t: int(t * 1e6)
+                for pin in guard.inputs:
+                    pin._home_cmd = mock.Mock()
+                    pin._query_cmd = mock.Mock()
+                    pin._query_cmd.send.return_value = {"pin_value": inactive}
+                self.assertEqual(guard.read(1.), (0, 0))
+                guard.inputs[1]._query_cmd.send.return_value = {
+                    "pin_value": 1 - inactive}
+                self.assertEqual(guard.read(1.), (0, 1))
+                guard.home_start(1., .000015, 4, .0001)
+                dispatch.start.assert_called_once_with(1.)
+                for pin in guard.inputs:
+                    args = pin._home_cmd.send.call_args.args[0]
+                    self.assertEqual(
+                        args[5:7], [1-inactive, dispatch.get_oid()])
+                reasons = z_align.mcu.MCU_trsync
+                dispatch.stop.return_value = reasons.REASON_ENDSTOP_HIT
+                self.assertEqual(guard.home_wait(2.), 2.)
+                for pin in guard.inputs:
+                    self.assertEqual(pin._home_cmd.send.call_args.args[0][3], 0)
+                dispatch.stop.return_value = reasons.REASON_PAST_END_TIME
+                self.assertEqual(guard.home_wait(2.), 0.)
+                dispatch.stop.return_value = reasons.REASON_COMMS_TIMEOUT
+                with self.assertRaisesRegex(RuntimeError, "guard failed"):
+                    guard.home_wait(2.)
+
+    def test_pro_xy_clearance_reads_single_active_low_pin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            a, printer = self.build(directory, single_z=True, zmax=300,
+                                    rise_end_z=10, quick_speed=15,
+                                    slow_speed=6.2)
+            printer.steppers['z'].get_step_dist.return_value = 8 / (3200 * 3.2)
+            a._handle_connect()
+            guard = a._bottom_guard
+            self.assertEqual(guard.get_steppers(), [printer.steppers['z']])
+            pin, = guard.inputs
+            self.assertEqual(pin._pin, 'PA15')
+            printer.objects['mcu'].is_fileoutput.return_value = False
+            printer.objects['homing'] = mock.Mock()
+            toolhead = printer.objects['toolhead']
+            toolhead.get_position.return_value = [150., 150., 0., 0.]
+            kin = toolhead.get_kinematics()
+            kin.get_status.return_value = {'homed_axes': ''}
+            kin.max_z_velocity = 10.
+            guard.reset_steppers = mock.Mock()
+            a.start_prepare = mock.Mock()
+            pin._query_cmd = mock.Mock()
+            for levels in ((0, 0), (1, 1, 1, 1), (1, 1, 0, 0)):
+                with self.subTest(levels=levels), mock.patch(
+                        'extras.homing.HomingMove') as move:
+                    pin._query_cmd.send.side_effect = [
+                        {'pin_value': level} for level in levels]
+                    move.return_value.triggered_endstops = (
+                        ('bottom',) if levels[-1] == 0 else ())
+                    move.return_value.stepper_positions = [
+                        mock.Mock(start_pos=0, halt_pos=38400)]
+                    a.prepare_xy_clearance(30.)
+                    if levels[0] == 0:
+                        move.assert_not_called()
+                        guard.reset_steppers.assert_not_called()
+                    else:
+                        move.return_value.homing_move.assert_called_once_with(
+                            [150., 150., 30., 0.], 10., probe_pos=True,
+                            check_triggered=False)
+                        kin.clear_homing_state.assert_called_with('z')
+                    a.start_prepare.assert_not_called()
+            motor = printer.objects['motor_control']
+            motor.query_kinematic_protection_status.assert_not_called()
 
     def test_single_z_uses_one_bottom_switch_without_motor_controller_z(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -404,6 +613,47 @@ class ZRiseTests(unittest.TestCase):
         align._z_tilt.z_helper.adjust_steppers.assert_called_once_with(
             [0., .125], 10.)
 
+    def simulate_rise(self, move, abort=False):
+        toolhead = self.align._toolhead
+        queue = toolhead.motion_queuing
+        queue.check_drip_timing.return_value = 10.
+        ffi, lib = z_align.chelper.get_ffi()
+        trapq = ffi.gc(lib.trapq_alloc(), lib.trapq_free)
+        toolhead.get_trapq.return_value = trapq
+
+        def run(target, speed, **kwargs):
+            if queue.unregister_flush_callback.called:
+                return
+            callback, = queue.register_flush_callback.call_args.args
+            # Accelerate for one second to 20 mm/s, then brake symmetrically.
+            cruise = (350. - target[2]) / 20. - 1.
+            lib.trapq_append(trapq, 10., 1., cruise, 1., 100., 100., 350.,
+                             0., 0., -1., 0., 20., 20.)
+            callback(24.949, 24.95)
+            fan = self.align.printer.objects['fan_generic auxiliary_fan'].fan
+            fan.set_speed.assert_not_called()
+            if abort:
+                move.triggered_endstops = ('z',)
+                return
+            callback(25.019, 25.02)
+            callback(11.999 + cruise, 12. + cruise)
+        move.homing_move.side_effect = run
+
+    def test_abort_before_blow_height_never_queues_fan(self):
+        align = self.align
+        align.blow_bed = True
+        side = align.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
+        move = mock.Mock(triggered_endstops=())
+        self.simulate_rise(move, abort=True)
+        with mock.patch('extras.homing.HomingMove', return_value=move):
+            with self.assertRaisesRegex(RuntimeError, 'Z prep safety stop'):
+                align.perform_blocking_rise()
+        side.fan.set_speed.assert_not_called()
+        side.fan.set_speed_from_command.assert_not_called()
+        queue = align._toolhead.motion_queuing
+        queue.unregister_flush_callback.assert_called_once_with(
+            *queue.register_flush_callback.call_args.args)
+
     def test_monitored_rise_blows_side_fan_and_slows_near_bed(self):
         align = self.align
         align.blow_bed = True
@@ -411,9 +661,12 @@ class ZRiseTests(unittest.TestCase):
         side.fan.max_power = .5
         side.fan.get_status.return_value = {'speed': .35}
         move = mock.Mock(triggered_endstops=())
+        self.simulate_rise(move)
+
+        align.rise_slow_start_z = None
 
         def center():
-            side.fan.set_speed_from_command.assert_called_once_with(1.)
+            side.fan.set_speed.assert_called_once_with(1., 25.)
             self.assertEqual(move.homing_move.call_args.args[0][2], 30.)
             align._toolhead.get_position.return_value = [175., 175., 30., 0.]
 
@@ -421,17 +674,13 @@ class ZRiseTests(unittest.TestCase):
             self.assertTrue(align.perform_blocking_rise(
                 travel_at=(30., center)))
         self.assertEqual(move.homing_move.call_args_list, [
-            mock.call([100., 100., 60., 0.], 50., triggered=True,
-                      check_triggered=False),
             mock.call([100., 100., 30., 0.], 50., triggered=True,
-                      check_triggered=False),
-            mock.call([175., 175., 25., 0.], 50., triggered=True,
                       check_triggered=False),
             mock.call([175., 175., 10., 0.], 10., triggered=True,
                       check_triggered=False),
         ])
         self.assertEqual(side.fan.set_speed_from_command.call_args_list,
-                         [mock.call(1.), mock.call(.7)])
+                         [mock.call(.7)])
 
     def test_center_at_blow_height_keeps_remaining_moves_vertical(self):
         align = self.align
@@ -458,9 +707,10 @@ class ZRiseTests(unittest.TestCase):
         side.fan.max_power = 1.
         side.fan.get_status.return_value = {'speed': .2}
         move = mock.Mock(triggered_endstops=())
+        self.simulate_rise(move)
 
         def blocked():
-            side.fan.set_speed_from_command.assert_called_once_with(1.)
+            side.fan.set_speed.assert_called_once_with(1., 25.5)
             raise RuntimeError("travel blocked")
 
         with mock.patch('extras.homing.HomingMove', return_value=move):
@@ -478,6 +728,7 @@ class ZRiseTests(unittest.TestCase):
         side.fan.max_power = 1.
         side.fan.get_status.return_value = {'speed': .2}
         move = mock.Mock(triggered_endstops=())
+        self.simulate_rise(move)
         count = [0]
         def abort_after_first_stage():
             count[0] += 1
@@ -488,7 +739,7 @@ class ZRiseTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'debris detected'):
                 align.perform_blocking_rise()
         self.assertEqual(side.fan.set_speed_from_command.call_args_list,
-                         [mock.call(1.), mock.call(.2)])
+                         [mock.call(.2)])
 
     def test_safety_trigger_invalidates_z_and_restores_limits(self):
         move = mock.Mock(triggered_endstops=('probe',))
@@ -505,6 +756,68 @@ class ZRiseTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'Invalid targeted'):
                     self.align.perform_blocking_rise(target_z=target)
             move.assert_not_called()
+
+    def test_known_rise_from_blow_height_starts_fan_with_first_segment(self):
+        align = self.align
+        align._is_toolhead_z_homed = lambda: True
+        toolhead = align._toolhead
+        toolhead.get_position.return_value = [100., 370., 60., 0.]
+        align.blow_bed = True
+        side = align.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
+        side.fan.max_power = 1.
+        side.fan.get_status.return_value = {'speed': .3}
+        queue = toolhead.motion_queuing
+        queue.check_drip_timing.return_value = 10.
+        ffi, lib = z_align.chelper.get_ffi()
+        trapq = ffi.gc(lib.trapq_alloc(), lib.trapq_free)
+        toolhead.get_trapq.return_value = trapq
+        lib.trapq_append(trapq, 10., 1., .5, 1., 100., 370., 60.,
+                         0., 0., -1., 0., 20., 20.)
+        move = mock.Mock(triggered_endstops=())
+
+        def run(target, speed, **kwargs):
+            side.fan.set_speed_from_command.assert_not_called()
+            if target[2] == 30.:
+                callback, = queue.register_flush_callback.call_args.args
+                callback(9.999, 10.)
+            side.fan.set_speed.assert_called_once_with(1., 10.)
+
+        def center():
+            side.fan.set_speed_from_command.assert_not_called()
+            self.assertEqual(move.homing_move.call_count, 1)
+            toolhead.get_position.return_value = [175., 175., 30., 0.]
+
+        move.homing_move.side_effect = run
+        with mock.patch('extras.homing.HomingMove', return_value=move):
+            align.perform_known_z_rise(30., center_head=center)
+        self.assertEqual(move.homing_move.call_args_list, [
+            mock.call([100., 370., 30., 0.], 50., triggered=True,
+                      check_triggered=False),
+            mock.call([175., 175., 10., 0.], 10., triggered=True,
+                      check_triggered=False)])
+        side.fan.set_speed_from_command.assert_called_once_with(.3)
+
+    def test_known_rise_center_abort_restores_fan_without_approach(self):
+        align = self.align
+        align._is_toolhead_z_homed = lambda: True
+        align._toolhead.get_position.return_value = [100., 370., 350., 0.]
+        align.blow_bed = True
+        side = align.printer.objects['fan_generic auxiliary_fan'] = mock.Mock()
+        side.fan.max_power = 1.
+        side.fan.get_status.return_value = {'speed': .2}
+        move = mock.Mock(triggered_endstops=())
+        self.simulate_rise(move)
+
+        def center():
+            side.fan.set_speed.assert_called_once_with(1., 25.)
+            side.fan.set_speed_from_command.assert_not_called()
+            align._z_protection_active = lambda: True
+
+        with mock.patch('extras.homing.HomingMove', return_value=move):
+            with self.assertRaisesRegex(RuntimeError, 'aborted during homing'):
+                align.perform_known_z_rise(30., center_head=center)
+        move.homing_move.assert_called_once()
+        side.fan.set_speed_from_command.assert_called_once_with(.2)
 
     def test_known_z_rise_preserves_reference_and_limits(self):
         align = self.align
@@ -524,6 +837,19 @@ class ZRiseTests(unittest.TestCase):
         align._apply_tilt_bias.assert_not_called()
         kin = align._toolhead.get_kinematics()
         self.assertEqual((kin.max_z_velocity, kin.max_z_accel), (20., 50.))
+
+    def test_pad_rise_monitors_contact_without_running_blow_off(self):
+        align = self.align
+        align._is_toolhead_z_homed = lambda: True
+        align._toolhead.get_position.return_value = [198., 354., 175., 0.]
+        align._rise_fan = mock.Mock()
+        move = mock.Mock(triggered_endstops=("probe",))
+        with mock.patch("extras.homing.HomingMove", return_value=move):
+            with self.assertRaisesRegex(RuntimeError, "endstop triggered"):
+                align.perform_known_z_rise(30., blow_off=False)
+        align._rise_fan.assert_not_called()
+        align._toolhead.get_kinematics().clear_homing_state.assert_called_with(
+            "z")
 
     def test_known_z_rise_rejects_invalid_or_downward_target(self):
         align = self.align

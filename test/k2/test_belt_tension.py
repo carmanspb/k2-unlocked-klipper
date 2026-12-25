@@ -20,6 +20,8 @@ class BeltTensionTest(unittest.TestCase):
         printer.get_reactor.return_value.monotonic.return_value = 0.
         printer.objects["gcode"] = mock.Mock()
         printer.objects["z_align"] = mock.Mock(zmax=350.)
+        printer.objects["k2_homing_sequence"] = mock.Mock(
+            center_height=30., xy_service_speed=120., z_service_speed=5.)
         printer.objects["stepper_enable"] = mock.Mock()
         printer.objects["force_move"] = mock.Mock()
         self.bus = mock.Mock()
@@ -147,7 +149,7 @@ class BeltTensionTest(unittest.TestCase):
         self.driver.cmd_adjust(self.command)
         self.assertEqual(events, ["G28 X Y", "read X", "read Y",
                                   "settle", "adjust X"])
-        toolhead.manual_move.assert_called_once_with([225., 345.], 60.)
+        toolhead.manual_move.assert_called_once_with([225., 345.], 120.)
         toolhead.get_position.assert_not_called()
         self.assertEqual(
             self.driver.printer.objects[
@@ -167,6 +169,7 @@ class BeltTensionTest(unittest.TestCase):
         toolhead.get_position.return_value = [0., 0., 10., 0.]
         self.driver.printer.objects["z_align"].get_status.return_value = {
             "bottom_z": 355., "z_limit": 357.5}
+        toolhead.get_kinematics().max_z_velocity = 30.
         motion = mock.Mock()
         motion.attach_mock(toolhead.manual_move, "move")
         motion.attach_mock(toolhead.wait_moves, "wait")
@@ -176,11 +179,12 @@ class BeltTensionTest(unittest.TestCase):
         self.driver._prepare_bed_and_head(self.command, toolhead)
         self.assertEqual(motion.mock_calls, [
             mock.call.wait(),
+            mock.call.move([None, None, 320.], 30.),
             mock.call.move([None, None, 355.], 5.),
             mock.call.wait(),
             mock.call.gcode("G28 X Y"),
             mock.call.wait(),
-            mock.call.move([225., 345.], 60.),
+            mock.call.move([225., 345.], 120.),
             mock.call.wait(),
             mock.call.enable(["stepper_x", "stepper_y"], False)])
 
@@ -195,8 +199,25 @@ class BeltTensionTest(unittest.TestCase):
         self.driver.printer.objects["z_align"].get_status.return_value = {
             "bottom_z": None, "z_limit": 352.5}
         self.driver._prepare_bed_and_head(self.command, toolhead)
-        self.assertEqual(toolhead.manual_move.call_args_list[0],
+        self.assertEqual(toolhead.manual_move.call_args_list[-2],
                          mock.call([None, None, 350.], 5.))
+
+    def test_near_bottom_uses_only_final_speed_and_custom_park(self):
+        toolhead = mock.Mock()
+        toolhead.get_status.return_value = {
+            "homed_axes": "xyz", "axis_minimum": (0., 0., 0.),
+            "axis_maximum": (350., 350., 352.5)}
+        toolhead.get_position.return_value = [0., 0., 340., 0.]
+        printer = self.driver.printer
+        printer.objects["z_align"].get_status.return_value = {
+            "bottom_z": 349., "z_limit": 351.5}
+        printer.objects["k2_homing_sequence"].z_service_speed = 4.
+        driver = belt.load_config(config_for(printer, "k2_belt_tension", {
+            "settle_park": "210, 330", "tensioner_max_travel_mm": 4.25}))
+        driver._prepare_bed_and_head(self.command, toolhead)
+        self.assertEqual(toolhead.manual_move.call_args_list, [
+            mock.call([None, None, 349.], 4.),
+            mock.call([210., 330.], 120.)])
 
     def test_adjustment_disabled_before_sending_bus_requests(self):
         with self.assertRaisesRegex(RuntimeError, "needs printer"):

@@ -61,6 +61,10 @@ class K2BeltTension:
         }
         if self.addresses["X"] == self.addresses["Y"]:
             raise config.error("Belt tensioners must have distinct addresses")
+        self.park_x, self.park_y = config.getfloatlist(
+            "settle_park", (SETTLE_PARK_X, SETTLE_PARK_Y), count=2)
+        if not all(math.isfinite(v) for v in (self.park_x, self.park_y)):
+            raise config.error("settle_park must contain finite coordinates")
         self.target = config.getfloat("target_tension", 140., above=0.)
         self.tolerance = config.getfloat("tension_tolerance", .02,
                                          above=0., below=1.)
@@ -213,6 +217,7 @@ class K2BeltTension:
     def _prepare_bed_and_head(self, gcmd, toolhead):
         toolhead.wait_moves()
         status = toolhead.get_status(self.reactor.monotonic())
+        sequence = self.printer.lookup_object("k2_homing_sequence", None)
         if "z" in status["homed_axes"]:
             z_align = self.printer.lookup_object("z_align")
             z_status = z_align.get_status(self.reactor.monotonic())
@@ -222,7 +227,18 @@ class K2BeltTension:
             # Park at the switch rather than using the extra travel past it.
             target_z = min(bottom_z, z_status["z_limit"])
             if target_z > toolhead.get_position()[2]:
-                toolhead.manual_move([None, None, target_z], 5.)
+                if sequence is not None:
+                    # Never accelerate into the bottom switch region.
+                    approach = (min(bottom_z, z_align.zmax)
+                                - sequence.center_height)
+                    if toolhead.get_position()[2] < approach < target_z:
+                        speed = toolhead.get_kinematics().max_z_velocity
+                        toolhead.manual_move([None, None, approach], speed)
+                    speed = sequence.z_service_speed
+                else:
+                    rail = toolhead.get_kinematics().rails[2]
+                    speed = rail.get_homing_info().speed
+                toolhead.manual_move([None, None, target_z], speed)
                 toolhead.wait_moves()
         try:
             self.gcode.run_script_from_command("G28 X Y")
@@ -231,14 +247,19 @@ class K2BeltTension:
             if "xy" not in status["homed_axes"]:
                 raise gcmd.error("X and Y must home before belt tensioning")
             minimum, maximum = status["axis_minimum"], status["axis_maximum"]
-            if (SETTLE_PARK_X - SETTLE_SWEEP_MM / 2. < minimum[0]
-                    or SETTLE_PARK_X + SETTLE_SWEEP_MM / 2. > maximum[0]
-                    or SETTLE_PARK_Y - SETTLE_SWEEP_MM > maximum[1]
-                    or SETTLE_PARK_Y - SETTLE_SWEEP_MM < minimum[1]
-                    or SETTLE_PARK_Y > maximum[1]):
+            if (self.park_x - SETTLE_SWEEP_MM / 2. < minimum[0]
+                    or self.park_x + SETTLE_SWEEP_MM / 2. > maximum[0]
+                    or self.park_y - SETTLE_SWEEP_MM > maximum[1]
+                    or self.park_y - SETTLE_SWEEP_MM < minimum[1]
+                    or self.park_y > maximum[1]):
                 raise gcmd.error("XY travel does not include the belt "
                                  "settling positions")
-            toolhead.manual_move([SETTLE_PARK_X, SETTLE_PARK_Y], 60.)
+            if sequence is not None:
+                speed = sequence.xy_service_speed
+            else:
+                rails = toolhead.get_kinematics().rails[:2]
+                speed = min(r.get_homing_info().speed for r in rails)
+            toolhead.manual_move([self.park_x, self.park_y], speed)
             toolhead.wait_moves()
         finally:
             # Relax the belts without discarding a known bed position.
