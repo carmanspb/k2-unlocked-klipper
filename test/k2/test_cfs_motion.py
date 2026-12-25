@@ -95,8 +95,9 @@ class NozzleCleanClearanceTests(unittest.TestCase):
         self.homing.is_homing_session_aborted.return_value = False
         self.align = mock.Mock()
         self.align.get_status.return_value = {'state': 'idle'}
-        self.objects = objects = {'toolhead': self.toolhead, 'homing': self.homing,
+        objects = {'toolhead': self.toolhead, 'homing': self.homing,
                    'z_align': self.align}
+        self.objects = objects
         self.box.printer = mock.Mock()
         self.box.printer.lookup_object.side_effect = (
             lambda name, default=None: objects.get(name, default))

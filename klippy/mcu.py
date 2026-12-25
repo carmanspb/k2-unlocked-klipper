@@ -352,7 +352,8 @@ class MCU_endstop:
         self._home_cmd = self._query_cmd = None
         self._mcu.register_config_callback(self._build_config)
         self._rest_ticks = 0
-        self._dispatch = dispatch if dispatch is not None else TriggerDispatch(mcu)
+        self._dispatch = (dispatch if dispatch is not None
+                          else TriggerDispatch(mcu))
     def get_mcu(self):
         return self._mcu
     def add_stepper(self, stepper):

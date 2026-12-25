@@ -140,7 +140,8 @@ class PrintWarmup:
         maximum = toolhead.get_kinematics().rails[2].get_range()[1]
         middle = maximum / 2.
         if toolhead.get_position()[2] < middle:
-            toolhead.manual_move([None, None, middle], bed_drop_speed(self.printer))
+            toolhead.manual_move(
+                [None, None, middle], bed_drop_speed(self.printer))
             toolhead.wait_moves()
 
     def _heat_chamber(self, gcmd, bed, bed_target, chamber_target, assist,

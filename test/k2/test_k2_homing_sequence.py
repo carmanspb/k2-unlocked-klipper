@@ -458,7 +458,8 @@ class K2HomingTest(unittest.TestCase):
         self.assertEqual(sequence.xy_backoff, 8.)
         for axis, distance in zip("xyz", (8., 8., 0.)):
             section = config.getsection("stepper_" + axis)
-            self.assertEqual(stepper._homing_retract_distance(section), distance)
+            self.assertEqual(
+                stepper._homing_retract_distance(section), distance)
         config.fileconfig.set("stepper_x", "homing_retract_dist", "6")
         self.assertEqual(stepper._homing_retract_distance(
             config.getsection("stepper_x")), 6.)
@@ -654,7 +655,8 @@ class K2HomingTest(unittest.TestCase):
         self.sequence._track_xy()
         self.native.discard_debris_park.side_effect = (
             lambda: setattr(self.native, "debris_park", None))
-        callback, = enables.lookup_enable.return_value.register_state_callback.call_args.args
+        enable = enables.lookup_enable.return_value
+        callback, = enable.register_state_callback.call_args.args
         callback(5., False)
         callback(6., True)
         watch.cmd_RETRY_BED_INSPECTION(mock.Mock())

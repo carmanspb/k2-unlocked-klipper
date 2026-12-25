@@ -126,7 +126,8 @@ class K2Homing:
         standby = not cool_nozzle and self._standby()
         homed = toolhead.get_status(self.reactor.monotonic())["homed_axes"]
         refresh_z = (print_start and "z" in homed
-                     and self.printer.lookup_object("z_align", None) is not None)
+                     and self.printer.lookup_object(
+                         "z_align", None) is not None)
         axes = [axis for axis in "yxz"
                 if gcmd.get(axis.upper(), None) is not None]
         if not axes:

@@ -96,14 +96,18 @@ class ZAlignTests(unittest.TestCase):
             with self.subTest(after=after), mock.patch(
                     "extras.homing.HomingMove") as move:
                 a = self.setup_clearance([(0,) * len(after)] * 2 + [after] * 2)
-                move.return_value.triggered_endstops = ("bottom",) if any(after) else ()
+                move.return_value.triggered_endstops = (
+                    ("bottom",) if any(after) else ())
                 move.return_value.stepper_positions = [
                     mock.Mock(start_pos=7, halt_pos=1207) for _ in after]
                 a.prepare_xy_clearance(12.)
                 move.return_value.homing_move.assert_called_once_with(
-                    [8., 9., 12., 11.], 10., probe_pos=True, check_triggered=False)
-                self.assertEqual(a.start_prepare.called, any(after) and not all(after))
-                self.assertEqual(a.wait_prepare_complete.called, a.start_prepare.called)
+                    [8., 9., 12., 11.], 10., probe_pos=True,
+                    check_triggered=False)
+                self.assertEqual(
+                    a.start_prepare.called, any(after) and not all(after))
+                self.assertEqual(
+                    a.wait_prepare_complete.called, a.start_prepare.called)
                 kin = a._toolhead.get_kinematics()
                 kin.clear_homing_state.assert_called_with('z')
                 a._toolhead.set_position.assert_called_with([8., 9., 45., 11.])
@@ -123,9 +127,11 @@ class ZAlignTests(unittest.TestCase):
                 a = self.setup_clearance([(0, 0)] * 4)
                 move.return_value.homing_move.side_effect = error
                 move.return_value.triggered_endstops = ("bottom",)
-                with self.assertRaisesRegex(RuntimeError, "cancelled|did not stay"):
+                with self.assertRaisesRegex(
+                        RuntimeError, "cancelled|did not stay"):
                     a.prepare_xy_clearance(10.)
-                a._toolhead.get_kinematics().clear_homing_state.assert_called_with('z')
+                kin = a._toolhead.get_kinematics()
+                kin.clear_homing_state.assert_called_with('z')
                 a.start_prepare.assert_not_called()
 
     def test_success_applies_only_prepared_reference(self):
@@ -266,19 +272,21 @@ class ZConfigTests(unittest.TestCase):
                 dispatch.wait_end = mock.Mock()
                 main = printer.objects["mcu"]
                 main.is_fileoutput.return_value = False
-                main.print_time_to_clock.side_effect = lambda t: int(t * 1000000)
+                main.print_time_to_clock.side_effect = lambda t: int(t * 1e6)
                 for pin in guard.inputs:
                     pin._home_cmd = mock.Mock()
                     pin._query_cmd = mock.Mock()
                     pin._query_cmd.send.return_value = {"pin_value": inactive}
                 self.assertEqual(guard.read(1.), (0, 0))
-                guard.inputs[1]._query_cmd.send.return_value = {"pin_value": 1-inactive}
+                guard.inputs[1]._query_cmd.send.return_value = {
+                    "pin_value": 1 - inactive}
                 self.assertEqual(guard.read(1.), (0, 1))
                 guard.home_start(1., .000015, 4, .0001)
                 dispatch.start.assert_called_once_with(1.)
                 for pin in guard.inputs:
                     args = pin._home_cmd.send.call_args.args[0]
-                    self.assertEqual(args[5:7], [1-inactive, dispatch.get_oid()])
+                    self.assertEqual(
+                        args[5:7], [1-inactive, dispatch.get_oid()])
                 reasons = z_align.mcu.MCU_trsync
                 dispatch.stop.return_value = reasons.REASON_ENDSTOP_HIT
                 self.assertEqual(guard.home_wait(2.), 2.)
@@ -293,7 +301,8 @@ class ZConfigTests(unittest.TestCase):
     def test_pro_xy_clearance_reads_single_active_low_pin(self):
         with tempfile.TemporaryDirectory() as directory:
             a, printer = self.build(directory, single_z=True, zmax=300,
-                                    rise_end_z=10, quick_speed=15, slow_speed=6.2)
+                                    rise_end_z=10, quick_speed=15,
+                                    slow_speed=6.2)
             printer.steppers['z'].get_step_dist.return_value = 8 / (3200 * 3.2)
             a._handle_connect()
             guard = a._bottom_guard

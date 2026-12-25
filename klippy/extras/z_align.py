@@ -236,10 +236,12 @@ class ZAlign:
             "rise_end_z", None, above=0., below=self.zmax)
         if self.rise_end_z is None:
             # Preserve the distance and repeat-home floor of legacy profiles.
-            self.rise_distance = config.getfloat("rise_distance", 340., above=0.)
+            self.rise_distance = config.getfloat(
+                "rise_distance", 340., above=0.)
         else:
             if config.get("rise_distance", None) is not None:
-                raise config.error("Specify only one of rise_end_z or rise_distance")
+                raise config.error(
+                    "Specify only one of rise_end_z or rise_distance")
             self.rise_distance = self.zmax - self.rise_end_z
         for name in ("fast_drop_speed", "settle_drop_speed", "mcu_rising_dist",
                      "rise_distance", "rise_speed", "rise_slow_start_z",
@@ -1032,7 +1034,8 @@ class ZAlign:
                 toolhead.set_position(original)
             homing._check_homing_cancelled()
             if self._z_protection_active():
-                raise self.printer.command_error("Z protection during XY clearance")
+                raise self.printer.command_error(
+                    "Z protection during XY clearance")
             switches = self._read_bottom(homing)
             if all(switches):
                 return
@@ -1044,7 +1047,8 @@ class ZAlign:
                 positions = move.stepper_positions
                 if len(positions) != len(switches) or any(
                         abs((sp.halt_pos - sp.start_pos) * self._step_distance
-                            - distance) > self._step_distance for sp in positions):
+                            - distance) > self._step_distance
+                        for sp in positions):
                     raise self.printer.command_error(
                         "Incomplete Z clearance move")
                 return
@@ -1223,7 +1227,8 @@ class ZAlign:
     def _rise_fan(self, start_z, target_z):
         if not self.blow_bed or not target_z < self.blow_bed_start_z <= start_z:
             return None
-        auxiliary = self.printer.lookup_object("fan_generic auxiliary_fan", None)
+        auxiliary = self.printer.lookup_object(
+            "fan_generic auxiliary_fan", None)
         if auxiliary is None:
             raise self.printer.command_error(
                 "BLOW_BED requires fan_generic auxiliary_fan")

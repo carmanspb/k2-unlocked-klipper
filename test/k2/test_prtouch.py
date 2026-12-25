@@ -391,7 +391,8 @@ class PRTouchTests(unittest.TestCase):
 
     def test_precise_home_cleans_after_k2_initial_home_wipe(self):
         self.printer.objects['k2_homing_sequence'] = mock.Mock(
-            probe_max_temperature=150., clearance=5., travel_clearance=30., xy_service_speed=120.)
+            probe_max_temperature=150., clearance=5., travel_clearance=30.,
+            xy_service_speed=120.)
         self.printer.objects["z_align"] = mock.Mock(fast_drop_speed=15.)
         self.printer.objects["toolhead"].get_kinematics().max_z_velocity = 10.
         heaters = self.printer.objects['heaters'] = mock.Mock()
