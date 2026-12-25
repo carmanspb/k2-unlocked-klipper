@@ -73,7 +73,8 @@ class PadTests(unittest.TestCase):
         printer.gcode.create_gcode_command.side_effect = self.command
         printer.gcode.run_script_from_command.side_effect = self.run_script
         printer.objects['k2_homing_sequence'] = mock.Mock(
-            clearance=5., travel_clearance=60., probe_max_temperature=150.)
+            clearance=5., travel_clearance=30., xy_service_speed=120.,
+            z_service_speed=5., probe_max_temperature=150.)
         printer.objects['k2_print_warmup'] = mock.Mock(
             max_chamber_target=60., warmup=mock.Mock(
                 side_effect=lambda *args: args[-1](lambda: None)))
@@ -329,6 +330,47 @@ class PadTests(unittest.TestCase):
         self.assertNotIn('final', self.events)
         self.assertEqual(self.events[-1], 'M104 S140')
 
+    def test_chamber_return_stages_at_clearance_before_pad_contact(self):
+        for center in (150, 175):
+            with self.subTest(center=center):
+                self.build(center, 'right')
+                self.route_cleaning()
+                self.position[2] = float(center)
+                align = self.printer.objects['z_align'] = mock.Mock(
+                    fast_drop_speed=15.)
+
+                def rise(height, blow_off):
+                    self.assertFalse(blow_off)
+                    self.assertEqual(self.position[1], self.pad_y)
+                    self.assertEqual(self.contacts, [])
+                    self.move([None, None, height], 10.)
+
+                align.perform_known_z_rise.side_effect = rise
+                self.invoke()
+                align.perform_known_z_rise.assert_called_once_with(
+                    30., blow_off=False)
+                self.assertEqual(len(self.contacts), 1)
+
+    def test_failed_chamber_return_prevents_pad_and_final_contact(self):
+        self.build(175, 'right')
+        self.route_cleaning()
+        self.position[2] = 175.
+        align = self.printer.objects['z_align'] = mock.Mock()
+        align.perform_known_z_rise.side_effect = CommandError("interrupted")
+        with self.assertRaisesRegex(CommandError, "interrupted"):
+            self.invoke()
+        self.assertEqual(self.contacts, [])
+        self.assertNotIn('final', self.events)
+
+    def test_auto_wipe_does_not_return_to_chamber_park(self):
+        self.build(150, 'right')
+        self.route_cleaning()
+        self.position[2] = 150.
+        self.invoke()
+        self.assertEqual(self.position[:3], [150., 150., 30.])
+        self.assertLessEqual(max(m[2] for m in
+                                 self.moves[self.contact_move_index:]), 30.)
+
     def test_uses_only_the_configured_pad_and_mirrors_the_wipe(self):
         for center, pad_x, half_width in ((175, 198., 15.), (150, 170., 7.)):
             for side in (None, 'left'):
@@ -347,10 +389,10 @@ class PadTests(unittest.TestCase):
                     self.assertEqual(self.moves[self.contact_move_index],
                                      (x, self.pad_y, wipe_z))
                     self.assertEqual(self.motion[-4:], [
-                        ('move', (left, self.pad_y, 60.)),
-                        ('wait', (left, self.pad_y, 60.)),
-                        ('move', (center, center, 60.)),
-                        ('wait', (center, center, 60.))])
+                        ('move', (left, self.pad_y, 30.)),
+                        ('wait', (left, self.pad_y, 30.)),
+                        ('move', (center, center, 30.)),
+                        ('wait', (center, center, 30.))])
                     self.assertEqual(self.events[-3:], [
                         'HOME_Z_PRECISE CLEAN=0', 'final', 'M104 S140'])
                     self.printer.gcode.respond_info.assert_any_call(

@@ -7,6 +7,7 @@ import math
 from contextlib import ExitStack, contextmanager, nullcontext
 
 from gcode import PrintCancelled
+from .k2_homing_sequence import bed_drop_speed
 from .heaters import BED_PID_SETTLE_DELTA
 from .display_status import Activity, activity, temperature_message
 
@@ -139,7 +140,8 @@ class PrintWarmup:
         maximum = toolhead.get_kinematics().rails[2].get_range()[1]
         middle = maximum / 2.
         if toolhead.get_position()[2] < middle:
-            toolhead.manual_move([None, None, middle], 5.)
+            toolhead.manual_move(
+                [None, None, middle], bed_drop_speed(self.printer))
             toolhead.wait_moves()
 
     def _heat_chamber(self, gcmd, bed, bed_target, chamber_target, assist,
@@ -236,8 +238,9 @@ class PrintWarmup:
             now = self.reactor.monotonic()
             waiting = nullcontext(current)
             if not ready(now):
-                if stable_since is not None and duration:
-                    current.set('soaking_bed', duration - (now - stable_since))
+                if stable_since is not None and now > stable_since:
+                    current.set('soaking_bed', duration - (now - stable_since),
+                                remaining=True)
                 waiting = activity(self.printer, current.status['phase'],
                                    current.status['message'])
             with waiting as visible:

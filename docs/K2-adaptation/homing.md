@@ -39,33 +39,113 @@ final contact home. The Config print workflow calls `Z_TILT_ADJUST` on K2 Plus
 so each print performs one nozzle clean before side sampling and final precise
 Z homing.
 
-On profiles with Z alignment, `G28` and `HOME_FOR_PRINT` share the same
-plate crossing. The bed stops at `[z_align] blow_bed_start_z` (60 mm on
-K2 Plus and K2 Pro). The auxiliary fan starts if enabled. After checking
-for a debris block, the head moves from the rear service area to the probe
-point. The monitored rise resumes only after XY travel finishes. The head
-can obscure part of the camera view during the remaining rise.
+On profiles with Z alignment, the head stays at the rear during bed
+inspection. Klipper closes inspection at `[k2_homing_sequence] rise_center_z`
+(30 mm on K2 Plus and Pro) before moving the head. A larger configured
+`clearance` takes precedence. A debris report accepted before closure still
+blocks travel.
 
-With known Z, homing and precise nozzle preparation use the same minimum
-travel height. A larger existing gap is preserved. The separate
-`[k2_homing_sequence] clearance` still sets the pad approach and final
-G28 lift, and takes precedence if configured higher than the blow-off height.
+A bottom-referenced rise resumes at the slower speed after centering.
+Leave `[z_align] rise_slow_start_z` unset to follow the centering height.
+An explicit value still overrides it. Remove an older 25 mm override to
+avoid a separate stop. Update Klipper before installing profiles that omit
+this setting. Older Klipper versions default to 25 mm.
+
+Print start uses a full bottom-referenced rise even when Z is known.
+Manual repeat Z homing skips camera inspection and retains endstop
+monitoring. With blow-off enabled, repeat Z requests enough clearance
+to cross `blow_bed_start_z` (Z60) on the way back up. The fan starts
+when the monitored rise reaches that height without stopping. On both stock profiles, full and repeat homes keep blow-off
+running through the Z30 head move and the slower rise to Z10. Klipper
+restores the previous fan speed before contact probing or on abort.
+
+## Bed motion by profile
+
+Speeds are in mm/s. Ordinary travel follows the motion planner limits.
+The MCU runs bottom switch alignment separately.
+
+| Stage | Setting | Plus | Pro |
+| --- | --- | ---: | ---: |
+| Known-Z drops and chamber parking | `printer.max_z_velocity` | 30 | 10 |
+| MCU bottom switch search | `z_align.quick_speed` | 30 | 15 |
+| Bottom switch second approach | `z_align.slow_speed` | 10 | 6.2 |
+| Monitored rise to center height | `z_align.rise_speed` | 20 | 10 |
+| Slower rise and staged approach before probing | `z_align.rise_slow_speed` | 10 | 5 |
+| Short homing clearance | `stepper_z.homing_speed` | 5 | 5 |
+
+XY homing and precise Z preparation request `rise_center_z` (Z30),
+subject to the configured minimum `clearance`. A larger gap is preserved
+until the head is in position. Chamber heating can park at half travel.
+After automatic pad cleaning the bed clears the pad at probe lift speed,
+then goes to Z30 for the trip to center. The default probe hop does not
+add to that height. An explicit `Z_HOP` overrides this behavior.
+
+Set `rise_end_z` to the desired endpoint (Z10 on both models). Klipper
+calculates the rise distance from the calibrated `zmax`. Older profiles
+may specify `rise_distance` instead. Use only one of these settings.
+An explicit `z_service_speed` overrides the short clearance speed.
+
+## XY switch sequence
+
+Each axis approaches at 120 mm/s, retracts 10 mm at 100 mm/s and approaches
+again at 50 mm/s. After the second touch, `xy_backoff_speed` controls the
+10 mm move away from the switch (60 mm/s). Set `xy_backoff` once for
+both retreats on both axes. A per-axis `homing_retract_dist` still
+overrides the first retreat. Z has its own independent retract distance.
+
+Centering and precise XY travel inherit the lower X/Y `homing_speed`
+(120 mm/s). Optional `xy_service_speed` overrides this travel speed.
+Legacy `prtouch.home_travel_speed` overrides precise XY travel only.
+Update Klipper before using profiles with `rise_end_z` and shared backoff.
+
+## Retrying after debris
+
+Remove the obstruction before choosing **Retry**. Klipper lowers the bed
+to the bottom switches and repeats the full camera check. If the camera
+alone stopped the rise, the XY motors can hold the head at the rear.
+Retry reuses that position while XY remains referenced and energized.
+It can also reuse the wipe if the extruder position has not changed and
+the nozzle is cool with heating off. A lost reference, changed XY position
+or a conflicting fault requires a full home. Cancel discards the parked
+position. Retry during print setup replays the interrupted startup command.
 
 ## Standby travel
 
-On models with bottom alignment, standby XY homing waits for successful
-alignment when Z is unknown. The controller reports the final switch result
-without intermediate distance feedback. A failed alignment stops XY travel.
-The bed stays down and Z stays unhomed. A subsequent Z home can use that
-same alignment for its monitored rise. Disabling either Z motor, aborting
-homing or restarting discards the reference.
+For idle XY-only homing with unknown Z, Klipper reads the current
+bottom pin levels twice, 10 ms apart. It does not wait for a change.
+The stock profiles use active-low inputs (`zes_untrig: 1`). Verify each
+optical switch with its beam clear and blocked before commissioning.
+
+| Stable switch state | Action before XY |
+| --- | --- |
+| Both Plus switches or the single Pro switch active | Leave the bed stationary. |
+| One Plus switch active | Complete independent bottom alignment. |
+| All clear | Lower by `rise_center_z` (30 mm), respecting the minimum `clearance` and normal Z speed limit. |
+
+During this short move either input stops all Z motors through a shared
+MCU trigger. Klipper reads the switches again at rest. A split result
+requires alignment. A transient hit, inconsistent samples, incomplete
+step counts or a protection error prevents XY travel. Step counts cannot
+detect physical slip or a stuck sensor. The short move leaves Z unhomed.
+Full Z homing and print-start inspection still require bottom preparation.
 
 When XY is already homed, filament service, cutter calibration and wastebin
 travel check clearance even if the homing macro skips both axes. With known
 Z they keep at least 10 mm of machine Z or the configured clearance if larger.
-This is a minimum position, not a relative hop on every call. XY homing
-retains its existing travel height. Print and pause routines keep their own
-clearance rules. Nested cleaning during homing uses the outer sequence.
+With unknown Z, service uses the guarded XY drop. It checks both switch
+samples again before reusing clearance. Reuse requires the same requested
+gap and unchanged step counts on every Z motor. Motor release, failed
+clearance checks and Z reference invalidation discard the saved gap.
+Print and pause routines keep their own clearance rules. Nested cleaning
+during homing uses the outer sequence.
+
+## Returning from chamber warm-up
+
+Automatic rear-pad cleaning first routes XY to the pad with the bed down.
+If the bed is below the centering height, a monitored rise at
+`z_align.rise_speed` ends at `rise_center_z` without starting blow-off.
+The rest of the approach uses the probe lift speed. Verify the pad position,
+contact interlock and abort behavior separately on each printer before use.
 
 ## Abort and failure cleanup
 

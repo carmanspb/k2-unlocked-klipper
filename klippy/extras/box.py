@@ -67,6 +67,7 @@ DEFAULT_MATERIALS = {
 POLL_START_DELAY = 5.0
 ACTIVE_POLL = 1.0
 IDLE_POLL = 5.0
+PRESENCE_POLL = 1.0
 TOPOLOGY_POLL = 15.0
 RFID_REFRESH = 30.0
 ERROR_BACKOFF = 10.0
@@ -805,6 +806,7 @@ class Box:
         self.last_status = None
         self.last_rfid_refresh = 0.0
         self.last_topology_refresh = 0.0
+        self.next_idle_snapshot = 0.0
         self.spoolman_generation = 0
         self.spoolman_tokens = {}
         self.clog_event_count = 0
@@ -1621,6 +1623,7 @@ class Box:
             "brand": profile["brand"],
             "name": profile["name"],
             "spoolman_id": profile["spoolman_id"],
+            "rfid_pending": not external and slot in self.rfid_pending,
             "rfid_reading": not external and (
                 slot in self.rfid_forced or (
                     slot in self.rfid_busy
@@ -2477,6 +2480,15 @@ class Box:
         if (abs(start[0] - self.wastebin_x) < 1.e-6
                 and abs(start[1] - self.wastebin_y) < 1.e-6):
             return start
+        # G28 already lowered the bed. Standalone wipes still need a
+        # relative lift because a partially printed object may be present.
+        sequence = self.printer.lookup_object("k2_homing_sequence", None)
+        if not come_back and sequence is not None:
+            homing = self.printer.lookup_object("homing")
+            if (homing.has_active_homing_session()
+                    and not homing.is_homing_session_aborted()
+                    and start[2] >= sequence.travel_clearance):
+                return start
         target = start[2] + self.service_park_lift
         if not math.isfinite(target) or target > status["axis_maximum"][2]:
             raise gcmd.error("Insufficient Z clearance to clean the nozzle")
@@ -2940,8 +2952,16 @@ class Box:
             if event == 0:
                 continue
             slot = self._global_slot(address, local)
+            # The state queue can outlive a removal. Do not revive a
+            # reader or apply a cached result to a known-empty inlet.
+            if (event in (1, 3) and address in self.rfid_presence
+                    and not self.rfid_presence[address] & (1 << local)):
+                continue
             if event == 1:
-                self._rfid_inserted(slot)
+                # Presence polling can see this insertion before its event.
+                # Preserve the original cache baseline across that duplicate.
+                if slot not in self.rfid_pending:
+                    self._rfid_inserted(slot)
             elif event == 2:
                 self._rfid_removed(slot)
             elif event == 3 and self.rfid_insert_reading_enabled:
@@ -4844,11 +4864,25 @@ class Box:
 
     def _poll(self, eventtime):
         if self.operation_depth:
+            self.next_idle_snapshot = 0.0
             return eventtime + 0.25
         if not self.drivers_ready:
             return eventtime + IDLE_POLL
+        # Use the existing timer so inlet queries never overlap a full poll.
+        # Keep the safety snapshot coherent: publish changes via a full read.
+        if not self.snapshot.tracking and eventtime < self.next_idle_snapshot:
+            for address, driver in sorted(self.drivers.items()):
+                if self._box_online(address):
+                    self._contained("box %d presence" % address,
+                                    self._query_presence, address, driver)
+                if self.operation_depth or not self.drivers_ready:
+                    self.next_idle_snapshot = 0.0
+                    return eventtime + 0.25
+            if self._presence_mask() == self.snapshot.slot_mask:
+                return min(self.next_idle_snapshot, eventtime + PRESENCE_POLL)
         include_topology = (
-            eventtime - self.last_topology_refresh >= TOPOLOGY_POLL
+            not self.snapshot.tracking
+            or eventtime - self.last_topology_refresh >= TOPOLOGY_POLL
         )
         try:
             snap = self.read_live_state(
@@ -4879,9 +4913,11 @@ class Box:
             self._contained("rfid refresh", self._refresh_rfid_remaining)
         if eventtime - self.last_reconnect >= RECONNECT_INTERVAL:
             self._contained("reconnect", self._reconnect_lost_boxes, eventtime)
-        return eventtime + (
-            ACTIVE_POLL if self.snapshot.tracking else IDLE_POLL
-        )
+        if self.snapshot.tracking:
+            self.next_idle_snapshot = 0.0
+            return eventtime + ACTIVE_POLL
+        self.next_idle_snapshot = eventtime + IDLE_POLL
+        return eventtime + PRESENCE_POLL
 
     def _poll_clog(self, eventtime, snap):
         if self.clog_detection and snap.tracking and not self.runout_active:

@@ -60,6 +60,7 @@ class PrintWarmupTest(unittest.TestCase):
         self.toolhead.get_position.return_value = [175., 175., 5., 0.]
         rails = [mock.Mock(), mock.Mock(), mock.Mock()]
         rails[2].get_range.return_value = (0., 350.)
+        rails[2].get_homing_info.return_value.speed = 5.
         self.toolhead.get_kinematics.return_value.rails = rails
         self.auxiliary = mock.Mock()
         printer.objects["fan_generic auxiliary_fan"] = self.auxiliary
@@ -174,6 +175,33 @@ class PrintWarmupTest(unittest.TestCase):
         self.assertEqual(self.now, 99.)
         self.bed.set_temp.assert_called_once_with(70.)
 
+    def test_soak_message_after_nozzle_preparation(self):
+        display = self.display_activity()
+        self.reactor.NEVER = float("inf")
+        seen = []
+
+        def observe(now):
+            seen.append(display.get_status(self.now)["message"])
+            return self.advance(now)
+
+        def prepare(finish):
+            sample = self.reactor.register_timer.call_args.args[0]
+            sample(self.now)
+            self.advance(elapsed)
+            finish()
+
+        self.reactor.pause.side_effect = observe
+        for elapsed, expected in (
+                (0., "Heat soaking the bed for 90 seconds"),
+                (12., "Heat soaking the bed — 78 seconds remaining"),
+                (89.25, "Heat soaking the bed — 1 second remaining")):
+            with self.subTest(elapsed=elapsed):
+                self.advance(0.)
+                seen.clear()
+                self.warmup.warmup(mock.Mock(), 70., 0., True, prepare)
+                self.assertEqual(seen[0], expected)
+                self.assertEqual(self.now, 90.)
+
     def test_nozzle_preparation_counts_toward_bed_soak(self):
         command = mock.Mock()
         timer = self.reactor.register_timer.return_value
@@ -219,7 +247,8 @@ class PrintWarmupTest(unittest.TestCase):
 
         self.reactor.pause.side_effect = observe
         self.warmup.warmup(command, 70., 0., True, prepare)
-        self.assertEqual(set(seen), {'Heat soaking the bed for 30 seconds'})
+        self.assertEqual(
+            set(seen), {'Heat soaking the bed — 30 seconds remaining'})
         self.assertEqual(self.now, 90.)
 
     def test_completed_background_soak_is_not_announced_as_another_wait(self):
@@ -349,6 +378,15 @@ class PrintWarmupTest(unittest.TestCase):
             call.args[0] for call in
             self.auxiliary.fan.set_speed_from_command.call_args_list],
             [1., 0.])
+
+    def test_chamber_park_uses_profile_drop_speed(self):
+        self.printer.objects["z_align"] = mock.Mock(fast_drop_speed=15.)
+        self.toolhead.get_kinematics().max_z_velocity = 10.
+        rails = self.toolhead.get_kinematics().rails
+        rails[2].get_range.return_value = (0., 300.)
+        self.run_warmup(90., 50., park=1)
+        self.toolhead.manual_move.assert_called_once_with(
+            [None, None, 150.], 10.)
 
     def test_chamber_assist_parks_homed_bed_at_mid_travel(self):
         self.run_warmup(90., 50., park=1)

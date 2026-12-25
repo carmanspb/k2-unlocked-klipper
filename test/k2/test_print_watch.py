@@ -110,7 +110,8 @@ class PrintWatchTests(unittest.TestCase):
         self.inspection.require_clear()
         gcode.respond_raw.assert_called_with('// action:prompt_end')
         gcode.run_script_from_command.assert_not_called()
-        self.assertEqual(self.printer.objects['homing'].method_calls, [])
+        homing = self.printer.objects['homing']
+        homing.discard_debris_park.assert_called_once_with()
         self.assertFalse(self.inspection.active)
         # A stale button must not close a later unrelated prompt.
         gcode.respond_raw.reset_mock()

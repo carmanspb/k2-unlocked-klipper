@@ -3,7 +3,7 @@
 #
 # Ported from Jacob10383/kalico at
 # ae3c05e7449bfa6343ae26e9a7fe59dafed14350, klippy/extras/z_align.py.
-# Modified for K2 Unlocked Klipper on 2026-11-27.
+# Modified for K2 Unlocked Klipper through 2026-12-24.
 # Source for these modifications:
 # https://github.com/carmanspb/k2-unlocked-klipper
 # MCU-assisted Z prep helper for integrated homing.
@@ -30,7 +30,7 @@
 # motor.
 # zd_up: 0  # Direction level that moves Z away from the switches.
 # zes_untrig: 1  # Logic level reported by an untriggered switch.
-# rise_distance: 340  # mm rise after switch alignment before final Z home.
+# rise_end_z: 10  # Z coordinate where the monitored rise ends.
 # rise_speed: 50  # mm/s for that long post-align rise.
 # temp_rise_max_z_accel: 200  # Temporary accel cap for the post-align rise.
 # zmax: 350  # Logical Z coordinate after MCU bottom-switch alignment: the
@@ -45,6 +45,7 @@ from contextlib import ExitStack
 import logging
 import math
 
+import chelper
 import mcu
 
 from .motor_control import MOTOR_COMMAND_TIMEOUT
@@ -66,6 +67,54 @@ MAX_PAST_SWITCH = 2.5
 MAX_TILT_BIAS = 1.0
 
 
+class RiseFan:
+    def __init__(self, toolhead, fan, height):
+        self.toolhead = toolhead
+        self.fan = fan
+        self.height = height
+        self.start_time = None
+        self.previous_speed = None
+
+    def _crossing_time(self, start):
+        # A single vertical drip move has up to three trapezoid phases.
+        ffi, lib = chelper.get_ffi()
+        phases = ffi.new("struct pull_move[3]")
+        count = lib.trapq_extract_old(self.toolhead.get_trapq(), phases,
+                                      3, start, 1.e30)
+        # Newest first. Solve distance = v*t + a*t*t/2 in the
+        # crossing phase, including triangular and speed-limited moves.
+        for i in range(count):
+            phase = phases[i]
+            if phase.z_r >= 0. or phase.start_z < self.height:
+                continue
+            distance = (self.height - phase.start_z) / phase.z_r
+            v = phase.start_v
+            end_v = math.sqrt(max(0., v*v + 2.*phase.accel*distance))
+            dt = 2.*distance / (v + end_v) if distance else 0.
+            if dt <= phase.move_t + 1.e-8:
+                return phase.print_time + dt
+        return None
+
+    def flush(self, flush_time, step_time):
+        if self.previous_speed is not None:
+            return
+        start = self.toolhead.motion_queuing.check_drip_timing()
+        if start is None:
+            return
+        if self.start_time is None:
+            self.start_time = self._crossing_time(start)
+        # Only commit PWM with the segment containing the crossing.
+        if self.start_time is not None and step_time >= self.start_time:
+            now = self.toolhead.printer.get_reactor().monotonic()
+            speed = self.fan.get_status(now)["speed"]
+            self.previous_speed = min(1., speed / self.fan.max_power)
+            self.fan.set_speed(1., self.start_time)
+
+    def restore(self):
+        if self.previous_speed is not None:
+            self.fan.set_speed_from_command(self.previous_speed)
+
+
 class ZAlignNullEndstop:
     def __init__(self, steppers, reactor):
         self._steppers = tuple(steppers)
@@ -84,6 +133,65 @@ class ZAlignNullEndstop:
 
     def query_endstop(self, print_time):
         return False
+
+
+class BottomGuard:
+    """Any bottom switch stops every Z motor on the main MCU."""
+    def __init__(self, printer, main_mcu, pins, untriggered):
+        self.printer = printer
+        self.dispatch = mcu.TriggerDispatch(main_mcu)
+        self.inputs = []
+        for desc in pins:
+            pin = printer.lookup_object("pins").parse_pin(
+                desc, can_pullup=True, can_invert=True)
+            if pin["chip"] is not main_mcu or pin["invert"]:
+                raise printer.config_error(
+                    "Use main MCU bottom pins and zes_untrig for polarity")
+            pin["invert"] = untriggered
+            self.inputs.append(mcu.MCU_endstop(main_mcu, pin, self.dispatch))
+
+    def get_steppers(self):
+        return self.dispatch.get_steppers()
+
+    def reset_steppers(self, print_time):
+        # All inputs share one dispatch, including its stepper reset.
+        self.inputs[0].reset_steppers(print_time)
+
+    def read(self, print_time):
+        return tuple(pin.query_endstop(print_time) for pin in self.inputs)
+
+    def home_start(self, print_time, sample_time, sample_count, rest_time,
+                   triggered=True):
+        completion = self.dispatch.start(print_time)
+        try:
+            for pin in self.inputs:
+                pin.arm(print_time, sample_time, sample_count, rest_time,
+                        triggered)
+        except Exception:
+            self._stop()
+            raise
+        return completion
+
+    def _stop(self):
+        try:
+            with ExitStack() as cleanup:
+                for pin in self.inputs:
+                    cleanup.callback(pin.disarm)
+        finally:
+            result = self.dispatch.stop()
+        return result
+
+    def home_wait(self, home_end_time):
+        try:
+            self.dispatch.wait_end(home_end_time)
+        finally:
+            result = self._stop()
+        if result == mcu.MCU_trsync.REASON_PAST_END_TIME:
+            return 0.
+        if result != mcu.MCU_trsync.REASON_ENDSTOP_HIT:
+            raise self.printer.command_error("Bottom switch guard failed")
+        # Only the halt position matters. No switch coordinate is learned.
+        return home_end_time
 
 
 class ZAlign:
@@ -110,10 +218,9 @@ class ZAlign:
         )
         self.retries = config.getint("retries", 5, minval=1)
         self.retry_tolerance = config.getint("retry_tolerance", 10, minval=0)
-        self.rise_distance = config.getfloat("rise_distance", 340.0, above=0.0)
         self.rise_speed = config.getfloat("rise_speed", 50.0, above=0.0)
         self.rise_slow_start_z = config.getfloat(
-            "rise_slow_start_z", 25.0, above=0.0)
+            "rise_slow_start_z", None, above=0.0)
         self.rise_slow_speed = config.getfloat(
             "rise_slow_speed", self.rise_speed * 0.5, above=0.0)
         self.blow_bed = config.getboolean("blow_bed", False)
@@ -125,11 +232,24 @@ class ZAlign:
         self.safe_dist = config.getfloat("safe_dist", 40.0, above=0.0)
         self.timeout = config.getfloat("timeout", 30.0, above=0.0)
         self.zmax = config.getfloat("zmax", 350.0, above=0.0)
+        self.rise_end_z = config.getfloat(
+            "rise_end_z", None, above=0., below=self.zmax)
+        if self.rise_end_z is None:
+            # Preserve the distance and repeat-home floor of legacy profiles.
+            self.rise_distance = config.getfloat(
+                "rise_distance", 340., above=0.)
+        else:
+            if config.get("rise_distance", None) is not None:
+                raise config.error(
+                    "Specify only one of rise_end_z or rise_distance")
+            self.rise_distance = self.zmax - self.rise_end_z
         for name in ("fast_drop_speed", "settle_drop_speed", "mcu_rising_dist",
                      "rise_distance", "rise_speed", "rise_slow_start_z",
                      "rise_slow_speed", "blow_bed_start_z",
                      "temp_rise_max_z_accel",
                      "safe_dist", "timeout", "zmax"):
+            if name == "rise_slow_start_z" and self.rise_slow_start_z is None:
+                continue
             if not math.isfinite(getattr(self, name)):
                 raise config.error(
                     "z_align distances and speeds must be finite")
@@ -164,6 +284,7 @@ class ZAlign:
                 "endstop", safety_pin)
             self.printer.register_event_handler(
                 "klippy:mcu_identify", self._attach_safety_steppers)
+        self._service_drop = None
         self._step_distance = None
         self._z_align_status = {}
         self._status_subscription = None
@@ -187,6 +308,8 @@ class ZAlign:
         )
         buttons = self.printer.load_object(config, "buttons")
         buttons.register_buttons(self.endstop_pin_z, self._button_handler)
+        self._bottom_guard = BottomGuard(
+            self.printer, self._main_mcu, self.endstop_pin_z, self.zes_untrig)
         self.printer.register_event_handler(
             "klippy:connect", self._handle_connect
         )
@@ -260,7 +383,7 @@ class ZAlign:
 
     def get_switch_states(self, state):
         return [
-            1 if (state & (1 << i)) == 0 else 0 for i in range(self.pin_len)
+            ((state >> i) & 1) ^ self.zes_untrig for i in range(self.pin_len)
         ]
 
     def _button_handler(self, _eventtime, state):
@@ -301,6 +424,8 @@ class ZAlign:
                 "z_align requires one Z motor per bottom switch, with equal"
                 " step distance"
             )
+        for stepper in z_steppers:
+            self._bottom_guard.dispatch.add_stepper(stepper)
         motor = self.printer.lookup_object("motor_control")
         if len(z_steppers) == 2 and not {"z", "z1"}.issubset(
             motor.kinematic_axes
@@ -410,6 +535,7 @@ class ZAlign:
             self._handle_motor_off()
 
     def _handle_motor_off(self, *_args):
+        self._service_drop = None
         if self._state == "prepared":
             self._reset_runtime()
         self._learn_delta = None
@@ -857,6 +983,99 @@ class ZAlign:
     def needs_prep(self):
         return not self._is_toolhead_z_homed()
 
+    def _read_bottom(self, homing):
+        # Buttons report changes only. Query each GPIO directly at rest.
+        print_time = self._toolhead.get_last_move_time()
+        first = self._bottom_guard.read(print_time)
+        self.reactor.pause(self.reactor.monotonic() + POLL_INTERVAL)
+        second = self._bottom_guard.read(print_time)
+        homing._check_homing_cancelled()
+        if (first != second or len(first) != len(self.endstop_pin_z)
+                or any(value not in (0, 1) for value in first)):
+            raise self.printer.command_error("Unstable bottom switch readings")
+        return first
+
+    def _service_position(self, distance):
+        # A relative drop gives clearance, never an absolute Z reference.
+        return (distance, tuple(s.get_mcu_position()
+                                for s in self._z_steppers()))
+
+    def prepare_xy_clearance(self, distance, reuse=False):
+        """Establish a gap for an idle XY home without referencing Z."""
+        try:
+            self._prepare_xy_clearance(distance, reuse)
+        except Exception:
+            self._service_drop = None
+            raise
+
+    def _prepare_xy_clearance(self, distance, reuse):
+        from .homing import HomingMove
+        self._ensure_ready()
+        homing = self.printer.lookup_object("homing")
+        motor = self.printer.lookup_object("motor_control")
+        if (not homing.has_active_homing_session() or not motor.is_ready
+                or self._state not in ("idle", "prepared")
+                or self._is_toolhead_z_homed() or self._z_protection_active()):
+            raise self.printer.command_error("Cannot verify XY clearance")
+        toolhead = self._toolhead
+        toolhead.wait_moves()
+        switches = self._read_bottom(homing)
+        if all(switches):
+            self._service_drop = None
+            return
+        if (reuse and not any(switches) and self._state == "idle"
+                and self._service_drop == self._service_position(distance)):
+            return
+        self.invalidate_homing_state()
+        if not any(switches):
+            kin = toolhead.get_kinematics()
+            if (not math.isfinite(distance) or not 0. < distance < self.zmax
+                    or len(self._bottom_guard.get_steppers()) != len(switches)):
+                raise self.printer.command_error("Invalid guarded Z clearance")
+            # A host restart may leave direction flags from a prior move.
+            self._bottom_guard.reset_steppers(toolhead.get_last_move_time())
+            homing._check_homing_cancelled()
+            original = list(toolhead.get_position())
+            start = original[:]
+            start[2] = 0.
+            target = start[:]
+            target[2] = distance
+            move = HomingMove(self.printer, [(self._bottom_guard, "bottom")],
+                              toolhead)
+            try:
+                toolhead.set_position(start, homing_axes="z")
+                move.homing_move(target, kin.max_z_velocity, probe_pos=True,
+                                 check_triggered=False)
+                toolhead.wait_moves()
+            finally:
+                kin.clear_homing_state("z")
+                toolhead.set_position(original)
+            homing._check_homing_cancelled()
+            if self._z_protection_active():
+                raise self.printer.command_error(
+                    "Z protection during XY clearance")
+            switches = self._read_bottom(homing)
+            if all(switches):
+                return
+            if not any(switches):
+                if move.triggered_endstops:
+                    raise self.printer.command_error(
+                        "Bottom switch did not stay active")
+                # Check the MCU counters for each side before allowing XY.
+                positions = move.stepper_positions
+                if len(positions) != len(switches) or any(
+                        abs((sp.halt_pos - sp.start_pos) * self._step_distance
+                            - distance) > self._step_distance
+                        for sp in positions):
+                    raise self.printer.command_error(
+                        "Incomplete Z clearance move")
+                self._service_drop = self._service_position(distance)
+                return
+        # One side of a dual-Z bed is down. Only the alignment routine
+        # can move the other side independently.
+        self.start_prepare()
+        self.wait_prepare_complete()
+
     def start_prepare(self):
         self._ensure_ready()
         if self._is_toolhead_z_homed():
@@ -1024,6 +1243,87 @@ class ZAlign:
             )
         return adjusted
 
+    def _rise_fan(self, start_z, target_z):
+        if not self.blow_bed or not target_z < self.blow_bed_start_z <= start_z:
+            return None
+        auxiliary = self.printer.lookup_object(
+            "fan_generic auxiliary_fan", None)
+        if auxiliary is None:
+            raise self.printer.command_error(
+                "BLOW_BED requires fan_generic auxiliary_fan")
+        return RiseFan(self._toolhead, auxiliary.fan, self.blow_bed_start_z)
+
+    def _rise_move(self, move, start_z, target, speed, monitored, blower):
+        with ExitStack() as callbacks:
+            if blower and start_z >= blower.height >= target[2]:
+                queue = self._toolhead.motion_queuing
+                queue.register_flush_callback(blower.flush)
+                callbacks.callback(queue.unregister_flush_callback,
+                                   blower.flush)
+            move.homing_move(target, speed, triggered=monitored,
+                             check_triggered=False)
+
+    def _known_rise_stage(self, endstops, pos, height, speed, blower):
+        from .homing import HomingMove
+        target = list(pos)
+        target[2] = height
+        move = HomingMove(self.printer, endstops, self._toolhead)
+        self._rise_move(move, pos[2], target, speed, True, blower)
+        if move.triggered_endstops:
+            raise self.printer.command_error(
+                "Z endstop triggered during bed rise")
+        if self._homing_session_aborted() or self._z_protection_active():
+            raise self.printer.command_error("Bed rise aborted")
+
+    def perform_known_z_rise(self, target_z, before_move=None,
+                             center_head=None, *, blow_off=True):
+        """Monitor endstops during a rise in the existing coordinate frame."""
+        self._ensure_ready()
+        if not self._is_toolhead_z_homed():
+            raise self.printer.command_error("Bed rise requires known Z")
+        pos = list(self._toolhead.get_position())
+        z_min, z_max = self._toolhead.get_kinematics().rails[2].get_range()
+        target_z = float(target_z)
+        if (not math.isfinite(target_z) or not z_min <= target_z < pos[2]
+                or target_z > z_max or not math.isfinite(self.rise_speed)
+                or self.rise_speed <= 0.):
+            raise self.printer.command_error(
+                "Invalid known-Z rise target/speed")
+        if self._homing_session_aborted() or self._z_protection_active():
+            raise self.printer.command_error("Bed rise blocked by Z protection")
+        try:
+            with ExitStack() as cleanup:
+                endstops = self._get_z_home_endstops(cleanup)
+                if before_move is not None:
+                    before_move()
+                # Repeat homes use the same endpoint as the full rise.
+                end_z = target_z
+                if center_head is not None:
+                    endpoint = self.rise_end_z
+                    if endpoint is None:
+                        endpoint = max(10., self.zmax - self.rise_distance)
+                    end_z = min(target_z, max(endpoint, z_min))
+                blower = self._rise_fan(pos[2], end_z) if blow_off else None
+                if blower:
+                    cleanup.callback(blower.restore)
+                self._known_rise_stage(endstops, pos, target_z,
+                                       self.rise_speed, blower)
+                if center_head is not None:
+                    center_head()
+                    if (self._homing_session_aborted()
+                            or self._z_protection_active()):
+                        raise self.printer.command_error(
+                            "Z rise aborted during homing travel")
+                    if end_z < target_z:
+                        # Use the new XY position for the vertical approach.
+                        self._known_rise_stage(
+                            endstops, self._toolhead.get_position(), end_z,
+                            min(self.rise_speed, self.rise_slow_speed), blower)
+        except Exception:
+            self.invalidate_homing_state()
+            raise
+        return True
+
     def perform_blocking_rise(
         self,
         monitored=True,
@@ -1157,34 +1457,31 @@ class ZAlign:
             self._toolhead.set_position(pos, homing_axes="z")
             self._record_bottom_anchor()
             stage_positions = {target_z}
-            slow_enabled = (monitored and target_z < self.rise_slow_start_z
+            # Profiles may override the slowdown separately. Standalone
+            # rises without XY travel retain the original 25 mm default.
+            slow_start = self.rise_slow_start_z or travel_z or 25.
+            slow_enabled = (monitored and target_z < slow_start
                             < reference_z)
             if slow_enabled:
-                stage_positions.add(self.rise_slow_start_z)
-            blow_start = self.blow_bed_start_z
-            blow_enabled = (monitored and self.blow_bed
-                            and target_z < blow_start < reference_z)
+                stage_positions.add(slow_start)
             if travel_at is not None:
                 stage_positions.add(travel_z)
-            if blow_enabled:
-                stage_positions.add(blow_start)
             stages = [
                 (stage_z,
                  min(move_speed, self.rise_slow_speed)
-                 if slow_enabled and stage_z < self.rise_slow_start_z
+                 if slow_enabled and stage_z < slow_start
                  else move_speed)
                 for stage_z in sorted(stage_positions, reverse=True)
             ]
-            side_fan = None
-            previous_speed = None
+            blower = (self._rise_fan(reference_z, target_z)
+                      if monitored else None)
             try:
                 for stage_z, stage_speed in stages:
                     target = list(pos)
                     target[2] = stage_z
                     hmove = HomingMove(self.printer, endstops, self._toolhead)
-                    hmove.homing_move(
-                        target, stage_speed, triggered=monitored,
-                        check_triggered=False)
+                    self._rise_move(hmove, pos[2], target, stage_speed,
+                                    monitored, blower)
                     if monitored and getattr(hmove, "triggered_endstops", ()):
                         triggered = ",".join(hmove.triggered_endstops)
                         raise self.printer.command_error(
@@ -1196,18 +1493,6 @@ class ZAlign:
                             or "Z prep blocking rise aborted with the"
                             " homing session")
                     pos = target
-                    if blow_enabled and stage_z == blow_start:
-                        fan_obj = self.printer.lookup_object(
-                            "fan_generic auxiliary_fan", None)
-                        if fan_obj is None:
-                            raise self.printer.command_error(
-                                "BLOW_BED requires fan_generic auxiliary_fan")
-                        side_fan = fan_obj.fan
-                        output_speed = side_fan.get_status(
-                            self.reactor.monotonic())["speed"]
-                        previous_speed = min(
-                            1.0, output_speed / side_fan.max_power)
-                        side_fan.set_speed_from_command(1.0)
                     if stage_z == travel_z:
                         if self._z_protection_active():
                             raise self.printer.command_error(
@@ -1220,8 +1505,8 @@ class ZAlign:
                             raise self.printer.command_error(
                                 "Z rise aborted during homing travel")
             finally:
-                if side_fan is not None:
-                    side_fan.set_speed_from_command(previous_speed)
+                if blower is not None:
+                    blower.restore()
             if self._homing_session_aborted():
                 raise self.printer.command_error(
                     self._get_homing_abort_reason()
@@ -1266,6 +1551,7 @@ class ZAlign:
         return self.perform_blocking_rise(monitored=False)
 
     def invalidate_homing_state(self):
+        self._service_drop = None
         if self._state == "prepared":
             self._reset_runtime()
         if self._toolhead is not None:

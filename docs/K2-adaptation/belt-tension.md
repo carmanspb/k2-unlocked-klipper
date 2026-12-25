@@ -1,5 +1,14 @@
 # K2 Plus belt tension recovery
 
+## Preparing the settling sweep
+
+With known Z the bed travels at the normal Z limit until it is one
+centering clearance above the earlier of the nominal and measured bottom
+positions. The last segment uses the short Z clearance speed and respects
+the measured travel limit. Unknown Z follows guarded XY homing.
+The head moves to `[k2_belt_tension] settle_park` (225, 345 on Plus)
+at the homing travel speed. This setting does not change the motor sweep.
+
 ## Automatic adjustment did not reach the target
 
 Use the K2 Plus instructions in Creality's K2 Series Manual Tensioning

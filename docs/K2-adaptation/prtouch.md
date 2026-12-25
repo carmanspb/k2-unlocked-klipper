@@ -62,6 +62,21 @@ nozzle contact to Z zero; it requires known XYZ. `PRINT_TEMP` optionally applies
 configured thermal-expansion compensation. The K2 `G28 Z` sequence still uses
 the probe for a single-contact home.
 
+During a bottom-referenced rise, `G28` and `HOME_FOR_PRINT` end bed
+inspection immediately before moving the head to `home_xy`. Set
+`rise_center_z` in `[k2_homing_sequence]` to adjust this height (default
+30 mm). The move respects the configured clearance and rise endpoint.
+The auxiliary fan starts independently at `[z_align]`'s `blow_bed_start_z`
+(60 mm on K2 Plus and Pro).
+
+On K2 profiles with bottom alignment, `HOME_FOR_PRINT` always establishes
+Z from the bottom, even when Z was already referenced. This gives Print Watch
+one full inspection window per print start. Known XY axes can be reused.
+A manual repeat `G28 Z` keeps the existing reference for the approach and
+uses physical endstop protection without opening a camera window. Precise
+preparation, pad cleaning and pause/resume travel do not start a second
+inspection. Missing Z still requires an initial home.
+
 `G28` requests that include Z turn off nozzle heating when the measured
 temperature or target exceeds `probe_max_temperature` (150 C by default).
 Bottom preparation, XY homing and the safe bed rise proceed during cooldown;
@@ -127,9 +142,10 @@ center of the strip. At that XY it moves directly to the contact height
 minus `scrub_depth` (0.05 mm by default), then scrubs back and forth three
 times at `scrub_speed` (100 mm/s by default). Each stroke spans up to 30 mm,
 15 mm on either side of the tap point. The pad and service corridor can
-shorten the stroke. The toolhead lifts to
-the configured clearance or its entry height, whichever is higher, and
-finishes lifting before it travels back across the bed. Existing
+shorten the stroke. Standalone scrubbing restores the entry gap or the
+configured clearance, whichever is larger. Automatic preparation clears
+the pad at probe lift speed and lowers the bed to the centering height
+before crossing the bed. Existing
 `scrub_no_tab_depth` values supply the default when `scrub_depth` is omitted.
 
 `test/k2/test_prtouch_pad.py` covers either side on both models, the

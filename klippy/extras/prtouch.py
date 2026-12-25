@@ -15,7 +15,8 @@ from statistics import median
 from . import probe, manual_probe, prtouch_pad
 from .display_status import activity
 from .k2_homing_sequence import (
-    DEFAULT_CLEARANCE, DEFAULT_PROBE_MAX_TEMPERATURE, require_z_homing_allowed,
+    DEFAULT_CLEARANCE, DEFAULT_PROBE_MAX_TEMPERATURE, bed_drop_speed,
+    require_z_homing_allowed,
 )
 
 _POST_HOME_LIFT = 3.0
@@ -235,8 +236,8 @@ class PRTouchEndstopWrapper:
         self.home_contact_max_deviation = config.getfloat(
             "home_contact_max_deviation", 1.5, above=0.0
         )
-        self.home_travel_speed = config.getfloat(
-            "home_travel_speed", 200.0, above=0.0
+        self._home_travel_speed = config.getfloat(
+            "home_travel_speed", None, above=0.0
         )
         self.home_z_hop = config.getfloat("home_z_hop", 2.0, above=0.0)
         # Nozzle/stack growth (mm/°C). Used only when HOME_Z_PRECISE PRINT_TEMP=
@@ -1108,13 +1109,22 @@ class PRTouchEndstopWrapper:
             )
         return float(median(best)), collected, best
 
+    @property
+    def home_travel_speed(self):
+        if self._home_travel_speed is not None:
+            return self._home_travel_speed
+        sequence = self.printer.lookup_object("k2_homing_sequence", None)
+        return sequence.xy_service_speed if sequence is not None else 200.
+
     def stage_contact_approach(self, toolhead, contact_z=None):
         if contact_z is None:
             contact_z = self.position_endstop
         slow_start = contact_z + _PRE_TOUCH_SLOW_START
         if toolhead.get_position()[2] > slow_start:
-            toolhead.manual_move(
-                [None, None, slow_start], self.home_travel_speed)
+            align = self.printer.lookup_object("z_align", None)
+            speed = (align.rise_slow_speed if align is not None
+                     else self.home_travel_speed)
+            toolhead.manual_move([None, None, slow_start], speed)
             toolhead.wait_moves()
 
     def _seed_z_homed_if_needed(self, toolhead):
@@ -1155,14 +1165,17 @@ class PRTouchEndstopWrapper:
         temperature, saved_target = heater.get_temp(
             self.reactor.monotonic())
         sequence = self.printer.lookup_object("k2_homing_sequence", None)
-        clearance = sequence.travel_clearance if sequence is not None else 5.0
+        clearance = (sequence.travel_clearance if sequence is not None
+                     else DEFAULT_CLEARANCE)
         if (sequence is not None
                 and self.touch_temperature > sequence.probe_max_temperature):
             raise self.printer.command_error(
                 "Touch temperature exceeds the Z probe limit")
         start = toolhead.get_position()[:2]
         if toolhead.get_position()[2] < clearance:
-            toolhead.manual_move([None, None, clearance], self.lift_speed)
+            speed = (bed_drop_speed(self.printer) if sequence is not None
+                     else self.lift_speed)
+            toolhead.manual_move([None, None, clearance], speed)
             toolhead.wait_moves()
         box = self.printer.lookup_object("box", None)
         if box is None:
@@ -1219,7 +1232,8 @@ class PRTouchEndstopWrapper:
             target_xy = start if preserve_xy else self.home_xy
             box.service_zone.manual_move(
                 [target_xy[0], target_xy[1], None, None],
-                box.travel_velocity / 60.0)
+                self.home_travel_speed if sequence is not None
+                else box.travel_velocity / 60.0)
             toolhead.wait_moves()
             yield
             if keep_touch_temperature:
@@ -1409,7 +1423,15 @@ class PRTouchEndstopWrapper:
 
             pos = toolhead.get_position()
             self._check_operation()
-            toolhead.manual_move([None, None, pos[2] + z_hop], travel_speed)
+            sequence = self.printer.lookup_object("k2_homing_sequence", None)
+            hop_z = pos[2] + z_hop
+            hop_speed = travel_speed
+            if sequence is not None:
+                hop_speed = self.lift_speed
+                if not z_was_unhomed and gcmd.get("Z_HOP", None) is None:
+                    hop_z = min(hop_z, sequence.travel_clearance)
+            if hop_z > pos[2]:
+                toolhead.manual_move([None, None, hop_z], hop_speed)
             self._check_operation()
             if not current_xy:
                 toolhead.manual_move(
@@ -1529,6 +1551,16 @@ class PRTouchEndstopWrapper:
             self._zone_manual_move([None, None, travel_z], self.lift_speed)
             self._zone_manual_move(
                 [line.center, line.y, None], self.home_travel_speed)
+            if not return_to_start:
+                sequence = self.printer.lookup_object("k2_homing_sequence")
+                align = self.printer.lookup_object("z_align", None)
+                if align is not None and travel_z > sequence.travel_clearance:
+                    # Finish routed XY travel before arming the nozzle probe.
+                    toolhead.wait_moves()
+                    self._check_pad_contact(gcmd, toolhead, max_temperature)
+                    align.perform_known_z_rise(
+                        sequence.travel_clearance, blow_off=False)
+                    self._check_pad_contact(gcmd, toolhead, max_temperature)
             self._zone_manual_move(
                 [None, None, clearance], self.lift_speed)
             toolhead.wait_moves()
@@ -1547,7 +1579,14 @@ class PRTouchEndstopWrapper:
                 toolhead.wait_moves()
                 raise gcmd.error("Rear cleaning pad contact is out of range.")
             self._scrub_strokes(toolhead, line, wipe_z)
-            self._zone_manual_move([None, None, travel_z], self.lift_speed)
+            speed = self.lift_speed
+            if not return_to_start:
+                travel_z = sequence.travel_clearance
+                if travel_z > clearance:
+                    # Release the pad at probe lift speed, then accelerate.
+                    self._zone_manual_move([None, None, clearance], speed)
+                    speed = bed_drop_speed(self.printer)
+            self._zone_manual_move([None, None, travel_z], speed)
             toolhead.wait_moves()
             if return_to_start:
                 self._zone_manual_move(
