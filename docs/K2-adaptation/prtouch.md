@@ -69,6 +69,16 @@ inspection immediately before moving the head to `home_xy`. Set
 The auxiliary fan starts independently at `[z_align]`'s `blow_bed_start_z`
 (60 mm on K2 Plus and Pro).
 
+An explicit Z home also inspects an already-referenced bed when its starting Z
+is greater than `max(clearance, rise_center_z)`. It keeps the existing single
+nozzle wipe, uses `RETURN=0` to leave the head parked, and monitors the upward
+segment to that cutoff before centering. This rise uses `[z_align]`'s
+`rise_speed` within the normal Z velocity and acceleration limits, with physical
+Z endstop monitoring. It preserves the existing Z coordinate frame and does not
+repeat bottom-switch preparation. Camera inspection is skipped when the bed
+starts at or above the cutoff, even if service clearance temporarily lowers it.
+XY-only and already-homed no-op commands do not start inspection.
+
 `G28` requests that include Z turn off nozzle heating when the measured
 temperature or target exceeds `probe_max_temperature` (150 C by default).
 Bottom preparation, XY homing and the safe bed rise proceed during cooldown;

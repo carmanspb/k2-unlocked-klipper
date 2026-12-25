@@ -9,6 +9,7 @@ from unittest import mock
 
 from test_managed_homing import EventPrinter
 from test_thermal_supervision import config_for
+import gcode
 from extras.k2_homing_sequence import load_config
 from extras.print_watch import PrintWatch
 
@@ -437,7 +438,9 @@ class K2HomingTest(unittest.TestCase):
         self.toolhead.get_position.return_value[2] = 90.
         self.moves.clear()
         self.home("Z")
-        self.assertEqual(self.moves[0], (175., 175., None))
+        self.assertEqual(self.moves[0], "NOZZLE_CLEAN RETURN=0")
+        self.z_align.perform_known_z_rise.assert_called_once_with(
+            35., before_move=None)
 
     def test_wipe_precedes_contact_home_with_known_z(self):
         self.homed = "xyz"
@@ -448,6 +451,155 @@ class K2HomingTest(unittest.TestCase):
         self.z_align.start_prepare.assert_not_called()
         self.probe.stage_contact_approach.assert_called_once_with(
             self.toolhead)
+
+    def test_known_z_rise_is_inspected_before_centering(self):
+        self.homed = "xyz"
+        self.toolhead.get_position.return_value[2] = 150.
+        inspection = self.printer.objects["print_watch"] = mock.Mock()
+        inspection.blocked = False
+        inspection.start_bed_rise.side_effect = (
+            lambda: self.moves.append("WATCH_START") or True)
+        inspection.begin_monitored_rise.side_effect = (
+            lambda active: self.moves.append("WATCH_READY"))
+        inspection.finish_monitored_rise.side_effect = (
+            lambda active: self.moves.append("WATCH_FINISH"))
+        inspection.end_bed_rise.side_effect = (
+            lambda active: self.moves.append("WATCH_END"))
+        self.z_align.perform_known_z_rise.side_effect = (
+            lambda target, before_move: self.moves.append(
+                ("KNOWN_RISE", target)))
+        self.home("Z")
+        self.assertEqual(self.moves, [
+            "NOZZLE_CLEAN RETURN=0", "WATCH_START", "WATCH_READY",
+            ("KNOWN_RISE", 30.), "WATCH_FINISH", "WATCH_END",
+            (175., 175., None), "Z", (None, None, 5.)])
+        self.z_align.start_prepare.assert_not_called()
+        self.z_align.perform_blocking_rise.assert_not_called()
+        self.probe.stage_contact_approach.assert_called_once_with(self.toolhead)
+
+    def test_known_z_at_cutoff_skips_inspection(self):
+        self.homed = "xyz"
+        inspection = self.printer.objects["print_watch"] = mock.Mock()
+        inspection.blocked = False
+        for height in (2., 29., 30.):
+            with self.subTest(height=height):
+                self.toolhead.get_position.return_value[2] = height
+                self.home("Z")
+        inspection.start_bed_rise.assert_not_called()
+        self.z_align.perform_known_z_rise.assert_not_called()
+
+    def test_known_z_rise_failure_closes_scan_and_prevents_contact(self):
+        self.homed = "xyz"
+        self.toolhead.get_position.return_value[2] = 150.
+        inspection = self.printer.objects["print_watch"] = mock.Mock()
+        inspection.blocked = False
+        inspection.start_bed_rise.return_value = True
+        self.z_align.perform_known_z_rise.side_effect = RuntimeError("debris")
+        with self.assertRaisesRegex(RuntimeError, "debris"):
+            self.home("Z")
+        inspection.finish_monitored_rise.assert_called_once_with(True)
+        inspection.end_bed_rise.assert_called_once_with(True)
+        self.assertEqual(self.moves, ["NOZZLE_CLEAN RETURN=0"])
+        self.probe.stage_contact_approach.assert_not_called()
+
+    def test_known_z_noop_and_xy_home_do_not_start_scan(self):
+        self.homed = "xyz"
+        self.toolhead.get_position.return_value[2] = 150.
+        inspection = self.printer.objects["print_watch"] = mock.Mock()
+        inspection.blocked = False
+        self.home()
+        self.home("XY")
+        inspection.start_bed_rise.assert_not_called()
+        self.z_align.perform_known_z_rise.assert_not_called()
+
+    def test_known_z_uses_configured_cutoff(self):
+        self.homed = "xyz"
+        self.sequence.rise_center_z = 35.
+        self.toolhead.get_position.return_value[2] = 40.
+        self.home("Z")
+        self.z_align.perform_known_z_rise.assert_called_once_with(
+            35., before_move=None)
+
+    def test_known_z_debris_report_blocks_center_and_contact(self):
+        self.homed = "xyz"
+        self.toolhead.get_position.return_value[2] = 150.
+        self.printer.objects["webhooks"] = mock.Mock()
+        self.printer.objects["homing"] = self.native
+        watch = self.printer.objects["print_watch"] = PrintWatch(
+            config_for(self.printer, "print_watch", {}))
+        report = mock.Mock()
+
+        def rise(target, before_move):
+            self.assertTrue(watch.rising)
+            watch._handle_debris(report)
+            before_move()
+
+        self.z_align.perform_known_z_rise.side_effect = rise
+        with self.assertRaisesRegex(gcode.SilentCommandError,
+                                    "Bed debris detected"):
+            self.home("Z")
+        report.send.assert_called_once_with(
+            {"accepted": True, "stop_requested": True})
+        self.native.request_homing_abort.assert_called_once()
+        self.assertFalse(watch.active)
+        self.assertFalse(watch.rising)
+        self.assertTrue(watch.blocked)
+        self.assertNotIn((175., 175., None), self.moves)
+        self.assertNotIn("Z", self.moves)
+
+    def test_known_z_inactive_scan_still_finishes_mechanical_home(self):
+        self.homed = "xyz"
+        self.toolhead.get_position.return_value[2] = 150.
+        inspection = self.printer.objects["print_watch"] = mock.Mock()
+        inspection.blocked = False
+        inspection.start_bed_rise.return_value = False
+        self.home("Z")
+        inspection.finish_monitored_rise.assert_called_once_with(False)
+        inspection.end_bed_rise.assert_called_once_with(False)
+        self.assertIn("Z", self.moves)
+
+    def test_known_z_unavailable_camera_service_remains_optional(self):
+        self.homed = "xyz"
+        self.toolhead.get_position.return_value[2] = 150.
+        hooks = self.printer.objects["webhooks"] = mock.Mock()
+        hooks.call_remote_method.side_effect = RuntimeError("no listener")
+        watch = self.printer.objects["print_watch"] = PrintWatch(
+            config_for(self.printer, "print_watch", {}))
+        self.home("Z")
+        self.assertEqual(hooks.call_remote_method.call_args_list, [
+            mock.call("print_watch.bed_rise_start"),
+            mock.call("print_watch.bed_rise_end")])
+        self.assertFalse(watch.active)
+        self.assertIn("Z", self.moves)
+
+    def test_known_z_clearance_is_the_minimum_cutoff(self):
+        self.homed = "xyz"
+        self.sequence.clearance = 40.
+        self.toolhead.get_position.return_value[2] = 40.
+        self.home("Z")
+        self.z_align.perform_known_z_rise.assert_not_called()
+        self.toolhead.get_position.return_value[2] = 41.
+        self.home("Z")
+        self.z_align.perform_known_z_rise.assert_called_once_with(
+            40., before_move=None)
+
+    def test_known_z_ignores_debris_after_scan_closes(self):
+        self.homed = "xyz"
+        self.toolhead.get_position.return_value[2] = 150.
+        self.printer.objects["webhooks"] = mock.Mock()
+        watch = self.printer.objects["print_watch"] = PrintWatch(
+            config_for(self.printer, "print_watch", {}))
+        report = mock.Mock()
+
+        def move(target, speed):
+            if tuple(target) == (175., 175., None):
+                self.assertFalse(watch.active)
+                watch._handle_debris(report)
+
+        self.zone.manual_move.side_effect = move
+        self.home("Z")
+        report.send.assert_called_once_with({"accepted": False})
+        self.assertIn("Z", self.moves)
 
     def test_without_z_align_rehomes_after_wipe(self):
         self.printer.objects.pop("z_align")

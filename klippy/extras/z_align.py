@@ -3,7 +3,7 @@
 #
 # Ported from Jacob10383/kalico at
 # ae3c05e7449bfa6343ae26e9a7fe59dafed14350, klippy/extras/z_align.py.
-# Modified for K2 Unlocked Klipper on 2026-11-27.
+# Modified for K2 Unlocked Klipper through 2026-12-24.
 # Source for these modifications:
 # https://github.com/carmanspb/k2-unlocked-klipper
 # MCU-assisted Z prep helper for integrated homing.
@@ -1023,6 +1023,42 @@ class ZAlign:
                 "Z reference restore did not verify"
             )
         return adjusted
+
+    def perform_known_z_rise(self, target_z, before_move=None):
+        """Inspect a referenced rise without replacing its coordinate frame."""
+        self._ensure_ready()
+        if not self._is_toolhead_z_homed():
+            raise self.printer.command_error("Bed rise requires known Z")
+        pos = list(self._toolhead.get_position())
+        z_min, z_max = self._toolhead.get_kinematics().rails[2].get_range()
+        target_z = float(target_z)
+        if (not math.isfinite(target_z) or not z_min <= target_z < pos[2]
+                or target_z > z_max or not math.isfinite(self.rise_speed)
+                or self.rise_speed <= 0.):
+            raise self.printer.command_error(
+                "Invalid known-Z rise target/speed")
+        if self._homing_session_aborted() or self._z_protection_active():
+            raise self.printer.command_error("Bed rise blocked by Z protection")
+        try:
+            with ExitStack() as cleanup:
+                endstops = self._get_z_home_endstops(cleanup)
+                if before_move is not None:
+                    before_move()
+                from .homing import HomingMove
+                pos[2] = target_z
+                move = HomingMove(self.printer, endstops, self._toolhead)
+                move.homing_move(pos, self.rise_speed, triggered=True,
+                                 check_triggered=False)
+                if move.triggered_endstops:
+                    raise self.printer.command_error(
+                        "Z endstop triggered during bed rise")
+                if (self._homing_session_aborted()
+                        or self._z_protection_active()):
+                    raise self.printer.command_error("Bed rise aborted")
+        except Exception:
+            self.invalidate_homing_state()
+            raise
+        return True
 
     def perform_blocking_rise(
         self,

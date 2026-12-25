@@ -506,6 +506,115 @@ class ZRiseTests(unittest.TestCase):
                     self.align.perform_blocking_rise(target_z=target)
             move.assert_not_called()
 
+    def test_known_z_rise_preserves_reference_and_limits(self):
+        align = self.align
+        align._is_toolhead_z_homed = lambda: True
+        align._toolhead.get_position.return_value = [100., 370., 150., 0.]
+        align._apply_tilt_bias = mock.Mock()
+        move = mock.Mock(triggered_endstops=())
+        ready = mock.Mock()
+        with mock.patch('extras.homing.HomingMove', return_value=move):
+            self.assertTrue(align.perform_known_z_rise(30., ready))
+        ready.assert_called_once_with()
+        move.homing_move.assert_called_once_with(
+            [100., 370., 30., 0.], 50., triggered=True,
+            check_triggered=False)
+        align._toolhead.set_position.assert_not_called()
+        align._record_bottom_anchor.assert_not_called()
+        align._apply_tilt_bias.assert_not_called()
+        kin = align._toolhead.get_kinematics()
+        self.assertEqual((kin.max_z_velocity, kin.max_z_accel), (20., 50.))
+
+    def test_known_z_rise_rejects_invalid_or_downward_target(self):
+        align = self.align
+        align._is_toolhead_z_homed = lambda: True
+        align._toolhead.get_position.return_value[2] = 150.
+        with mock.patch('extras.homing.HomingMove') as move:
+            for target in (-1., 150., 160., float('nan')):
+                with self.subTest(target=target):
+                    with self.assertRaisesRegex(RuntimeError, 'Invalid known'):
+                        align.perform_known_z_rise(target)
+            move.assert_not_called()
+
+    def test_known_z_rise_safety_trigger_invalidates_reference(self):
+        align = self.align
+        align._is_toolhead_z_homed = lambda: True
+        align._toolhead.get_position.return_value[2] = 150.
+        move = mock.Mock(triggered_endstops=('z_safety',))
+        with mock.patch('extras.homing.HomingMove', return_value=move):
+            with self.assertRaisesRegex(RuntimeError, 'endstop triggered'):
+                align.perform_known_z_rise(30.)
+        kin = align._toolhead.get_kinematics()
+        kin.clear_homing_state.assert_called_with('z')
+
+    def test_known_z_rise_rechecks_interlock_after_monitor_setup(self):
+        align = self.align
+        align._is_toolhead_z_homed = lambda: True
+        align._toolhead.get_position.return_value[2] = 150.
+        order = []
+        align._get_z_home_endstops = lambda cleanup: order.append('armed') or []
+
+        def blocked():
+            self.assertEqual(order, ['armed'])
+            raise RuntimeError('debris before movement')
+
+        with mock.patch('extras.homing.HomingMove') as move:
+            with self.assertRaisesRegex(RuntimeError, 'debris before'):
+                align.perform_known_z_rise(30., blocked)
+            move.assert_not_called()
+
+    def test_known_z_rise_refuses_unknown_z_and_protection_fault(self):
+        align = self.align
+        with mock.patch('extras.homing.HomingMove') as move:
+            with self.assertRaisesRegex(RuntimeError, 'requires known Z'):
+                align.perform_known_z_rise(30.)
+            align._is_toolhead_z_homed = lambda: True
+            align._toolhead.get_position.return_value[2] = 150.
+            align._z_protection_active = lambda: True
+            with self.assertRaisesRegex(RuntimeError, 'Z protection'):
+                align.perform_known_z_rise(30.)
+            move.assert_not_called()
+
+    def test_known_z_rise_abort_invalidates_reference(self):
+        align = self.align
+        align._is_toolhead_z_homed = lambda: True
+        align._toolhead.get_position.return_value[2] = 150.
+        move = mock.Mock(triggered_endstops=())
+        move.homing_move.side_effect = RuntimeError('homing cancelled')
+        with mock.patch('extras.homing.HomingMove', return_value=move):
+            with self.assertRaisesRegex(RuntimeError, 'homing cancelled'):
+                align.perform_known_z_rise(30.)
+        kin = align._toolhead.get_kinematics()
+        kin.clear_homing_state.assert_called_with('z')
+
+    def test_known_z_rise_detects_abort_after_move_returns(self):
+        align = self.align
+        align._is_toolhead_z_homed = lambda: True
+        align._toolhead.get_position.return_value[2] = 150.
+        move = mock.Mock(triggered_endstops=())
+
+        def aborted(*args, **kwargs):
+            align._homing_session_aborted = lambda: True
+
+        move.homing_move.side_effect = aborted
+        with mock.patch('extras.homing.HomingMove', return_value=move):
+            with self.assertRaisesRegex(RuntimeError, 'Bed rise aborted'):
+                align.perform_known_z_rise(30.)
+        kin = align._toolhead.get_kinematics()
+        kin.clear_homing_state.assert_called_with('z')
+
+    def test_known_z_rise_rejects_invalid_speed(self):
+        align = self.align
+        align._is_toolhead_z_homed = lambda: True
+        align._toolhead.get_position.return_value[2] = 150.
+        with mock.patch('extras.homing.HomingMove') as move:
+            for speed in (0., -1., float('nan'), float('inf')):
+                with self.subTest(speed=speed):
+                    align.rise_speed = speed
+                    with self.assertRaisesRegex(RuntimeError, 'target/speed'):
+                        align.perform_known_z_rise(30.)
+            move.assert_not_called()
+
 
 class VirtualProbeMonitoringTests(unittest.TestCase):
     def test_virtual_probe_uses_physical_monitor_and_cleans_up(self):
