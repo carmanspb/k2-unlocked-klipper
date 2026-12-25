@@ -93,7 +93,15 @@ If the service detects debris, it sends `{}` to
 bed-rise window is active. It acknowledges with `accepted` and
 `stop_requested`, aborts the active homing move, leaves Z enabled, and shows a
 retry prompt. `RETRY_BED_INSPECTION` starts a new `G28` from the bottom-switch
-reference. A print start with Z already homed has no bed-rise window.
+reference.
+
+An explicit Z home with Z already homed also opens the window if its starting Z
+is greater than `max(clearance, rise_center_z)`. The single existing nozzle wipe
+leaves the head in the rear service area; a referenced, safety-endstop-monitored
+rise reaches the cutoff, then inspection closes before XY centering. The
+coordinate frame and normal Z limits are preserved. Starts at or above the
+cutoff skip camera inspection. A print start that homes no missing axes remains
+a no-op for bed inspection.
 
 For manual homing, the shared prompt also offers **Cancel homing** through
 `CANCEL_BED_INSPECTION`. Once bed-rise cleanup finishes, it clears the warning

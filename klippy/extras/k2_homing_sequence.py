@@ -202,8 +202,13 @@ class K2Homing:
                       inspection, cool_nozzle, standby):
         clearance = self.clearance
         z_unknown = "z" in axes and "z" not in homed
-        z_align = (self.printer.lookup_object("z_align", None)
+        configured_align = self.printer.lookup_object("z_align", None)
+        z_align = (configured_align
                    if "z" not in homed and (z_unknown or standby) else None)
+        inspect_known_z = (
+            "z" in axes and "z" in homed and configured_align is not None
+            and toolhead.get_position()[2]
+            > max(clearance, self.rise_center_z))
         if not axes:
             if z_align is None:
                 raise self.printer.command_error("Cannot verify bed clearance")
@@ -279,6 +284,9 @@ class K2Homing:
                                    center_head))
                 if inspection is not None:
                     inspection.require_clear()
+            elif inspect_known_z:
+                self._inspect_known_z_rise(toolhead, probe, zone,
+                                           configured_align, inspection)
             else:
                 if z_unknown:
                     # Older profiles without bottom preparation need an
@@ -303,6 +311,27 @@ class K2Homing:
             self._home_axis("z")
             self._move(toolhead, zone, [None, None, clearance],
                        self.z_service_speed)
+
+    def _inspect_known_z_rise(self, toolhead, probe, zone, align, inspection):
+        self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=0")
+        with ExitStack() as watch:
+            if inspection is not None:
+                scan = inspection.start_bed_rise()
+                watch.callback(inspection.end_bed_rise, scan)
+                inspection.begin_monitored_rise(scan)
+                watch.callback(inspection.finish_monitored_rise, scan)
+                if scan:
+                    watch.enter_context(activity(self.printer, 'checking_bed'))
+            # The endstop-monitor setup may yield to a debris report. Recheck
+            # the interlock after setup, immediately before scheduling the rise.
+            align.perform_known_z_rise(
+                max(self.clearance, self.rise_center_z),
+                before_move=(inspection.require_clear
+                             if inspection is not None else None))
+        if inspection is not None:
+            inspection.require_clear()
+        self._move(toolhead, zone, [*probe.home_xy, None],
+                   self.xy_service_speed)
 
     def _home_axis(self, axis):
         self.homing._check_homing_cancelled()
