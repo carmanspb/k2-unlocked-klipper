@@ -567,17 +567,16 @@ def coerce_override_value(param):
     return raw
 
 
-def is_near_zero_calibration_value(value) -> bool:
+def is_near_zero_calibration_value(
+    value, threshold=CALIBRATION_NEAR_ZERO_THRESHOLD, abs_tol=1e-6
+) -> bool:
     if value is None:
         return True
     magnitude = abs(float(value))
     if not math.isfinite(magnitude):
         return True
-    return magnitude <= CALIBRATION_NEAR_ZERO_THRESHOLD or math.isclose(
-        magnitude,
-        CALIBRATION_NEAR_ZERO_THRESHOLD,
-        rel_tol=0.0,
-        abs_tol=1e-6,
+    return magnitude <= threshold or math.isclose(
+        magnitude, threshold, rel_tol=0.0, abs_tol=abs_tol,
     )
 
 
@@ -592,13 +591,21 @@ def calibration_param_result(
             "value": None,
             "error": error,
         }
+    # 0x09 is an offset in pulses. 0x19 is an error in degrees, which
+    # can legitimately be small. Reject its zero constructor value within
+    # the register tolerance without applying the pulse cutoff.
+    threshold = CALIBRATION_NEAR_ZERO_THRESHOLD
+    abs_tol = 1e-6
+    if param_id == 0x19:
+        threshold = float(param.tolerance or 1e-6)
+        abs_tol = 0.
     return {
         "axis": axis,
         "key": param.key,
         "param_id": param_id,
         "value": value,
-        "near_zero": is_near_zero_calibration_value(value),
-        "near_zero_threshold": CALIBRATION_NEAR_ZERO_THRESHOLD,
+        "near_zero": is_near_zero_calibration_value(value, threshold, abs_tol),
+        "near_zero_threshold": threshold,
     }
 
 
@@ -1579,7 +1586,7 @@ class MotorControlDebugSurfaceMixin:
         line = "Calibration %s: offset=%s pulse | offset_err=%s deg" % (
             axis_label,
             self._format_decimal(offset),
-            self._format_decimal(offset_err),
+            self._format_decimal(offset_err, digits=6),
         )
         if entry.get("near_zero"):
             thresholds = {
@@ -3633,6 +3640,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         threshold = entry.get("near_zero_threshold")
         if threshold is None:
             return "near zero"
+        if entry.get("param_id") == 0x19:
+            return "offset error at/below %g deg" % threshold
         return "at/below %.3f" % (float(threshold),)
 
     @staticmethod
