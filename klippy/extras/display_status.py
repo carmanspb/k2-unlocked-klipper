@@ -112,8 +112,10 @@ class Activity:
         if (phase == 'soaking_bed' and duration
                 and math.isfinite(duration) and duration > 0):
             seconds = math.ceil(duration)
-            count, unit = (seconds // 60, 'minute') if seconds % 60 == 0 else (
-                seconds, 'second')
+            # A countdown keeps one unit from start to finish.
+            count, unit = seconds, 'second'
+            if not remaining and seconds % 60 == 0:
+                count, unit = seconds // 60, 'minute'
             suffix = '' if count == 1 else 's'
             interval = f'{count} {unit}{suffix}'
             if remaining:

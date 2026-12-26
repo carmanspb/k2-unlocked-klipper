@@ -11,6 +11,8 @@ from .k2_homing_sequence import bed_drop_speed
 from .heaters import BED_PID_SETTLE_DELTA
 from .display_status import Activity, activity, temperature_message
 
+SOAK_STATUS_STEP = 10.  # Seconds between updates of the remaining soak time.
+
 
 class ChamberAssist:
     def __init__(self, config):
@@ -229,7 +231,12 @@ class PrintWarmup:
                 if duration:
                     current.set('soaking_bed', duration)
                     gcmd.respond_info(current.status['message'])
-            return now - stable_since >= duration
+            remaining = duration - (now - stable_since)
+            # Count down in steps. The touchscreen may log every new message.
+            step = math.ceil(remaining / SOAK_STATUS_STEP) * SOAK_STATUS_STEP
+            if 0. < step < current.status['duration']:
+                current.set('soaking_bed', step, remaining=True)
+            return remaining <= 0.
 
         timer = None
 
