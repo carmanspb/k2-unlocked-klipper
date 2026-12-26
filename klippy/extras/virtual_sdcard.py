@@ -51,6 +51,18 @@ def read_print_bounds(header):
         return None
     return tuple(bounds[axis] for axis in (b"MINX", b"MINY", b"MAXX", b"MAXY"))
 
+def check_print_cancelled(printer):
+    """Stop START_PRINT here if a cancel request is waiting for it.
+
+    Call this only where the printer is at rest or in a known position:
+    never during a contact probe, a Z move without a reference, a cut or
+    CFS motion. CANCEL_PRINT still owns all cleanup.
+    """
+    sd = printer.lookup_object("virtual_sdcard", None)
+    if sd is not None:
+        sd.check_print_cancelled()
+
+
 DEFAULT_ERROR_GCODE = """
 {% if 'heaters' in printer %}
    TURN_OFF_HEATERS
@@ -217,6 +229,12 @@ class VirtualSD:
         line = self.dispatch_line.split(";", 1)[0].strip()
         return bool(re.match(r"^(?:N\d+\s*)?M191(?=\s|S|$)",
                              line, re.IGNORECASE))
+
+    def check_print_cancelled(self):
+        # The request stays pending while CANCEL_PRINT runs, so limit this
+        # to the startup command that CANCEL_PRINT is waiting for.
+        if self._cancel_requested() and self.is_dispatching_print_start():
+            raise PrintCancelled("Print cancelled during preparation")
 
     def retry_bed_inspection(self):
         self.require_no_cancel()

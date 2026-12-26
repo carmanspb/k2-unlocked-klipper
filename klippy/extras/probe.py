@@ -6,7 +6,9 @@
 import logging
 from contextlib import contextmanager
 import pins
+from gcode import PrintCancelled
 from . import manual_probe
+from .virtual_sdcard import check_print_cancelled
 
 HINT_TIMEOUT = """
 If the probe did not move far enough to trigger, then
@@ -503,6 +505,12 @@ class ProbePointsHelper:
         probe_num = 0
         while 1:
             self._raise_tool(not probe_num)
+            try:
+                check_print_cancelled(self.printer)
+            except PrintCancelled:
+                # The nozzle is clear of the bed. Drop the partial results.
+                probe_session.end_probe_session()
+                raise
             if probe_num >= len(self.probe_points):
                 results = probe_session.pull_probed_results()
                 done = self._invoke_callback(results)

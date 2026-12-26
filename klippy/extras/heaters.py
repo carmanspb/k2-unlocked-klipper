@@ -5,6 +5,7 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import os, logging, threading
 from .display_status import activity, get_display, temperature_message
+from .virtual_sdcard import check_print_cancelled
 
 
 ######################################################################
@@ -371,10 +372,13 @@ class PrinterHeaters:
         reactor = self.printer.get_reactor()
         eventtime = reactor.monotonic()
         while not self.printer.is_shutdown() and heater.check_busy(eventtime):
+            check_print_cancelled(self.printer)
             print_time = toolhead.get_last_move_time()
             gcode.respond_raw(self._get_temp(eventtime))
             eventtime = reactor.pause(eventtime + 1.)
     def set_temperature(self, heater, temp, wait=False):
+        if wait:
+            check_print_cancelled(self.printer)
         toolhead = self.printer.lookup_object('toolhead')
         toolhead.register_lookahead_callback((lambda pt: None))
         display = get_display(self.printer)
@@ -423,6 +427,7 @@ class PrinterHeaters:
             raise gcmd.error("Invalid TEMPERATURE_WAIT activity '%s'" % phase)
         with activity(self.printer, phase) as current:
             while not self.printer.is_shutdown():
+                check_print_cancelled(self.printer)
                 temp, target = sensor.get_temp(eventtime)
                 if min_temp <= temp <= max_temp:
                     return

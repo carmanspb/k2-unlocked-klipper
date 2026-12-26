@@ -285,6 +285,7 @@ class ZAlign:
             self.printer.register_event_handler(
                 "klippy:mcu_identify", self._attach_safety_steppers)
         self._service_drop = None
+        self.rise_seconds = None  # Travel time of the full rise in progress.
         self._step_distance = None
         self._z_align_status = {}
         self._status_subscription = None
@@ -1473,6 +1474,10 @@ class ZAlign:
                  else move_speed)
                 for stage_z in sorted(stage_positions, reverse=True)
             ]
+            heights = [reference_z] + [stage_z for stage_z, _ in stages]
+            self.rise_seconds = sum(
+                (start - stage_z) / stage_speed
+                for start, (stage_z, stage_speed) in zip(heights, stages))
             blower = (self._rise_fan(reference_z, target_z)
                       if monitored else None)
             try:
@@ -1541,6 +1546,7 @@ class ZAlign:
             self.invalidate_homing_state()
             raise
         finally:
+            self.rise_seconds = None
             try:
                 monitor_cleanup.close()
             finally:

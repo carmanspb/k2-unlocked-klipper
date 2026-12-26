@@ -16,7 +16,7 @@ filament service, and active-print tool changes.
 
 | Operation | Status messages |
 | --- | --- |
-| Print and movement | Preparing to print<br>Homing<br>Checking bed<br>Preparing Z<br>Probing Z<br>Parking toolhead<br>Moving to purge chute<br>Pausing print<br>Resuming print<br>Returning to the print<br>Moving away from the print<br>Finishing print<br>Canceling print |
+| Print and movement | Preparing to print<br>Homing<br>Checking bed<br>Preparing Z<br>Probing Z<br>Parking toolhead<br>Moving to purge chute<br>Pausing print<br>Resuming print<br>Returning to the print<br>Moving away from the print<br>Finishing print<br>Canceling print<br>Cancelling, finishing this step<br>Cancelling. The bed is still moving, up to about 20 seconds |
 | Temperature | Heating bed<br>Cooling bed<br>Stabilizing bed temperature<br>Heat soaking the bed<br>Heating chamber<br>Heating chamber with the bed<br>Heating nozzle<br>Cooling nozzle<br>Cooling nozzle before probing<br>Reheating nozzle to resume<br>Stabilizing nozzle temperature<br>Waiting for temperature<br>Nozzle heater off |
 | Filament | Changing filament<br>Unloading filament<br>Cutting filament<br>Remove filament<br>Insert filament<br>Loading filament<br>Feeding filament into nozzle<br>Purging filament<br>Flushing leftover filament<br>Priming nozzle |
 | Calibration and cleaning | Cleaning nozzle<br>Leveling the bed<br>Measuring bed mesh<br>Measuring bed screw positions<br>Calibrating Cartographer<br>Calibrating filament cutter<br>Calibrating heater<br>Calibrating bed heater<br>Calibrating nozzle heater<br>Measuring printer vibrations<br>Adjusting belt tension |
@@ -43,6 +43,33 @@ filament service, and active-print tool changes.
   fallback policy, and the configured multiplier. Feed and prime are
   separate stages. Leftover filament with an unknown length has its own
   message, **Flushing leftover filament**.
+
+## Cancelling during print preparation
+
+`CANCEL_PRINT` cannot run until the current command from the file ends, and
+`START_PRINT` is one command. When the cancel endpoint (`printer.print.cancel`
+in Moonraker) is called, Klipper shows **Cancelling, finishing this step** at
+once and stops `START_PRINT` at its next safe point:
+
+- before and between homing, nozzle cleaning, Z tilt, final Z and bed mesh;
+- between bed mesh or Z tilt points and between final Z touches, with the
+  nozzle lifted;
+- within about a second of a heater, temperature, chamber or soak wait.
+
+During the long bed rise after homing X and Y, the message is **Cancelling. The
+bed is still moving, up to about 20 seconds** instead. The time is for the whole
+rise at the configured speeds, rounded up. On a K2 Pro it is up to about 35
+seconds.
+
+A contact probe, an axis being homed, the bed drop and rise without a Z
+reference and a nozzle wipe always finish first. `CANCEL_PRINT` then runs as
+usual and turns the heaters off. A cancel during homing releases the motors,
+so the next print homes again.
+
+A cancelled bed mesh is discarded. No mesh is active afterwards, and saved
+profiles keep their values. Typing `CANCEL_PRINT` in a console does not send
+this signal: it still waits for the whole command. A CFS tool change shows the
+message but always finishes.
 
 ## Profile and macro coverage
 
