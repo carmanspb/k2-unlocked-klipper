@@ -5,6 +5,14 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
 import logging
+import math
+from contextlib import ExitStack, nullcontext
+
+from .display_status import activity
+
+CANCEL_MESSAGE = "Cancelling, finishing this step"
+CANCEL_RISE_MESSAGE = ("Cancelling. The bed is still moving, up to about %d "
+                       "seconds")
 
 
 class PauseResume:
@@ -45,7 +53,8 @@ class PauseResume:
             # serialized CANCEL_PRINT command own file/print cleanup.
             self.printer.send_event("pause_resume:cancel_requested")
             while True:
-                with self.gcode.get_mutex():
+                with ExitStack() as stack:
+                    self._wait_for_current_command(stack)
                     if self.v_sd is not None:
                         # Let any in-flight read settle before file cleanup.
                         self.v_sd.do_pause()
@@ -60,6 +69,21 @@ class PauseResume:
                     reactor.pause(reactor.monotonic() + .001)
         finally:
             self.cancel_request_pending = False
+    def _wait_for_current_command(self, stack):
+        mutex = self.gcode.get_mutex()
+        waiting = nullcontext()
+        if mutex.test():
+            message = CANCEL_MESSAGE
+            align = self.printer.lookup_object('z_align', None)
+            if align is not None and align.rise_seconds is not None:
+                # A second for centering the head, then the next 5 seconds.
+                message = CANCEL_RISE_MESSAGE % (
+                    5 * math.ceil((align.rise_seconds + 1.) / 5.),)
+            self.gcode.respond_info(message)
+            waiting = activity(self.printer, 'canceling_print',
+                               message, foreground=True)
+        with waiting:
+            stack.enter_context(mutex)
     def _run_pause_resume_request(self, script):
         if self.cancel_request_pending:
             return

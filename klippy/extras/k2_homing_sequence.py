@@ -9,6 +9,7 @@ import math
 import gcode
 import stepper
 from .display_status import activity
+from .virtual_sdcard import check_print_cancelled
 
 
 DEFAULT_CLEARANCE = 5.
@@ -112,6 +113,7 @@ class K2Homing:
             "ACTIVITY=cooling_nozzle_to_probe" % self.probe_max_temperature)
 
     def _home(self, gcmd, print_start=False):
+        check_print_cancelled(self.printer)
         cool_nozzle = print_start
         toolhead = self.printer.lookup_object("toolhead")
         probe = self.printer.lookup_object("prtouch")
@@ -322,8 +324,12 @@ class K2Homing:
             if configured_align is not None:
                 if z_unknown and not standby:
                     configured_align.wait_prepare_complete()
+                # The bed is at rest. The session cleanup drops the position
+                # references, as it does for any other error here.
+                check_print_cancelled(self.printer)
                 if park is None or not self._retry_wipe_valid(toolhead, park):
                     self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=0")
+                check_print_cancelled(self.printer)
 
                 def center_head():
                     self._move(toolhead, zone, [*probe.home_xy, None],
@@ -362,6 +368,7 @@ class K2Homing:
             # cooldown; only nozzle contact needs to wait for temperature.
             if cool_nozzle:
                 self._wait_for_probe_temperature()
+            check_print_cancelled(self.printer)
             if not z_unknown:
                 probe.stage_contact_approach(toolhead)
             self._home_axis("z")

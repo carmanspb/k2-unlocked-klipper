@@ -12,8 +12,10 @@ from contextlib import contextmanager
 from functools import partial
 from statistics import median
 
+from gcode import PrintCancelled
 from . import probe, manual_probe, prtouch_pad
 from .display_status import activity
+from .virtual_sdcard import check_print_cancelled
 from .k2_homing_sequence import (
     DEFAULT_CLEARANCE, DEFAULT_PROBE_MAX_TEMPERATURE, bed_drop_speed,
     require_z_homing_allowed,
@@ -1095,6 +1097,7 @@ class PRTouchEndstopWrapper:
                         break
             if attempt < max_samples:
                 self._retract_home_sample(sample_gcmd)
+                check_print_cancelled(self.printer)
         if best is None or _sample_range(best) > sample_range:
             if rejected:
                 raise self.printer.command_error(
@@ -1223,6 +1226,7 @@ class PRTouchEndstopWrapper:
                 # Clear residue from the time spent waiting over the bin.
                 self.gcode.run_script_from_command(
                     "NOZZLE_CLEAN RETURN=0 SCRUB=0")
+            check_print_cancelled(self.printer)
             # Finish all cleaning before tilt or precise contact. Scrub
             # directly from the waste area; return only to the probe target.
             self._auto_scrub(gcmd, return_to_start=False)
@@ -1235,6 +1239,7 @@ class PRTouchEndstopWrapper:
                 self.home_travel_speed if sequence is not None
                 else box.travel_velocity / 60.0)
             toolhead.wait_moves()
+            check_print_cancelled(self.printer)
             yield
             if keep_touch_temperature:
                 restore_target = touch_temp
@@ -1248,6 +1253,7 @@ class PRTouchEndstopWrapper:
         self._prepare_z(gcmd, print_warmup=True)
 
     def _prepare_z(self, gcmd, print_warmup=False):
+        check_print_cancelled(self.printer)
         require_z_homing_allowed(self.printer, gcmd)
         gcmd.get_int("SCAN_REFERENCE", 0, minval=0, maxval=1)
         tilt_available = self.printer.lookup_object("z_tilt", None) is not None
@@ -1373,6 +1379,12 @@ class PRTouchEndstopWrapper:
             if owned:
                 homing._finish_managed_homing_session()
             return result
+        except PrintCancelled:
+            # Stopped between touches with the nozzle lifted. Z keeps its
+            # earlier reference, so this is not a homing fault.
+            if owned:
+                homing._finish_managed_homing_session()
+            raise
         except Exception as exc:
             if homing._session_active:
                 homing.request_homing_abort(str(exc))
