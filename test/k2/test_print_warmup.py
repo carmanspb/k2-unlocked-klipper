@@ -33,6 +33,9 @@ class PrintWarmupTest(unittest.TestCase):
         self.printer = printer = EventPrinter()
         printer.command_error = RuntimeError
         printer.objects["pause_resume"].cancel_request_pending = False
+        self.sd = printer.objects["virtual_sdcard"] = mock.Mock()
+        self.sd.is_dispatching_print_warmup.return_value = True
+        self.sd.get_status.return_value = {"progress": 0.}
         printer.is_shutdown = lambda: False
         printer.objects["gcode"] = mock.Mock()
         self.reactor = mock.Mock()
@@ -443,6 +446,12 @@ class PrintWarmupTest(unittest.TestCase):
         self.printer.objects["pause_resume"].cancel_request_pending = False
         self.run_warmup(65.)
         self.bed.set_temp.assert_called_once_with(65.)
+
+    def test_manual_warmup_does_not_abort_cancel_cleanup(self):
+        self.printer.objects["pause_resume"].cancel_request_pending = True
+        self.sd.is_dispatching_print_warmup.return_value = False
+        self.run_warmup(0.)
+        self.heaters.turn_off_all_heaters.assert_not_called()
 
     def test_cancel_interrupts_soak_and_turns_off_heaters(self):
         def cancel(now):

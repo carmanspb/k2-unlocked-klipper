@@ -126,7 +126,7 @@ class PrintWatch:
         if (not self.print_active or self.pause_requested
                 or stats is None or stats.state != "printing"
                 or pause is None or pause.is_paused
-                or pause.pause_command_sent):
+                or pause.pause_command_sent or pause.cancel_request_pending):
             request.send({"accepted": False})
             return
         try:
@@ -158,6 +158,7 @@ class PrintWatch:
                     return
                 if (not self.print_active or pause.is_paused
                         or pause.pause_command_sent
+                        or pause.cancel_request_pending
                         or stats.state != "printing"
                         or (no_extrusion and
                             not self._current_flow_event(session, epoch,
@@ -168,8 +169,9 @@ class PrintWatch:
                     self._pause_for_no_extrusion()
                 else:
                     self.gcode.run_script_from_command("PAUSE")
-                self.pause_delivered = True
-                self._show_failed_prompt(no_extrusion)
+                if not pause.cancel_request_pending:
+                    self.pause_delivered = True
+                    self._show_failed_prompt(no_extrusion)
         except Exception:
             logging.exception("print_watch: PAUSE failed")
             pause = self.printer.lookup_object("pause_resume")
@@ -177,7 +179,7 @@ class PrintWatch:
             # failed. Keep its inspection prompt available in that case.
             self.pause_delivered = pause.is_paused
             self.pause_requested = pause.is_paused
-            if pause.is_paused:
+            if pause.is_paused and not pause.cancel_request_pending:
                 self._show_failed_prompt(no_extrusion)
 
     def _pause_for_no_extrusion(self):
