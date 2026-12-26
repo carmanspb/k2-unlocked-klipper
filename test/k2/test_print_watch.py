@@ -26,6 +26,7 @@ class PrintWatchTests(unittest.TestCase):
         pause = self.printer.objects['pause_resume']
         pause.is_paused = False
         pause.pause_command_sent = False
+        pause.cancel_request_pending = False
         pause.send_pause_command.side_effect = (
             lambda: setattr(pause, 'pause_command_sent', True))
         self.inspection = load_config(config_for(
@@ -204,6 +205,36 @@ class PrintWatchTests(unittest.TestCase):
                 pause.is_paused = False
                 self.printer.send_event('pause_resume:resumed')
                 self.assertFalse(self.inspection.pause_requested)
+
+    def test_cancel_pending_rejects_new_and_already_queued_alerts(self):
+        self.inspection.cmd_PRINT_WATCH_START(mock.Mock())
+        pause = self.printer.objects['pause_resume']
+        request = self.request()
+        self.inspection._handle_failed(request)
+        request.send.assert_called_with({'accepted': True})
+        pause.cancel_request_pending = True
+        self.printer.reactor.callbacks.pop()(0.)
+        self.printer.gcode.run_script_from_command.assert_not_called()
+        self.assertFalse(self.inspection.pause_requested)
+        request = self.request()
+        self.inspection._handle_failed(request)
+        request.send.assert_called_once_with({'accepted': False})
+
+    def test_cancel_during_pause_parking_does_not_show_recovery_prompt(self):
+        self.inspection.cmd_PRINT_WATCH_START(mock.Mock())
+        pause = self.printer.objects['pause_resume']
+        request = self.request()
+        self.inspection._handle_failed(request)
+
+        def cancel_during_park(command):
+            pause.is_paused = True
+            pause.cancel_request_pending = True
+
+        self.printer.gcode.run_script_from_command.side_effect = (
+            cancel_during_park)
+        self.printer.reactor.callbacks.pop()(0.)
+        self.assertFalse(self.inspection.failed_prompt_active)
+        self.printer.gcode.respond_raw.assert_not_called()
 
     def test_result_outside_active_window_is_ignored(self):
         request = self.request()

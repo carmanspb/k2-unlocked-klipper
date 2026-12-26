@@ -1094,6 +1094,8 @@ class Box:
 
     def cmd_runout(self, gcmd):
         self.cancel_runout_defer()
+        if self.pause_resume.cancel_request_pending:
+            return False
         return self.change_engine.runout(gcmd)
 
     def _serial_ready(self, *args):
@@ -1208,13 +1210,20 @@ class Box:
         original_handler = getattr(helper, "_runout_event_handler", None)
         if original_handler is not None:
 
-            def handler(eventtime):
+            def handler(eventtime, print_started=None):
                 # Toolhead inspection still updates the sensor, but only a
                 # running job needs an automatic runout action. Resume checks
                 # the filament path after a pause; idle_timeout also reports
                 # Printing during service motion after cancellation.
+                stats = self.printer.lookup_object("print_stats", None)
+                if (stats is not None
+                        and stats.print_start_time is not None
+                        and stats.print_start_time != print_started):
+                    # The replacement print may have its own runout armed.
+                    return
                 if (not self.change_engine._is_print_active()
-                        or self.change_engine._is_print_paused()):
+                        or self.change_engine._is_print_paused()
+                        or self.pause_resume.cancel_request_pending):
                     self.cancel_runout_defer()
                     return
                 if self._sensor_runout_taken:
@@ -1229,11 +1238,12 @@ class Box:
                         _klog("runout distance unavailable; using immediate "
                               "recovery", level=logging.exception)
                     else:
-                        self._deferred_runout_handler = original_handler
+                        self._deferred_runout_handler = (
+                            lambda now: original_handler(now, print_started))
                         self.reactor.update_timer(
                             self.runout_defer_timer, self.reactor.NOW)
                         return
-                return original_handler(eventtime)
+                return original_handler(eventtime, print_started)
 
             helper._runout_event_handler = handler
         original_note = getattr(helper, "note_filament_present", None)
@@ -1290,9 +1300,9 @@ class Box:
         marker = line.lstrip()
         if marker.upper().startswith(";TYPE:"):
             self.runout_feature = marker.split(":", 1)[1].strip().lower()
-        if self.runout_defer_active and "infill" in (
-            self.runout_feature or ""
-        ):
+        if (self.runout_defer_active
+                and not self.pause_resume.cancel_request_pending
+                and "infill" in (self.runout_feature or "")):
             _klog(
                 "runout defer dispatching BOX_RUNOUT_CHECK at feature=%s",
                 self.runout_feature,
@@ -2166,10 +2176,10 @@ class Box:
     def cmd_print_start(self, gcmd):
         if self.pause_resume.cancel_request_pending:
             raise gcmd.error("Wait for print cancellation to finish")
-        # A map from BOX_PRINT_MAP that no print used yet is replaced, not
-        # merged.
-        self.discard_next_print_map("cleared by BOX_PRINT_START")
         sd = self._print_idle(gcmd)
+        # A map from BOX_PRINT_MAP that no print used yet is replaced, not
+        # merged. Reject a busy printer before changing the staged map.
+        self.discard_next_print_map("cleared by BOX_PRINT_START")
         calibrate = sd.requested_calibration(gcmd)
         info = self._inspect_print(gcmd, sd)
         used = self._used_tools(gcmd.error, info["tools"])

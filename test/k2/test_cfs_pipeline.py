@@ -365,6 +365,38 @@ class CFSPipelineTests(unittest.TestCase):
                 CommandError, 'Wait for print cancellation'):
             self.run_registered('BOX_PRINT_START')
 
+    def test_rejected_start_before_cancel_preserves_map_and_recovery(self):
+        stats = self.printer.objects['print_stats']
+        engine = self.box.change_engine
+        engine.mapping_filename = 'current.gcode'
+        engine.tool_map = {0: 0}
+        self.box.next_print_map = ({1: 1}, 200.)
+        for state in ('printing', 'paused'):
+            with self.subTest(state=state):
+                stats.state = state
+                self.box.pause_resume.is_paused = state == 'paused'
+                with self.assertRaisesRegex(CommandError, 'current print'):
+                    self.run_registered('BOX_PRINT_START')
+                self.assertEqual(engine.mapping_filename, 'current.gcode')
+                self.assertEqual(engine.tool_map, {0: 0})
+                self.assertEqual(self.box.next_print_map, ({1: 1}, 200.))
+
+    def test_cancel_cleanup_can_unload_after_base_cancel(self):
+        stats = self.printer.objects['print_stats']
+        stats.state = 'cancelled'
+        self.box.pause_resume.cancel_request_pending = True
+        with mock.patch.object(self.box.change_engine, 'unload') as unload:
+            self.run_registered('BOX_UNLOAD', CFS_ONLY='1')
+            unload.assert_called_once()
+        # Existing physical safety checks remain usable inside cleanup.
+        self.box.check_operation_abort(self.box.fault_generation)
+
+    def test_pending_cancel_does_not_admit_runout_recovery(self):
+        self.box.pause_resume.cancel_request_pending = True
+        with mock.patch.object(self.box.change_engine, 'runout') as runout:
+            self.run_registered('BOX_RUNOUT_CHECK')
+            runout.assert_not_called()
+
     def test_load_verifies_arrival_and_buffer_before_tracking(self):
         self.assertFalse(self.box.physical_load(0))
         self.assertEqual(self.controller.stages, [0, 4, 5, 6, 7])
