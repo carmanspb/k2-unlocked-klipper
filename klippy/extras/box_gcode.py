@@ -119,7 +119,9 @@ def read_metadata(path):
         return parse_numbers(fields.get(key, ""))
 
     def values_for(key):
-        selected = [value.strip() for name, value in config_pairs if name == key]
+        selected = [
+            value.strip() for name, value in config_pairs if name == key
+        ]
         return selected or [
             value.strip() for name, value in field_pairs if name == key
         ]

@@ -666,7 +666,8 @@ class CFSPipelineTests(unittest.TestCase):
                 with self.subTest(extra=extra):
                     path.write_text(settings + extra)
                     metadata = box_gcode.read_metadata(path)
-                    self.assertEqual(metadata['matrix'], [[0., 120.], [80., 0.]])
+                    self.assertEqual(metadata['matrix'],
+                                     [[0., 120.], [80., 0.]])
                     self.assertEqual(metadata['purge_in_prime_tower'], expected)
 
     def test_authoritative_config_keeps_user_choices(self):
@@ -742,7 +743,8 @@ class CFSPipelineTests(unittest.TestCase):
                     mock.patch.object(self.box, 'filament_identity',
                                       return_value=('PLA', 'BLUE')):
                 length, reason = engine._chute_purge_plan(0, 1, True)
-            self.assertEqual(length, engine.purge_color * engine.flush_multiplier)
+            self.assertEqual(length,
+                             engine.purge_color * engine.flush_multiplier)
             self.assertEqual(reason, 'color change')
             messages = [call.args[1] for call in info.call_args_list]
             for expected in ('Invalid Creality Print flush multiplier',
@@ -775,7 +777,8 @@ class CFSPipelineTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original)
             self.assertEqual(engine.matrix, [[0., 0.], [210., 0.]])
             self.assertFalse(engine.purge_in_prime_tower)
-            with mock.patch.object(engine, '_parsed_is_current', return_value=True):
+            with mock.patch.object(engine, '_parsed_is_current',
+                                   return_value=True):
                 length, _ = engine._chute_purge_plan(0, 1, True)
             self.assertEqual(length, 0.)
             self.assertFalse(any('Slicer metadata:' in call.args[1]
