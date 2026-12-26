@@ -70,23 +70,25 @@ def read_metadata(path):
         # Ignore a partial line at the beginning of the read.
         footer = footer.partition(b"\n")[2]
     sampled = header + b"\n" + footer
-    fields = dict(
-        re.findall(
-            r"^;[ \t]*(filament used"
-            r" \[mm\]|filament_colour|filament_type|filament_settings_id|"
-            r"flush_volumes_matrix|flush_multiplier|nozzle_temperature|"
-            r"nozzle_temperature_initial_layer|filament_max_volumetric_speed|"
-            r"enable_prime_tower|purge_in_prime_tower|"
-            r"single_extruder_multi_material|wipe_tower_type)"
-            r"[ \t]*=[ \t]*([^\r\n]*)",
-            sampled.decode("utf-8", errors="replace"),
-            re.M,
-        )
+    field_pairs = re.findall(
+        r"^;[ \t]*(filament used"
+        r" \[mm\]|filament_colour|filament_type|filament_settings_id|"
+        r"flush_volumes_matrix|flush_multiplier|nozzle_temperature|"
+        r"nozzle_temperature_initial_layer|filament_max_volumetric_speed|"
+        r"enable_prime_tower|purge_in_prime_tower|"
+        r"single_extruder_multi_material|wipe_tower_type|"
+        r"gcode_flavor|use_relative_e_distances|manual_filament_change|"
+        r"print_sequence|change_filament_gcode|before_layer_change_gcode|"
+        r"layer_change_gcode|timelapse_gcode|time_lapse_gcode|time_flush_gcode)"
+        r"[ \t]*=[ \t]*([^\r\n]*)",
+        sampled.decode("utf-8", errors="replace"),
+        re.M,
     )
+    fields = dict(field_pairs)
 
-    def numbers(key):
+    def parse_numbers(raw):
         try:
-            values = [float(value) for value in fields.get(key, "").split(",")]
+            values = [float(value) for value in raw.split(",")]
         except ValueError:
             return None
         return (
@@ -94,6 +96,21 @@ def read_metadata(path):
             if all(math.isfinite(value) and value >= 0 for value in values)
             else None
         )
+
+    def numbers(key):
+        return parse_numbers(fields.get(key, ""))
+
+    def values_for(key):
+        return [value.strip() for name, value in field_pairs if name == key]
+
+    def consistent_numbers(key):
+        entries = [parse_numbers(value) for value in values_for(key)]
+        if not entries or any(entry != entries[-1] for entry in entries):
+            return None
+        return entries[-1]
+
+    def conflicting_values(key):
+        return len(set(values_for(key))) > 1
 
     profiles = {
         key: [
@@ -120,33 +137,97 @@ def read_metadata(path):
         for tool, length in enumerate(lengths)
         if length > 0
     ]
-    volumes = numbers("flush_volumes_matrix") or []
+    warnings = []
+    volumes = consistent_numbers("flush_volumes_matrix") or []
+    if not volumes and conflicting_values("flush_volumes_matrix"):
+        warnings.append("Conflicting flush matrices; using fallback purge")
     # OrcaSlicer can emit a second Creality Print header after its own.
     # Only the first recognized generator determines the slicer's settings.
     generator = _SLICER.search(sampled)
     slicer = generator.lastgroup if generator else None
+    if slicer == "orca" and any(
+            match.lastgroup == "creality"
+            for match in _SLICER.finditer(sampled, generator.end())):
+        warnings.append("Creality generator header in Orca export; review "
+                        "the recommended machine start G-code")
     # Creality Print writes the raw matrix. OrcaSlicer writes scaled entries.
-    multiplier = numbers("flush_multiplier")
-    if multiplier and len(multiplier) == 1 and slicer == "creality":
-        volumes = [volume * multiplier[0] for volume in volumes]
+    multiplier = consistent_numbers("flush_multiplier")
+    if slicer == "creality" and "flush_multiplier" in fields:
+        if multiplier is None or len(multiplier) != 1:
+            volumes = []
+            warnings.append("Invalid Creality Print flush multiplier; "
+                            "using fallback purge")
+        else:
+            volumes = [volume * multiplier[0] for volume in volumes]
+            if not all(math.isfinite(volume) for volume in volumes):
+                volumes = []
+                warnings.append("Creality Print flush volumes overflow; "
+                                "using fallback purge")
     size = math.isqrt(len(volumes))
     matrix = (
         [volumes[i * size : (i + 1) * size] for i in range(size)]
         if size and size * size == len(volumes)
         else None
     )
+    tower_keys = ("enable_prime_tower", "purge_in_prime_tower",
+                  "single_extruder_multi_material")
+    if slicer == "orca":
+        tower_keys += ("wipe_tower_type",)
+    tower_conflict = any(conflicting_values(key) for key in tower_keys)
+    tower_requested = all(fields.get(key, "").strip() == "1"
+                          for key in tower_keys[:3])
+    tower_type = fields.get("wipe_tower_type", "").strip()
+    if tower_conflict:
+        warnings.append("Conflicting tower settings; keeping chute purge")
+    if slicer:
+        profile_warnings = (
+            ("gcode_flavor", lambda value: value.lower() != "klipper",
+             "G-code flavor is not Klipper"),
+            ("use_relative_e_distances", lambda value: value == "0",
+             "Relative E distances are disabled"),
+            ("single_extruder_multi_material",
+             lambda value: value == "0" and len(tools) > 1,
+             "Single Extruder Multi Material is disabled for a multi-tool job"),
+            ("manual_filament_change",
+             lambda value: value == "1" and len(tools) > 1,
+             "Manual Filament Change is enabled for a multi-tool job"),
+            ("print_sequence",
+             lambda value: value.lower().replace("_", " ") == "by object"
+             and len(tools) > 1,
+             "Print sequence is by object for a multi-tool job"),
+        )
+        for key, is_mismatch, warning in profile_warnings:
+            if key in fields and is_mismatch(fields[key].strip()):
+                warnings.append(warning + "; review the K2 Unlocked slicer guide")
+        for key in ("change_filament_gcode", "before_layer_change_gcode",
+                    "timelapse_gcode", "time_lapse_gcode", "time_flush_gcode"):
+            # Slicer configuration comments use escaped newlines.
+            # This is advisory only; macros or custom moves are not rewritten.
+            snippet = fields.get(key, "").strip().strip('"')
+            snippet = snippet.replace(r"\n", "\n")
+            if any(line.partition(";")[0].strip()
+                   for line in snippet.splitlines()):
+                warnings.append(key + " contains custom commands; review "
+                                "the K2 Unlocked slicer guide")
+        if ("layer_change_gcode" in fields
+                and not fields["layer_change_gcode"].strip().strip('"')
+                and not re.search(
+                    rb"^[ \t]*SET_PRINT_STATS_INFO[ \t]+[^;\r\n]*"
+                    rb"\bCURRENT_LAYER[ \t]*=", sampled, re.I | re.M)):
+            warnings.append("Layer reporting not detected; review "
+                            "the recommended layer change G-code")
+        if slicer == "orca" and tower_requested and tower_type != "type2":
+            warnings.append("Orca tower purge requires Type 2; "
+                            "keeping chute purge")
     return {
         "stock_cfs_commands": _STOCK_CFS.search(sampled) is not None,
         "purge_in_prime_tower": (
-            all(fields.get(key, "").strip() == "1" for key in (
-                "enable_prime_tower", "purge_in_prime_tower",
-                "single_extruder_multi_material",
-            ))
+            not tower_conflict and tower_requested
             and (slicer == "creality" or (
-                slicer == "orca"
-                and fields.get("wipe_tower_type", "").strip() == "type2"
+                slicer == "orca" and tower_type == "type2"
             ))
         ),
+        "profile_warnings": warnings,
         "tools": tools,
         "matrix": matrix,
         "temp_print": numbers("nozzle_temperature"),

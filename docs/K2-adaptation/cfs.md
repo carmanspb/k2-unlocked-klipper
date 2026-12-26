@@ -125,6 +125,15 @@ second Creality Print header in an OrcaSlicer file from scaling the matrix
 again. `LOAD_FILAMENT SLOT=... PURGE=<mm>` overrides the chute length for a
 manual load.
 
+Conflicting flush matrices or an explicitly invalid Creality Print multiplier
+are not used: the existing filament-identity-based fallback purge applies.
+Conflicting tower metadata keeps chute purge enabled. Profile diagnostics
+report explicit settings that differ from the K2 Unlocked slicer guide; these
+are informational and do not rewrite machine G-code, select another extrusion
+mode, or make incompatible custom tool-change moves safe. An absent setting
+does not by itself imply a profile error. Reslice with the recommended
+profile to remove unintended stock machine routines.
+
 When an OrcaSlicer or Creality Print file enables tower purging, the change
 engine checks the generated purge moves around each mapped tool change.
 A transition with its own tower purge skips the additional chute flush.
