@@ -208,9 +208,16 @@ class CFSPipelineTests(unittest.TestCase):
 
         with mock.patch.object(driver, 'query_buffer', interleave):
             with self.assertRaisesRegex(box.BoxError, 'state changed'):
-                self.box.read_live_state(include_topology=False, strict=False)
-        self.assertEqual(self.box.snapshot.loaded_slot, -1)
-        self.assertFalse(self.box.snapshot.filament_detected)
+                self.box.read_live_state(
+                    include_topology=False, strict=False, retry=False)
+            self.assertEqual(self.box.snapshot.loaded_slot, -1)
+            self.assertFalse(self.box.snapshot.filament_detected)
+            # An operation reads again instead.
+            observed.clear()
+            self.controller.path_present = self.controller.sensor = True
+            live = self.box.read_live_state(include_topology=False)
+        self.assertEqual(live.loaded_slot, -1)
+        self.assertIs(self.box.snapshot, live)
 
     def test_disconnected_read_keeps_unknown_snapshot(self):
         del self.box.read_live_state
