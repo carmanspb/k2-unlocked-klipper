@@ -14,6 +14,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "klippy"))
 from configfile import ConfigWrapper
+from gcode import CommandError
 import mcu
 from extras import motor_control as motor
 from extras import serial_485
@@ -675,6 +676,18 @@ class HostTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "driver offline"):
                 self.control._handle_homing_move_begin(hmove)
         self.assertEqual(self.control._homing_move_depth, 0)
+
+    def test_cut_calibration_refused_during_print_is_a_command_error(self):
+        # Any other exception from a command would stop the running print.
+        self.start()
+        self.printer.objects["print_stats"] = mock.Mock()
+        self.printer.objects["print_stats"].get_status.return_value = {
+            "state": "paused"}
+        self.control.cut_calibration = mock.Mock()
+        with self.assertRaisesRegex(
+                CommandError, "did not start: .* unavailable during a print"):
+            self.control.cmd_CALIBRATE_CUT_POS(mock.Mock(error=CommandError))
+        self.control.cut_calibration.run_gcode.assert_not_called()
 
     def test_unmanaged_homing_fault_stops_instead_of_waiting(self):
         self.start()

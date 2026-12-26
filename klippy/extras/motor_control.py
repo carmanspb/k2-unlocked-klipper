@@ -5972,7 +5972,10 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             raise gcmd.error(str(exc))
 
     def cmd_CALIBRATE_CUT_POS(self, gcmd):
-        self._require_service_idle(require_disabled=False)
+        try:
+            self._require_service_idle(require_disabled=False)
+        except Exception as exc:
+            raise gcmd.error("CALIBRATE_CUT_POS did not start: %s" % (exc,))
         return self.cut_calibration.run_gcode(gcmd)
 
     def cmd_MOTOR_CALIBRATE(self, gcmd):
