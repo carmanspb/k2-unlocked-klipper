@@ -259,7 +259,7 @@ class VirtualSD:
     cmd_SDCARD_RESET_FILE_help = "Clears a loaded SD File. Stops the print "\
         "if necessary"
     def cmd_SDCARD_RESET_FILE(self, gcmd):
-        self.require_no_cancel()
+        # Reset is serialized cleanup, including inside CANCEL_PRINT.
         if self.cmd_from_sd:
             raise gcmd.error(
                 "SDCARD_RESET_FILE cannot be run from the sdcard")
@@ -348,8 +348,7 @@ class VirtualSD:
         # Pause SD print
         self.do_pause()
     def cmd_M26(self, gcmd):
-        self.require_no_cancel()
-        # Set SD position
+        # Set SD position, also allowed as serialized cancel cleanup.
         self.require_no_bed_inspection_retry()
         if self.work_timer is not None:
             raise gcmd.error("SD busy")

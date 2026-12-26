@@ -44,6 +44,9 @@ class CancelIntegrationTest(unittest.TestCase):
         self.parser.set("k2_print_warmup", "soak_seconds", ".05")
         self.events = []
         self.targets = [0., 0.]
+        self.cancel_script = (
+            "CANCEL_PRINT_BASE\nTURN_OFF_HEATERS\nPRINT_CLEANUP")
+        self.request_errors = []
         printer.objects["gcode_macro"] = gcode_macro.PrinterGCodeMacro(
             self.config("gcode_macro"))
         printer.objects["aio_executor"] = aio_executor.Dispatcher(
@@ -64,6 +67,12 @@ class CancelIntegrationTest(unittest.TestCase):
                      else "print_stats:" + state + "_printing")
             printer.register_event_handler(
                 event, lambda state=state: self.events.append(state))
+        printer.register_event_handler(
+            "pause_resume:cancelled",
+            lambda: self.events.append("cancel_event"))
+        printer.register_event_handler(
+            "virtual_sdcard:reset_file",
+            lambda: self.events.append("reset_event"))
         self.gcode.gcode_handlers = self.gcode.ready_gcode_handlers
         self.gcode.is_printer_ready = True
         self.requests = 0
@@ -102,8 +111,7 @@ class CancelIntegrationTest(unittest.TestCase):
 
         def cancel(command):
             self.events.append(("cancel_macro", self.stats.state))
-            self.gcode.run_script_from_command(
-                "CANCEL_PRINT_BASE\nTURN_OFF_HEATERS\nPRINT_CLEANUP")
+            self.gcode.run_script_from_command(self.cancel_script)
         self.gcode.register_command("CANCEL_PRINT", cancel)
         self.gcode.register_command("TURN_OFF_HEATERS", self.heaters_off)
         self.gcode.register_command(
@@ -115,19 +123,28 @@ class CancelIntegrationTest(unittest.TestCase):
             "RESTORE_GCODE_STATE", lambda cmd: self.events.append("restore"))
 
     def request(self, eventtime):
-        self.pause._handle_cancel_request(None)
+        try:
+            self.pause._handle_cancel_request(None)
+        except CommandError as exc:
+            # WebHooks reports a command error rather than shutting down.
+            self.request_errors.append(str(exc))
         self.requests += 1
 
-    def run_case(self, mode):
+    def run_case(self, mode, reset_order=None):
         loop, sd, events = self.loop, self.sd, self.events
-        expected_requests = (2 if mode in ("double", "reset") else
-                             int(mode not in ("normal", "infile")))
+        expected_requests = (2 if mode in ("double", "reset", "custom") else
+                             int(mode not in ("normal", "infile", "seek")))
+        if reset_order is not None:
+            expected_requests += 1
         if mode == "infile":
             with open(self.path, "w") as f:
                 f.write("CANCEL_PRINT\nG1 X1\n")
-        elif mode == "resume":
+        elif mode in ("resume", "seek"):
             with open(self.path, "w") as f:
                 f.write("G1 X1\nG1 X1\n")
+        elif mode == "custom":
+            with open(self.path, "w") as f:
+                f.write("START_PRINT\nG1 X1\nG1 X2\n")
 
         def start(command):
             if mode in ("early", "warmup", "double", "chamber"):
@@ -148,13 +165,28 @@ class CancelIntegrationTest(unittest.TestCase):
             if mode == "resume" and events.count("print_move") == 1:
                 self.gcode.run_script_from_command("PAUSE")
                 loop.register_callback(resume, loop.monotonic() + .02)
+            if mode == "custom" and events.count("print_move") == 1:
+                # Cancel during an active print, not during warmup's own
+                # heater shutdown handler. The macro must cool the nozzle.
+                self.targets[1] = 200.
+                now = loop.monotonic()
+                if reset_order == "before":
+                    loop.register_callback(reset, now + .005)
+                loop.register_callback(self.request, now + .01)
+                if reset_order == "after":
+                    loop.register_callback(reset, now + .015)
+                loop.register_callback(self.request, now + .02)
+                loop.pause(now + .04)
 
         def resume(eventtime):
             self.pause._handle_resume_request(None)
             self.requests += 1
 
         def reset(eventtime):
-            self.gcode.run_script("SDCARD_RESET_FILE")
+            try:
+                self.gcode.run_script("SDCARD_RESET_FILE")
+            except CommandError as exc:
+                self.request_errors.append(str(exc))
             self.requests += 1
 
         self.gcode.register_command("G1", move)
@@ -189,14 +221,17 @@ class CancelIntegrationTest(unittest.TestCase):
                 self.gcode.run_script("M23 print.gcode")
                 loop.register_callback(reset, loop.monotonic() + .01)
                 loop.register_callback(reset, loop.monotonic() + .02)
+            elif mode == "seek":
+                self.gcode.run_script("M23 print.gcode\nM26 S6\nM24")
             else:
                 self.gcode.run_script("SDCARD_PRINT_FILE FILENAME=print.gcode")
 
         def finish(eventtime):
             if (sd.work_timer is None and not self.pause.cancel_request_pending
                     and self.requests == expected_requests
-                    and self.stats.state in ("complete", "cancelled",
-                                             "error", "standby")):
+                    and (self.request_errors
+                         or self.stats.state in ("complete", "cancelled",
+                                                 "error", "standby"))):
                 loop.end()
                 return loop.NEVER
             return eventtime + .01
@@ -211,6 +246,7 @@ class CancelIntegrationTest(unittest.TestCase):
             self.printer.send_event("klippy:disconnect")
             loop.finalize()
         self.assertEqual(self.requests, expected_requests, events)
+        self.assertEqual(self.request_errors, [], events)
         self.assertIsNone(self.printer.shutdown, events)
         self.assertIsNone(sd.work_timer)
         self.assertIsNone(sd.current_file, events)
@@ -325,6 +361,65 @@ class CancelIntegrationTest(unittest.TestCase):
             self.loop.run()
             self.assertTrue(self.pause.is_paused)
             self.assertEqual(self.events.count("save"), 1)
+        finally:
+            self.printer.send_event("klippy:disconnect")
+            self.loop.finalize()
+
+    def assert_custom_cancel(self, state, cancelled_count,
+                             reset_order=None):
+        self.run_case("custom", reset_order)
+        self.assertEqual(self.events.count("cancel_event"), 1)
+        self.assertEqual(self.events.count("cancelled"), cancelled_count)
+        self.assertEqual(self.events.count("heaters_off"), 1)
+        self.assertEqual(self.events.count("cleanup"), 1)
+        self.assertEqual(self.events.count("print_move"), 1)
+        self.assertEqual(self.targets, [0., 0.])
+        self.assertEqual(self.stats.state, state)
+        self.assertEqual((self.sd.file_position, self.sd.file_size), (0, 0))
+
+    def test_custom_cancel_reset_before_base(self):
+        self.cancel_script = "SDCARD_RESET_FILE\n" + self.cancel_script
+        self.assert_custom_cancel("standby", 0)
+        self.assertEqual(self.events.count("reset_event"), 2)
+
+    def test_custom_cancel_reset_after_base(self):
+        self.cancel_script = self.cancel_script.replace(
+            "CANCEL_PRINT_BASE", "CANCEL_PRINT_BASE\nSDCARD_RESET_FILE")
+        self.assert_custom_cancel("standby", 1)
+        self.assertEqual(self.events.count("reset_event"), 2)
+
+    def test_custom_cancel_seek_before_base(self):
+        self.cancel_script = "M26 S0\n" + self.cancel_script
+        self.assert_custom_cancel("cancelled", 1)
+
+    def test_custom_cancel_seek_after_base(self):
+        self.cancel_script = self.cancel_script.replace(
+            "CANCEL_PRINT_BASE", "CANCEL_PRINT_BASE\nM26 S0")
+        self.assert_custom_cancel("cancelled", 1)
+
+    def test_reset_queued_before_cancel(self):
+        self.assert_custom_cancel("standby", 0, reset_order="before")
+        self.assertEqual(self.events.count("reset_event"), 2)
+
+    def test_reset_queued_after_cancel(self):
+        self.assert_custom_cancel("standby", 1, reset_order="after")
+        self.assertEqual(self.events.count("reset_event"), 2)
+
+    def test_nonzero_seek_still_works(self):
+        self.run_case("seek")
+        self.assertEqual(self.events.count("print_move"), 1)
+        self.assertEqual(self.stats.state, "complete")
+
+    def test_selection_and_resume_still_refused_during_cancel(self):
+        self.pause.cancel_request_pending = True
+        try:
+            for command in ("M23 print.gcode", "M24",
+                            "SDCARD_PRINT_FILE FILENAME=print.gcode"):
+                with self.subTest(command=command):
+                    with self.assertRaisesRegex(
+                            CommandError, "Wait for print cancellation"):
+                        self.gcode.run_script(command)
+            self.assertIsNone(self.sd.current_file)
         finally:
             self.printer.send_event("klippy:disconnect")
             self.loop.finalize()
