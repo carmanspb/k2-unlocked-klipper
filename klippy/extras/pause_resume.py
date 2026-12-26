@@ -44,15 +44,20 @@ class PauseResume:
             # Interrupt waits and stop SD dispatch, but let the usual
             # serialized CANCEL_PRINT command own file/print cleanup.
             self.printer.send_event("pause_resume:cancel_requested")
-            with self.gcode.get_mutex():
-                if self.v_sd is not None:
-                    # Wait for any in-flight SD read to settle. The worker
-                    # releases its timer before error cleanup takes this
-                    # same mutex, so a storage error can own cleanup.
-                    self.v_sd.do_pause()
-                    if self.v_sd.file_error_pending:
+            while True:
+                with self.gcode.get_mutex():
+                    if self.v_sd is not None:
+                        # Let any in-flight read settle before file cleanup.
+                        self.v_sd.do_pause()
+                    if (self.v_sd is None
+                            or not self.v_sd.file_error_pending):
+                        self.gcode.run_script_from_command("CANCEL_PRINT")
                         return
-                self.gcode.run_script_from_command("CANCEL_PRINT")
+                # Storage error cleanup needs this same mutex. Let the
+                # worker publish the error, then execute the user's cancel.
+                reactor = self.printer.get_reactor()
+                while self.v_sd.file_error_pending:
+                    reactor.pause(reactor.monotonic() + .001)
         finally:
             self.cancel_request_pending = False
     def _run_pause_resume_request(self, script):
@@ -154,6 +159,7 @@ class PauseResume:
     cmd_RESUME_help = ("Resumes the print from a pause")
     def cmd_RESUME(self, gcmd):
         if self.v_sd is not None:
+            self.v_sd.require_no_cancel()
             self.v_sd.require_no_bed_inspection_retry()
         if not self.is_paused:
             gcmd.respond_info("Print is not paused, resume aborted")
@@ -170,6 +176,8 @@ class PauseResume:
             if self.printer.is_shutdown():
                 raise gcmd.error(
                     "The printer stopped before returning to the print")
+        if self.v_sd is not None:
+            self.v_sd.require_no_cancel()
         self.send_resume_command()
         self.is_paused = False
         self.printer.send_event("pause_resume:resumed")

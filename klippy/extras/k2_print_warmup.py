@@ -42,7 +42,11 @@ class PrintWarmup:
             desc="Wait for the active chamber target with the model timeout")
     def _cancel_requested(self):
         pause = self.printer.lookup_object("pause_resume", None)
-        return pause is not None and pause.cancel_request_pending
+        sd = self.printer.lookup_object("virtual_sdcard", None)
+        # Only interrupt the actual SD-driven print warmup. A user-defined
+        # CANCEL_PRINT macro may itself use these commands for cleanup.
+        return (pause is not None and pause.cancel_request_pending
+                and sd is not None and sd.is_dispatching_print_warmup())
 
     def _check_cancel(self):
         if self._cancel_requested():

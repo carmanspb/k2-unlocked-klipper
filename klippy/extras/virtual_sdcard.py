@@ -208,7 +208,18 @@ class VirtualSD:
         return (self.cmd_from_sd and bool(line)
                 and line[0].upper() == "START_PRINT")
 
+    def is_dispatching_print_warmup(self):
+        if self.is_dispatching_print_start():
+            return True
+        if not self.cmd_from_sd or self.dispatch_line is None:
+            return False
+        # Also allow slicers to issue the chamber wait independently.
+        line = self.dispatch_line.split(";", 1)[0].strip()
+        return bool(re.match(r"^(?:N\d+\s*)?M191(?=\s|S|$)",
+                             line, re.IGNORECASE))
+
     def retry_bed_inspection(self):
+        self.require_no_cancel()
         self.bed_inspection_retry_pending = False
         try:
             self.do_resume()
@@ -218,13 +229,15 @@ class VirtualSD:
         self.retrying_bed_inspection = True
 
     def do_resume(self):
-        self.require_no_cancel()
         self.require_no_bed_inspection_retry()
         if self.current_file is None:
             raise self.gcode.error("Select a file before resuming")
         if self.work_timer is not None:
             raise self.gcode.error("SD busy")
-        self.must_pause_work = False
+        # An admitted load/start command may have yielded during AIO.
+        # Finish handing over to the SD worker, but dispatch no G-code if
+        # cancellation arrived. The queued CANCEL_PRINT owns final cleanup.
+        self.must_pause_work = self._cancel_requested()
         self.work_timer = self.reactor.register_timer(
             self.work_handler, self.reactor.NOW)
     def do_cancel(self):
@@ -343,6 +356,7 @@ class VirtualSD:
         self.printer.send_event("virtual_sdcard:load_file")
     def cmd_M24(self, gcmd):
         # Start/resume SD print
+        self.require_no_cancel()
         self.do_resume()
     def cmd_M25(self, gcmd):
         # Pause SD print
