@@ -19,6 +19,10 @@ from dataclasses import dataclass
 
 from extras.serial_485 import build_485_body, check_485_frame_crc
 
+class BoxError(RuntimeError):
+    pass
+
+
 DEFAULT_TIMEOUT = 1.0
 POLL_TIMEOUT = 0.1
 RFID_FORCE_SLOT_TIMEOUT = 190.0

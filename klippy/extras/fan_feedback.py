@@ -265,11 +265,7 @@ class FanFeedback:
                         # rationale.
                         try:
                             if not self.pause_resume.pause_command_sent:
-                                reactor = self.printer.get_reactor()
-                                self.pause_resume.send_pause_command()
-                                reactor.register_async_callback(
-                                    lambda e: self.gcode.run_script("PAUSE")
-                                )
+                                self.pause_resume.request_fault_pause()
                         except Exception:
                             _klog(
                                 "pause request failed for %s",

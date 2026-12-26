@@ -1,6 +1,7 @@
 # Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -8,6 +9,8 @@ from unittest import mock
 
 import test_managed_homing  # Initializes the Klipper test path.
 from extras.box import Box
+from extras.pause_resume import PauseResume
+from gcode import CommandError
 from extras.box_change import (
     BoxChangeEngine, ChangeRequest, UserStep, FILAMENT_AREA)
 
@@ -85,15 +88,29 @@ class ExternalColorChangeTest(unittest.TestCase):
 
     def test_pause_completes_service_moves_before_showing_dialog(self):
         box = Box.__new__(Box)
-        box.pause_resume = SimpleNamespace(
-            is_paused=False, pause_command_sent=False,
-            send_pause_command=mock.Mock(),
-        )
-        box.gcode = mock.Mock()
+        pause = box.pause_resume = PauseResume.__new__(PauseResume)
+        pause.is_paused = pause.pause_command_sent = False
+        pause.cancel_request_pending = False
+        pause.send_pause_command = mock.Mock(side_effect=lambda:
+                                            setattr(pause,
+                                                    "pause_command_sent", True))
+        box.gcode = pause.gcode = mock.Mock(error=CommandError)
+        box.gcode.get_mutex.return_value = nullcontext()
         box.reactor = mock.Mock()
+        stats = SimpleNamespace(state="printing", print_start_time=1.)
+        pause.printer = mock.Mock()
+        pause.printer.lookup_object.return_value = stats
+        pause.printer.is_shutdown.return_value = False
+        pause.printer.get_reactor.return_value = box.reactor
+
+        def dispatch(_script):
+            pause.is_paused = True
+            stats.state = "paused"
+
+        box.gcode.run_script_from_command.side_effect = dispatch
         after_pause = mock.Mock()
         calls = mock.Mock()
-        calls.attach_mock(box.gcode.run_script, "run_script")
+        calls.attach_mock(box.gcode.run_script_from_command, "run_script")
         calls.attach_mock(after_pause, "after_pause")
         self.assertTrue(box.pause_print(
             release_extruder=True, after_pause=after_pause

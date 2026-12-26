@@ -28,6 +28,7 @@ class CFSLifecycleTests(unittest.TestCase):
             printer.reactor.register_async_callback)
         printer.objects['pause_resume'].is_paused = False
         printer.objects['pause_resume'].pause_command_sent = False
+        printer.objects['pause_resume'].cancel_request_pending = False
         printer.objects['extended_zone_transform'] = mock.Mock()
         parser = configparser.RawConfigParser()
         parser.read_dict({'box': {}, 'printer': {'kinematics': 'corexy'},
@@ -343,6 +344,42 @@ class CFSLifecycleTests(unittest.TestCase):
         self.assertNotIn(3, self.box.rfid_percent)
         driver.query_rfid_records.assert_not_called()
         driver.force_rfid_read.assert_not_called()
+
+    def test_old_percentage_cannot_be_applied_after_replacement(self):
+        b = self.box
+        driver = mock.Mock()
+        b.drivers = {1: driver}
+        b.rfid_presence[1] = 1
+        b.rfid_identified.add(0)
+        driver.query_rfid_records.return_value = SimpleNamespace(
+            status=0, records={"A": "X" * 40})
+
+        def replace_spool(*args, **kwargs):
+            b._rfid_removed(0)
+            return SimpleNamespace(status=0, values={"A": 41})
+
+        driver.query_rfid_remaining.side_effect = replace_spool
+        b._mirror_rfid_remaining(1, driver, 1)
+        self.assertNotIn(0, b.rfid_percent)
+
+    def test_stale_reclaim_does_not_reconnect_new_generation(self):
+        b = self.box
+        b.drivers_ready = True
+        b.drivers = {1: mock.Mock()}
+        b.box_ids = {1: bytes(range(1, 13))}
+        b.box_misses[1] = box.OFFLINE_POLLS
+        b.serial = mock.Mock()
+
+        def reclaim(*args, **kwargs):
+            b._connection_generation += 1
+            return 1, []
+
+        with mock.patch.object(b, "_homing", return_value=False), \
+                mock.patch.object(b.address_manager, "reclaim",
+                                  side_effect=reclaim), \
+                mock.patch.object(b, "_box_reconnected") as reconnect:
+            b._reconnect_lost_boxes(100.)
+        reconnect.assert_not_called()
 
     def test_replacement_starts_unknown_without_losing_runout_source(self):
         driver = mock.Mock()
