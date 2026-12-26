@@ -40,10 +40,17 @@ LIMITS = {'max_velocity': 800., 'max_accel': 20000.,
 
 class Rig:
     """The real Box and zone transform on a toolhead that records moves."""
-    def __init__(self, model, directory, max_accel=30000, max_velocity=800,
+    def __init__(self, model, directory, max_accel=None, max_velocity=800,
                  **options):
         zone, geometry = MODELS[model]
+        if max_accel is None:
+            max_accel = 30000 if model == 'K2 Plus' else 20000
+        self.config_limits = {
+            'max_accel': max_accel, 'max_velocity': max_velocity}
         self.printer = printer = EventPrinter()
+        printer.objects['configfile'] = SimpleNamespace(
+            get_status=lambda now: {
+                'settings': {'printer': self.config_limits}})
         printer.gcode.error = RuntimeError
         printer.gcode.ready_gcode_handlers = {}
         printer.gcode.gcode_handlers = {}
@@ -54,17 +61,20 @@ class Rig:
         self.position = [150., 150., 20., 0.]
         self.moves = []
         self.fail_after = None
-        kin = SimpleNamespace(
-            rails=[SimpleNamespace(position_min=0., position_max=350.),
-                   SimpleNamespace(position_min=0., position_max=355.)],
-            axes_min=(0., 0., 0.), axes_max=(350., 355., 350.),
-            limits=[(0., 350.), (0., 355.), (0., 350.)],
+        mins, maxes = ((-4., -6.2, -3.), (352.5, 400., 352.5)) \
+            if model == 'K2 Plus' else ((-4., -6.5, -3.), (302., 302., 302.5))
+        self.kin = kin = SimpleNamespace(
+            rails=[SimpleNamespace(position_min=mins[axis],
+                                   position_max=maxes[axis])
+                   for axis in (0, 1)],
+            axes_min=mins, axes_max=maxes,
+            limits=list(zip(mins, maxes)),
             get_status=lambda time: {'homed_axes': 'xyz'})
         toolhead = printer.objects['toolhead'] = mock.Mock(kin=kin)
         toolhead.Coord = tuple
         toolhead.get_position.side_effect = lambda: list(self.position)
         toolhead.get_status.side_effect = lambda now: dict(
-            self.limits, homed_axes='xyz', axis_maximum=[350.] * 3)
+            self.limits, homed_axes='xyz', axis_maximum=list(maxes))
         downstream = mock.Mock()
         downstream.get_position.side_effect = lambda: list(self.position)
         downstream.move.side_effect = self.move
@@ -75,7 +85,7 @@ class Rig:
             'speed_factor': 1., 'absolute_coordinates': True}
         for name in ('k2_homing_sequence', 'skew_correction'):
             printer.objects[name] = None
-        settings = dict(geometry, clean_velocity=9000, travel_velocity=18000)
+        settings = dict(geometry, clean_velocity=12000, travel_velocity=18000)
         settings.update(options)
         parser = configparser.RawConfigParser()
         parser.read_dict({
@@ -115,6 +125,9 @@ class Rig:
     def move(self, target, speed):
         if self.fail_after is not None and len(self.moves) >= self.fail_after:
             raise RuntimeError('motion failed')
+        for axis, (lower, upper) in enumerate(self.kin.limits):
+            if not lower <= target[axis] <= upper:
+                raise RuntimeError('move outside configured kinematic limits')
         self.moves.append(
             (self.position[:], list(target), speed, dict(self.limits)))
         self.position[:] = target
@@ -183,13 +196,27 @@ class NozzleShakeTests(unittest.TestCase):
                     shake.assert_not_called()
                 self.assertEqual(path, rig.clean(shake=False))
 
+    def test_enabled_setting_does_not_change_standalone_scrub_paths(self):
+        for model in MODELS:
+            for scrub_pad in (False, True):
+                for exit_chute in (False, True):
+                    with self.subTest(model=model, scrub=scrub_pad,
+                                      exit=exit_chute):
+                        rig = self.rig(model, clean_shake=True)
+                        path = rig.clean(scrub_pad=scrub_pad,
+                                         exit_chute=exit_chute)
+                        self.assertEqual(path, rig.clean(
+                            scrub_pad=scrub_pad, exit_chute=exit_chute,
+                            shake=False))
+                        self.assertEqual(len(self.shake_moves(rig)), 0)
+
     def test_one_shake_follows_the_first_pass_and_all_wipes_remain(self):
         for model in MODELS:
             for scrub_pad in (True, False):
                 with self.subTest(model=model, scrub_pad=scrub_pad):
                     rig = self.rig(model, clean_shake=True)
                     stock = rig.clean(scrub_pad=scrub_pad, shake=False)
-                    path = rig.clean(scrub_pad=scrub_pad)
+                    path = rig.clean(scrub_pad=scrub_pad, shake=True)
                     self.assertEqual(
                         path, stock[:2] + self.shake(rig) + stock[2:])
                     self.assertEqual(path[-6:], [
@@ -216,8 +243,9 @@ class NozzleShakeTests(unittest.TestCase):
         for model in MODELS:
             with self.subTest(model=model):
                 rig = self.rig(model, clean_shake=True)
-                path = rig.clean()
-                shake = {'max_velocity': 400., 'max_accel': 20000.,
+                path = rig.clean(shake=True)
+                shake = {'max_velocity': 400.,
+                         'max_accel': rig.config_limits['max_accel'],
                          'minimum_cruise_ratio': 0.,
                          'square_corner_velocity': 5.}
                 for index, (_start, _end, speed, limits) in enumerate(
@@ -225,31 +253,30 @@ class NozzleShakeTests(unittest.TestCase):
                     if 3 <= index < 13:
                         self.assertEqual((speed, limits), (400., shake))
                     else:
-                        self.assertEqual(speed, 150.)
+                        self.assertEqual(speed, 200.)
                         self.assertEqual(limits['max_accel'],
                                          box.CLEAN_LIMIT_ACCEL)
                 self.assertGreater(len(path), 13)
                 self.assertEqual(rig.limits, LIMITS)
 
-    def test_strength_is_capped_by_the_printer(self):
-        for printer_accel, asked, expected in (
-                (30000, None, 20000.), (12000, None, 12000.),
-                (12000, 50000, 12000.), (30000, 8000, 8000.)):
-            with self.subTest(printer=printer_accel, asked=asked):
-                options = {} if asked is None else {'clean_shake_accel': asked}
-                rig = self.rig(max_accel=printer_accel, max_velocity=300,
-                               clean_shake=True, **options)
-                rig.clean()
+    def test_uses_configured_acceleration_and_caps_velocity(self):
+        for printer_accel, velocity, expected_velocity in (
+                (30000, 800, 400.), (12000, 300, 300.),
+                (5000, 800, 400.), (45000, 900, 400.)):
+            with self.subTest(printer=printer_accel, velocity=velocity):
+                rig = self.rig(max_accel=printer_accel, max_velocity=velocity)
+                rig.clean(shake=True)
                 for _start, _end, speed, limits in rig.moves[3:13]:
-                    self.assertEqual(limits['max_accel'], expected)
+                    self.assertEqual(limits['max_accel'], printer_accel)
                     self.assertEqual((speed, limits['max_velocity']),
-                                     (300., 300.))
+                                     (expected_velocity, expected_velocity))
+                self.assertEqual(rig.limits, LIMITS)
 
     def test_added_time_is_short(self):
         for model in MODELS:
             for accel in (5000, 20000):
                 with self.subTest(model=model, accel=accel):
-                    rig = self.rig(model, clean_shake_accel=accel)
+                    rig = self.rig(model, max_accel=accel)
                     rig.clean(shake=False)
                     before = duration(rig.moves)
                     rig.clean(shake=True)
@@ -257,12 +284,12 @@ class NozzleShakeTests(unittest.TestCase):
 
     def test_failure_in_any_shake_move_restores_limits(self):
         rig = self.rig(clean_shake=True)
-        rig.clean()
+        rig.clean(shake=True)
         for index in range(3, 13):
             with self.subTest(move=index):
                 rig.fail_after = index
                 with self.assertRaisesRegex(RuntimeError, 'motion failed'):
-                    rig.clean()
+                    rig.clean(shake=True)
                 self.assertEqual(len(rig.moves), index)
                 self.assertEqual(rig.limits, LIMITS)
                 for name in ('_box_shake_limits', '_box_clean_limits'):
@@ -304,12 +331,40 @@ class NozzleShakeTests(unittest.TestCase):
             rig.box.flush_clean_snap(final_chunk=True)
             shake.assert_called_once()
 
+    def test_multiple_purge_batches_shake_only_once_at_final_chunk(self):
+        from extras.box_change import BoxChangeEngine
+
+        for enabled in (False, True):
+            for model in MODELS:
+                with self.subTest(enabled=enabled, model=model):
+                    rig = self.rig(model, clean_shake=enabled,
+                                   snap_fan_dwell_ms=0)
+                    rig.box.part_fan_override = mock.MagicMock()
+                    rig.position[:2] = [rig.box.wastebin_x,
+                                        rig.box.wastebin_y]
+                    engine = BoxChangeEngine.__new__(BoxChangeEngine)
+                    engine.printer = rig.printer
+                    engine.gcode = rig.printer.gcode
+                    engine.box = rig.box
+                    engine._check_abort = mock.Mock()
+                    engine._op_moving = engine.op_progress = mock.Mock()
+                    with mock.patch('extras.box_change.service_extrude'), \
+                            mock.patch.object(rig.box, '_shake_over_chute',
+                                              wraps=rig.box._shake_over_chute
+                                              ) as shake:
+                        engine._purge_moves(250., 300., None, 1,
+                                            final_batch=False)
+                        shake.assert_not_called()
+                        engine._purge_moves(250., 300., None, 1)
+                        self.assertEqual(shake.call_count, int(enabled))
+                    self.assertEqual(rig.limits, LIMITS)
+
     def test_purge_shakes_then_scrapes_then_exits_across_the_scraper(self):
         for model in MODELS:
             with self.subTest(model=model):
                 rig = self.rig(model, clean_shake=True, snap_fan_dwell_ms=0)
                 rig.box.part_fan_override = mock.MagicMock()
-                wiped = rig.clean()
+                wiped = rig.clean(shake=True)
                 rig.position[:2] = [rig.box.wastebin_x, rig.box.wastebin_y]
                 del rig.moves[:]
                 rig.box.flush_clean_snap(final_chunk=True)
@@ -334,6 +389,19 @@ class NozzleShakeTests(unittest.TestCase):
             rig.box.cmd_nozzle_clean(command)
             rig.box.nozzle_clean.assert_called_with(scrub_pad=True, **expected)
 
+    def test_explicit_shake_requires_homed_xyz(self):
+        rig = self.rig(clean_shake=True)
+        toolhead = rig.printer.objects['toolhead']
+        toolhead.get_status.side_effect = None
+        toolhead.get_status.return_value = {'homed_axes': 'xy'}
+        command = mock.Mock(error=RuntimeError)
+        command.get_int.side_effect = (
+            lambda key, default=None, **kw: 1 if key == 'SHAKE' else default)
+        with mock.patch.object(rig.box, '_prepare_nozzle_clean') as prep:
+            with self.assertRaisesRegex(RuntimeError, 'Home XYZ'):
+                rig.box.cmd_nozzle_clean(command)
+            prep.assert_not_called()
+
     def test_shake_edge_must_stay_on_the_chute_stroke(self):
         for model in MODELS:
             rig = self.rig(model)
@@ -350,7 +418,7 @@ class NozzleShakeTests(unittest.TestCase):
         rig = self.rig(clean_shake=True)
         rig.box.clean_brush_y = None
         stock = rig.clean(scrub_pad=False, shake=False)
-        path = rig.clean(scrub_pad=False)
+        path = rig.clean(scrub_pad=False, shake=True)
         start = stock.index((133., 378.), 1) + 1
         self.assertEqual(
             path, stock[:start] + self.shake(rig) + stock[start:])

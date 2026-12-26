@@ -159,7 +159,6 @@ CLEAN_SCRAPER_PASSES = 3
 CLEAN_SHAKE_ROUND_TRIPS = 5
 CLEAN_SHAKE_WIDTH = 7.0
 CLEAN_SHAKE_VELOCITY = 400.0
-CLEAN_SHAKE_ACCEL = 20000.0
 # Toolhead moves between the wastebin visits of a filament retry.
 DEFAULT_FILAMENT_RETRY_MOVES = "Y350, X300, Y50, X50"
 
@@ -687,16 +686,6 @@ class Box:
             "clean_shake_right_x",
             min(self.wastebin_x + CLEAN_SHAKE_WIDTH, self.clean_chute_right_x),
             above=self.wastebin_x, maxval=self.clean_chute_right_x,
-        )
-        # Never faster than the printer's own configured limits.
-        limits = config.getsection("printer")
-        self.clean_shake_accel = min(
-            config.getfloat("clean_shake_accel", CLEAN_SHAKE_ACCEL, above=0.0),
-            limits.getfloat("max_accel", CLEAN_LIMIT_ACCEL, above=0.0),
-        )
-        self.clean_shake_velocity = min(
-            CLEAN_SHAKE_VELOCITY,
-            limits.getfloat("max_velocity", CLEAN_SHAKE_VELOCITY, above=0.0),
         )
         self.service_park_lift = config.getfloat(
             "service_park_lift", 5., above=0.)
@@ -2467,10 +2456,13 @@ class Box:
         # from, as a probe's nozzle_scrubber_gcode must.
         come_back = gcmd.get_int("RETURN", 0, minval=0, maxval=1)
         scrub_pad = bool(gcmd.get_int("SCRUB", 1, minval=0, maxval=1))
-        # SHAKE overrides clean_shake for this clean only.
+        # Standalone cleaning never shakes unless explicitly requested.
         shake = gcmd.get_int("SHAKE", None, minval=0, maxval=1)
         options = {} if shake is None else {"shake": bool(shake)}
         toolhead = self.printer.lookup_object("toolhead")
+        if shake and toolhead.get_status(self.reactor.monotonic()).get(
+                "homed_axes") != "xyz":
+            raise gcmd.error("Home XYZ before shaking the nozzle")
         start = self._prepare_nozzle_clean(gcmd, come_back)
         self.nozzle_clean(scrub_pad=scrub_pad, **options)
         if come_back:
@@ -3797,9 +3789,7 @@ class Box:
         spots of the pad every clean."""
         return random.uniform(0.0, 2.0 * math.pi)
 
-    def nozzle_clean(self, scrub_pad=True, *, exit_chute=False, shake=None):
-        if shake is None:
-            shake = self.clean_shake
+    def nozzle_clean(self, scrub_pad=True, *, exit_chute=False, shake=False):
         toolhead = self.printer.lookup_object("toolhead")
         zone = self._zone()
         with self._clean_motion("_box_clean_limits"):
@@ -3870,17 +3860,24 @@ class Box:
         The raised limits end with the shake. The velocity limit also stops
         M220 from speeding it up. The caller wipes across the scraper
         afterwards."""
-        velocity = self.clean_shake_velocity
+        limits = self.printer.lookup_object("configfile").get_status(
+            self.reactor.monotonic())["settings"]["printer"]
+        velocity = min(CLEAN_SHAKE_VELOCITY, limits["max_velocity"])
+        # The legacy serpentine wipe uses the pad's left edge for its stroke.
+        right = min(self.clean_shake_right_x, self.clean_pad_left_x
+                    if self.clean_brush_y is None else self.clean_chute_right_x)
+        if right <= self.wastebin_x:
+            raise BoxError("No room to shake within the scraper stroke")
         # Start every shake from the purge position at the cleaning speed.
         zone.service_move(x=self.wastebin_x, velocity=self.clean_velocity)
         with saved_motion(self.printer, self.gcode, "_box_shake_limits"):
             set_service_motion(
-                self.gcode, velocity, self.clean_shake_accel, 0.0,
+                self.gcode, velocity, limits["max_accel"], 0.0,
                 CLEAN_LIMIT_SCV,
             )
             for _index in range(CLEAN_SHAKE_ROUND_TRIPS):
                 zone.service_move(
-                    x=self.clean_shake_right_x, velocity=velocity * 60.0)
+                    x=right, velocity=velocity * 60.0)
                 zone.service_move(x=self.wastebin_x, velocity=velocity * 60.0)
 
     def _wipe_chute_and_brush(self, zone, scrub_pad, shake=False):
@@ -3939,15 +3936,13 @@ class Box:
                     % (SNAP_RETRACT_MM, self.retract_velocity)
                 )
                 toolhead.wait_moves()
-                # Shaking after every chunk would add time without leaving
-                # the nozzle any cleaner at the end of the purge.
-                options = {} if final_chunk else {"shake": False}
+                # Automatic shaking belongs only to the final purge chunk.
                 self.nozzle_clean(
                     scrub_pad=final_chunk or (
                         scrub_intermediate and self.scrub_between_purge_chunks
                     ),
                     exit_chute=final_chunk,
-                    **options
+                    shake=final_chunk and self.clean_shake,
                 )
                 toolhead.wait_moves()
         finally:
