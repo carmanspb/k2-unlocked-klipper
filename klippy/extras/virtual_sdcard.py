@@ -217,8 +217,11 @@ class VirtualSD:
             self.do_pause()
             # A concurrent read failure may have closed the file.
             if self.current_file is not None:
-                self.current_file.close()
-                self.current_file = None
+                # Closing waits on the file thread and lets other commands
+                # run. Detach the file first, or the queued CANCEL_PRINT
+                # that interrupted a warmup closes the same file again.
+                stream, self.current_file = self.current_file, None
+                stream.close()
                 self.print_stats.note_cancel()
         self.file_position = self.file_size = 0
     # G-Code commands
@@ -232,8 +235,9 @@ class VirtualSD:
         if self.file_error_pending:
             raise self.gcode.error("Wait for print cleanup to finish")
         if self.current_file is not None:
-            self.current_file.close()
-            self.current_file = None
+            # Another command can run while the file closes.
+            stream, self.current_file = self.current_file, None
+            stream.close()
         self.file_position = self.file_size = 0
         self.print_stats.reset()
         self.printer.send_event("virtual_sdcard:reset_file")

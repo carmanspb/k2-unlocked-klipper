@@ -9,7 +9,7 @@ from unittest import mock
 
 import test_managed_homing  # Initializes the Klipper test path.
 from extras import virtual_sdcard
-from gcode import BedInspectionRetry, CommandError
+from gcode import BedInspectionRetry, CommandError, PrintCancelled
 
 
 class PrefetchTest(unittest.TestCase):
@@ -216,6 +216,52 @@ class BedInspectionRetryTest(unittest.TestCase):
                 self.assertIsNone(sd.current_file)
                 self.assertNotIn(mock.call("G1 X1"),
                                  sd.gcode.run_script.mock_calls)
+
+    def open_yielding_file(self, on_close):
+        # AIO file calls yield to the reactor, so another command can run
+        # while this thread still holds the BufferedReader lock.
+        class Raw(io.BytesIO):
+            pending = [on_close]
+
+            def close(self):
+                if self.pending:
+                    self.pending.pop()()
+                super().close()
+
+        return io.TextIOWrapper(io.BufferedReader(
+            Raw(b"START_PRINT\nG1 X1\n")), newline='')
+
+    def test_cancel_command_runs_while_warmup_cancel_closes_file(self):
+        from extras.pause_resume import PauseResume
+
+        sd = self.sd
+        pause = PauseResume.__new__(PauseResume)
+        pause.printer = mock.Mock()
+        pause.v_sd = sd
+        pause.sd_paused = False
+        states = []
+
+        def cancel_command():
+            pause.cmd_CANCEL_PRINT(mock.Mock())
+            states.append((sd.current_file, sd.file_position, sd.file_size))
+
+        stream = sd.current_file = self.open_yielding_file(cancel_command)
+        sd.gcode.run_script.side_effect = PrintCancelled("Warmup cancelled")
+        sd.work_handler(0.)
+        self.assertEqual(states, [(None, 0, 0)])
+        self.assertTrue(stream.closed)
+        self.assertIsNone(sd.work_timer)
+        sd.print_stats.note_cancel.assert_called_once()
+        sd.print_stats.note_error.assert_not_called()
+
+    def test_reset_can_run_while_reset_closes_file(self):
+        sd = self.sd
+        sd.printer = mock.Mock()
+        sd.work_timer = None
+        stream = sd.current_file = self.open_yielding_file(sd._reset_file)
+        sd._reset_file()
+        self.assertTrue(stream.closed)
+        self.assertIsNone(sd.current_file)
 
     def test_cancel_discards_the_pending_retry(self):
         sd = self.sd
