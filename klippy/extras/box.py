@@ -18,7 +18,7 @@ import os
 import random
 import threading
 import urllib.request
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
 from extras import box_protocol
@@ -89,7 +89,7 @@ PATH_CONFLICT_TITLE = "Filament in more than one hub lane"
 # A CFS reply the poll could not use, though the box answered.
 _DRAINING = object()
 STATE_TIMEOUT = 5.0
-# Reads in all when another read or operation keeps overtaking one.
+# Read attempts when a newer snapshot supersedes the sampled state.
 STATE_READ_ATTEMPTS = 3
 STATE_POLL = 0.1
 STATE_EVENT_DRAIN = 4
@@ -277,7 +277,7 @@ class StaleBoxRead(BoxError):
 
 
 class NewerBoxState(StaleBoxRead):
-    """Only another read or operation overtook this one; read again."""
+    """Only a newer snapshot superseded this read; read again."""
 
 
 @dataclass(frozen=True)
@@ -797,7 +797,6 @@ class Box:
         self.drivers_ready = False
         self.snapshot = BoxSnapshot(loaded_slot=None)
         self.operation_depth = 0
-        self._unit_reconnects = 0
         self.tracking_epoch = 0
         self.tracking_owner = None
         self.path_owner = None
@@ -4797,24 +4796,41 @@ class Box:
         lane the loaded slot is unknown: strict callers, the operations, then
         get a BoxError; the poll passes strict=False and carries on.
 
-        A read that another one overtakes starts again from the beginning,
-        with the poll held off. The poll passes retry=False: it runs again
-        soon anyway. A fault, a reconnect or a disconnect is never retried.
+        A superseded snapshot can be sampled again from the beginning,
+        but only while the original connection, fault and operation context
+        are unchanged. The poll passes retry=False and runs again soon.
         """
         attempts = STATE_READ_ATTEMPTS if retry else 1
-        fault_generation = self.fault_generation
-        reconnects = self._unit_reconnects
+        connection = self._connection_generation
+        fault = self.fault_generation
+        depth = self.operation_depth
+
+        def current():
+            return (self.drivers_ready
+                    and self._connection_generation == connection
+                    and self.fault_generation == fault
+                    and self.operation_depth == depth)
+
         for attempt in range(1, attempts + 1):
-            # Entering an operation also makes a poll already reading stale.
-            with self._operation() if attempt > 1 else nullcontext():
-                try:
-                    return self._read_live_state(include_topology, strict)
-                except NewerBoxState as exc:
-                    if (attempt == attempts
-                            or fault_generation != self.fault_generation
-                            or reconnects != self._unit_reconnects):
-                        raise
-                    _klog("%s (read %d of %d)", exc, attempt, attempts)
+            if attempt > 1 and not current():
+                raise StaleBoxRead("CFS state changed during read; try again")
+            try:
+                snap = self._read_live_state(include_topology, strict)
+            except NewerBoxState as exc:
+                if not current():
+                    # A newer snapshot alone is retryable; a real change
+                    # to the read's original context is not.
+                    raise StaleBoxRead(str(exc)) from exc
+                if attempt == attempts:
+                    raise
+                _klog("%s (read %d of %d)", exc, attempt, attempts)
+            else:
+                # A retry may itself observe and publish a real CFS fault.
+                # Keep that information, but do not let the command carry on.
+                if attempt > 1 and not current():
+                    raise StaleBoxRead(
+                        "CFS state changed during read; try again")
+                return snap
 
     def _read_live_state(self, include_topology, strict):
         generation = self._connection_generation
@@ -4828,11 +4844,11 @@ class Box:
             message = "CFS state changed during read; try again"
             if (generation != self._connection_generation
                     or not self.drivers_ready
+                    or self.operation_depth != depth
                     or (check_fault and self.fault_generation
                         != fault_generation)):
                 raise StaleBoxRead(message)
-            if (self.snapshot is not previous_snapshot
-                    or self.operation_depth != depth):
+            if self.snapshot is not previous_snapshot:
                 raise NewerBoxState(message)
 
         validate()
@@ -5287,7 +5303,8 @@ class Box:
             for address in self.drivers
             if address in self.box_ids and not self._box_online(address)
         }
-        if not lost or self.serial is None or self._homing():
+        if (not self.drivers_ready or self.operation_depth or not lost
+                or self.serial is None or self._homing()):
             return
         self.last_reconnect = eventtime
         generation = self._connection_generation
@@ -5298,7 +5315,8 @@ class Box:
             pause=lambda delay: reactor.pause(reactor.monotonic() + delay),
         )
         if (generation != self._connection_generation
-                or not self.drivers_ready or self.operation_depth):
+                or not self.drivers_ready
+                or (self.operation_depth and address is None)):
             return
         for error in errors:
             if error in self.reconnect_noted:
@@ -5308,12 +5326,21 @@ class Box:
             if error == ADDRESS_WEDGE_WARNING:
                 self._warn(error)
         if address is not None:
+            # Reclaim may have yielded to a new operation, but the unit
+            # already changed on the wire. Invalidate that operation too.
             self._box_reconnected(address)
 
     def _box_reconnected(self, address):
         """A power-cycled CFS answers again: forget what it had before."""
-        self._unit_reconnects += 1
+        if not self.drivers_ready or self.printer.is_shutdown():
+            return
+        # The unit was re-addressed after a restart; earlier replies and
+        # operations no longer belong to the same connection.
+        self._connection_generation += 1
+        self.fault_generation += 1
+        self.last_fatal_reason = "CFS unit %d reconnected" % address
         generation = self._connection_generation
+        self.snapshot = replace(self.snapshot, data_ready=False)
         self.box_misses[address] = 0
         self.offline_handled.discard(address)
         self.fault_episodes.pop(address, None)
@@ -5332,17 +5359,28 @@ class Box:
             self._forget_rfid_identity(slot)
             self._invalidate_spoolman(slot)
         self.rfid_presence.pop(address, None)
+        # Reuse the actual initialization readiness gate. A newly started
+        # read cannot report a verified path until the reset unit is ready.
+        self.drivers_ready = False
         try:
             self._initialize_box_rfid(address, self.drivers[address])
         except Exception as exc:
             self._warn(
                 "RFID initialization failed on box %d: %s" % (address, exc)
             )
-        if generation != self._connection_generation:
+        finally:
+            if (generation == self._connection_generation
+                    and not self.printer.is_shutdown()):
+                # A contained RFID error still permits later status reads,
+                # as before; the snapshot itself remains unverified.
+                self.drivers_ready = True
+        if (generation != self._connection_generation
+                or self.printer.is_shutdown()):
             return
         self.snapshot = replace(self.snapshot, slot_mask=self._presence_mask())
         self._refresh_rfid_remaining((address,))
-        self._info(self.gcode, "CFS unit %d reconnected." % address)
+        if generation == self._connection_generation:
+            self._info(self.gcode, "CFS unit %d reconnected." % address)
 
     def _observe_fault(self, address, reply):
         status = reply.status
