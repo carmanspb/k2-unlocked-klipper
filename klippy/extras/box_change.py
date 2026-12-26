@@ -2019,6 +2019,7 @@ class BoxChangeEngine:
                             clog_epoch,
                             fault_generation,
                             done=purged,
+                            final_batch=False,
                         )
                         remaining -= amount
                     # The end still has to pass the extruder gears.
@@ -2455,6 +2456,7 @@ class BoxChangeEngine:
         done=0.0,
         fan_after=0.0,
         scrub_intermediate=True,
+        final_batch=True,
     ):
         """Purge in chunks, releasing each blob and wiping the final chunk.
 
@@ -2474,7 +2476,7 @@ class BoxChangeEngine:
             self._check_abort(fault_generation, clog_epoch)
             self.box.flush_clean_snap(
                 fan_after=fan_after if index == chunks - 1 else 0.0,
-                final_chunk=index == chunks - 1,
+                final_chunk=final_batch and index == chunks - 1,
                 scrub_intermediate=scrub_intermediate,
             )
             done += distance / chunks

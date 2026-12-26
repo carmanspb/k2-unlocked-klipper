@@ -3772,7 +3772,7 @@ class Box:
         spots of the pad every clean."""
         return random.uniform(0.0, 2.0 * math.pi)
 
-    def nozzle_clean(self, scrub_pad=True):
+    def nozzle_clean(self, scrub_pad=True, *, exit_chute=False):
         toolhead = self.printer.lookup_object("toolhead")
         zone = self._zone()
         with self._clean_motion("_box_clean_limits"):
@@ -3780,6 +3780,15 @@ class Box:
             self.gcode.respond_info("Cleaning the nozzle.")
             if self.clean_brush_y is not None:
                 self._wipe_chute_and_brush(zone, scrub_pad)
+                if exit_chute:
+                    # Reverse the approach so the scraper releases the strand
+                    # before any forward travel toward the print.
+                    zone.service_move(
+                        x=self.wastebin_approach_x, velocity=self.clean_velocity
+                    )
+                    zone.service_move(
+                        y=self.wastebin_approach_y, velocity=self.clean_velocity
+                    )
                 toolhead.wait_moves()
                 return
             left = self.clean_pad_left_x
@@ -3879,7 +3888,8 @@ class Box:
                 self.nozzle_clean(
                     scrub_pad=final_chunk or (
                         scrub_intermediate and self.scrub_between_purge_chunks
-                    )
+                    ),
+                    exit_chute=final_chunk,
                 )
                 toolhead.wait_moves()
         finally:
