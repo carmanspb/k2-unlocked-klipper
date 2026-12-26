@@ -70,20 +70,38 @@ def read_metadata(path):
         # Ignore a partial line at the beginning of the read.
         footer = footer.partition(b"\n")[2]
     sampled = header + b"\n" + footer
-    field_pairs = re.findall(
+    # OrcaSlicer can emit a second Creality Print generator in machine start
+    # G-code. The first recognized generator owns the export.
+    generator = _SLICER.search(sampled)
+    slicer = generator.lastgroup if generator else None
+    field_pattern = re.compile(
         r"^;[ \t]*(filament used"
         r" \[mm\]|filament_colour|filament_type|filament_settings_id|"
         r"flush_volumes_matrix|flush_multiplier|nozzle_temperature|"
         r"nozzle_temperature_initial_layer|filament_max_volumetric_speed|"
         r"enable_prime_tower|purge_in_prime_tower|"
-        r"single_extruder_multi_material|wipe_tower_type|"
-        r"gcode_flavor|use_relative_e_distances|manual_filament_change|"
-        r"print_sequence|change_filament_gcode|before_layer_change_gcode|"
-        r"layer_change_gcode|timelapse_gcode|time_lapse_gcode|time_flush_gcode)"
-        r"[ \t]*=[ \t]*([^\r\n]*)",
-        sampled.decode("utf-8", errors="replace"),
-        re.M,
+        r"single_extruder_multi_material|wipe_tower_type)"
+        r"[ \t]*=[ \t]*([^\r\n]*)", re.M,
     )
+    field_pairs = field_pattern.findall(
+        sampled.decode("utf-8", errors="replace"))
+    # A complete config block after the executable section is the slicer's
+    # serialized configuration, rather than a comment in custom machine G-code.
+    # Prefer fields actually present in that block. Do not guess which values
+    # are authoritative across multiple or partial blocks; retain the sampled
+    # metadata checks for those cases and fields absent from a complete block.
+    config_pairs = []
+    executable_ends = list(re.finditer(
+        rb"^;[ \t]*EXECUTABLE_BLOCK_END[ \t]*\r?$", footer, re.M))
+    if slicer and executable_ends:
+        config_tail = footer[executable_ends[-1].end():]
+        markers = list(re.finditer(
+            rb"^;[ \t]*CONFIG_BLOCK_(START|END)[ \t]*\r?$",
+            config_tail, re.M))
+        if [marker.group(1) for marker in markers] == [b"START", b"END"]:
+            block = config_tail[markers[0].end():markers[1].start()]
+            config_pairs = field_pattern.findall(
+                block.decode("utf-8", errors="replace"))
     fields = dict(field_pairs)
 
     def parse_numbers(raw):
@@ -101,7 +119,14 @@ def read_metadata(path):
         return parse_numbers(fields.get(key, ""))
 
     def values_for(key):
-        return [value.strip() for name, value in field_pairs if name == key]
+        selected = [value.strip() for name, value in config_pairs if name == key]
+        return selected or [
+            value.strip() for name, value in field_pairs if name == key
+        ]
+
+    def selected_value(key):
+        values = values_for(key)
+        return values[-1] if values else ""
 
     def consistent_numbers(key):
         entries = [parse_numbers(value) for value in values_for(key)]
@@ -141,18 +166,9 @@ def read_metadata(path):
     volumes = consistent_numbers("flush_volumes_matrix") or []
     if not volumes and conflicting_values("flush_volumes_matrix"):
         warnings.append("Conflicting flush matrices; using fallback purge")
-    # OrcaSlicer can emit a second Creality Print header after its own.
-    # Only the first recognized generator determines the slicer's settings.
-    generator = _SLICER.search(sampled)
-    slicer = generator.lastgroup if generator else None
-    if slicer == "orca" and any(
-            match.lastgroup == "creality"
-            for match in _SLICER.finditer(sampled, generator.end())):
-        warnings.append("Creality generator header in Orca export; review "
-                        "the recommended machine start G-code")
     # Creality Print writes the raw matrix. OrcaSlicer writes scaled entries.
     multiplier = consistent_numbers("flush_multiplier")
-    if slicer == "creality" and "flush_multiplier" in fields:
+    if slicer == "creality" and values_for("flush_multiplier"):
         if multiplier is None or len(multiplier) != 1:
             volumes = []
             warnings.append("Invalid Creality Print flush multiplier; "
@@ -174,51 +190,10 @@ def read_metadata(path):
     if slicer == "orca":
         tower_keys += ("wipe_tower_type",)
     tower_conflict = any(conflicting_values(key) for key in tower_keys)
-    tower_requested = all(fields.get(key, "").strip() == "1"
-                          for key in tower_keys[:3])
-    tower_type = fields.get("wipe_tower_type", "").strip()
+    tower_requested = all(selected_value(key) == "1" for key in tower_keys[:3])
+    tower_type = selected_value("wipe_tower_type")
     if tower_conflict:
         warnings.append("Conflicting tower settings; keeping chute purge")
-    if slicer:
-        profile_warnings = (
-            ("gcode_flavor", lambda value: value.lower() != "klipper",
-             "G-code flavor is not Klipper"),
-            ("use_relative_e_distances", lambda value: value == "0",
-             "Relative E distances are disabled"),
-            ("single_extruder_multi_material",
-             lambda value: value == "0" and len(tools) > 1,
-             "Single Extruder Multi Material is disabled for a multi-tool job"),
-            ("manual_filament_change",
-             lambda value: value == "1" and len(tools) > 1,
-             "Manual Filament Change is enabled for a multi-tool job"),
-            ("print_sequence",
-             lambda value: value.lower().replace("_", " ") == "by object"
-             and len(tools) > 1,
-             "Print sequence is by object for a multi-tool job"),
-        )
-        for key, is_mismatch, warning in profile_warnings:
-            if key in fields and is_mismatch(fields[key].strip()):
-                warnings.append(warning + "; review the K2 Unlocked slicer guide")
-        for key in ("change_filament_gcode", "before_layer_change_gcode",
-                    "timelapse_gcode", "time_lapse_gcode", "time_flush_gcode"):
-            # Slicer configuration comments use escaped newlines.
-            # This is advisory only; macros or custom moves are not rewritten.
-            snippet = fields.get(key, "").strip().strip('"')
-            snippet = snippet.replace(r"\n", "\n")
-            if any(line.partition(";")[0].strip()
-                   for line in snippet.splitlines()):
-                warnings.append(key + " contains custom commands; review "
-                                "the K2 Unlocked slicer guide")
-        if ("layer_change_gcode" in fields
-                and not fields["layer_change_gcode"].strip().strip('"')
-                and not re.search(
-                    rb"^[ \t]*SET_PRINT_STATS_INFO[ \t]+[^;\r\n]*"
-                    rb"\bCURRENT_LAYER[ \t]*=", sampled, re.I | re.M)):
-            warnings.append("Layer reporting not detected; review "
-                            "the recommended layer change G-code")
-        if slicer == "orca" and tower_requested and tower_type != "type2":
-            warnings.append("Orca tower purge requires Type 2; "
-                            "keeping chute purge")
     return {
         "stock_cfs_commands": _STOCK_CFS.search(sampled) is not None,
         "purge_in_prime_tower": (
@@ -227,7 +202,7 @@ def read_metadata(path):
                 slicer == "orca" and tower_type == "type2"
             ))
         ),
-        "profile_warnings": warnings,
+        "metadata_warnings": warnings,
         "tools": tools,
         "matrix": matrix,
         "temp_print": numbers("nozzle_temperature"),

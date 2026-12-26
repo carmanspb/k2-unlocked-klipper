@@ -1065,8 +1065,8 @@ class BoxChangeEngine:
         if metadata["stock_cfs_commands"] and not self.box.has_stock_cfs_macro:
             raise gcmd.error(STOCK_CFS_ERROR)
 
-        for warning in metadata["profile_warnings"]:
-            self._info(gcmd, "Slicer profile: " + warning)
+        for warning in metadata["metadata_warnings"]:
+            self._info(gcmd, "Slicer metadata: " + warning)
 
         self.matrix = metadata["matrix"]
         self.purge_in_prime_tower = metadata["purge_in_prime_tower"]
