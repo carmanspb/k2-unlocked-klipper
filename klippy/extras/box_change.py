@@ -1083,9 +1083,16 @@ class BoxChangeEngine:
             raise gcmd.error("Wait for CFS discovery before starting the print")
         use_external = source == "EXTERNAL"
         if source == "AUTO" and self.mapping_filename is None:
-            use_external = not self.box.drivers or (
-                self.box.read_live_state().loaded_slot == self.box.external_slot
-            )
+            try:
+                use_external = not self.box.drivers or (
+                    self.box.read_live_state().loaded_slot
+                    == self.box.external_slot
+                )
+            except Exception as exc:
+                raise gcmd.error(
+                    "[CFS]: The print did not start because the loaded "
+                    "filament could not be checked: %s" % exc
+                )
         if source == "CFS" and not self.box.drivers:
             raise gcmd.error("No CFS was discovered for this print")
         if use_external:

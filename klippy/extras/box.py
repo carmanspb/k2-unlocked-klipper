@@ -55,6 +55,8 @@ SAFE_WIDGET_COMMANDS = frozenset((
     "_BOX_SET_UNLOAD_AFTER_PRINT",
     "_BOX_SET_RFID_INSERT_READING",
     "_BOX_SET_RFID_STARTUP_READING",
+    "_BOX_RFID_MAP_SET",
+    "_BOX_RFID_MAP_DELETE",
 ))
 
 DEFAULT_MATERIALS = {
@@ -2294,7 +2296,10 @@ class Box:
     def cmd_confirm_external(self, gcmd):
         if self.change_engine._is_print_active():
             raise gcmd.error("Confirm the external spool while idle")
-        live = self.read_live_state()
+        try:
+            live = self.read_live_state()
+        except Exception as exc:
+            raise gcmd.error("[CFS]: Unable to read CFS state: %s" % exc)
         if (live.loaded_slot != self.external_slot
                 or live.filament_detected is not True):
             raise gcmd.error("No external filament is loaded at the nozzle")
@@ -2390,9 +2395,15 @@ class Box:
         if self.finish_unload_job is None:
             return
         self.finish_unload_ready = True
-        self.reactor.register_callback(
-            lambda eventtime: self.gcode.run_script("CFS_FINISH_PRINT_UNLOAD")
-        )
+        self.reactor.register_callback(self._run_finish_unload)
+
+    def _run_finish_unload(self, eventtime):
+        try:
+            self.gcode.run_script("CFS_FINISH_PRINT_UNLOAD")
+        except self.gcode.error:
+            # The console has the reason and the command turned the heater
+            # off. An exception from a reactor callback shuts Klipper down.
+            _klog("unload after print failed", level=logging.exception)
 
     def _cancel_finish_unload(self, *args):
         self.finish_unload_job = None
