@@ -13,6 +13,53 @@ from test_managed_homing import EventPrinter
 
 
 class NozzleCleanCommandTests(unittest.TestCase):
+    def test_tail_stays_at_chute_until_last_feed(self):
+        from extras import box_change
+
+        engine = mock.Mock()
+        engine.box.tail_budget.return_value = 200.
+        engine.box.filament_detected.side_effect = [True, True, False]
+        engine.box.printhead_sensor_off = mock.MagicMock()
+        engine.box.part_fan_override = mock.MagicMock()
+        engine.purge_speed = 20.
+        engine._purge_moves = box_change.BoxChangeEngine._purge_moves.__get__(
+            engine)
+        with mock.patch.object(box_change, 'activity'), mock.patch.object(
+                box_change, 'service_extrude'):
+            box_change.BoxChangeEngine._eject_tail(engine, None, None, 1, 0)
+        calls = engine.box.flush_clean_snap.call_args_list
+        self.assertEqual([c.kwargs['final_chunk'] for c in calls],
+                         [False, False, True])
+
+    def test_only_final_purge_reverses_configured_approach(self):
+        from extras.box import Box
+
+        box = Box.__new__(Box)
+        box.printer = mock.Mock()
+        box.gcode = mock.Mock()
+        box.service_zone = mock.Mock()
+        box._clean_motion = mock.MagicMock()
+        box.part_fan_override = mock.MagicMock()
+        box.move_to_wastebin = mock.Mock()
+        box._wipe_chute_and_brush = mock.Mock()
+        box.clean_brush_y = 315.
+        box.wastebin_approach_x = 153.
+        box.wastebin_approach_y = 299.
+        box.clean_velocity = 12000.
+        box.snap_fan_speed = 1.
+        box.snap_fan_dwell_ms = 3000
+        box.intermediate_release_dwell_ms = None
+        box.retract_velocity = 3000.
+        box.scrub_between_purge_chunks = True
+
+        box.flush_clean_snap(final_chunk=False)
+        box.service_zone.service_move.assert_not_called()
+        box.flush_clean_snap(final_chunk=True)
+        self.assertEqual(box.service_zone.service_move.call_args_list, [
+            mock.call(x=153., velocity=12000.),
+            mock.call(y=299., velocity=12000.),
+        ])
+
     def test_scraper_only_pass_skips_pad(self):
         from extras.box import Box
 
