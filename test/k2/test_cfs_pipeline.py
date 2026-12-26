@@ -13,7 +13,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'klippy'))
 from extras import box, box_gcode, box_protocol as protocol
 from extras.serial_485 import build_485_frame
-from gcode import CommandError, Coord, GCodeCommand
+from gcode import CommandError, Coord, GCodeCommand, GCodeDispatch
 import test_cfs_lifecycle as lifecycle
 
 
@@ -112,6 +112,258 @@ class CFSPipelineTests(unittest.TestCase):
                 self.box.external_slot if controller.sensor else -1),
             filament_detected=controller.sensor, tracking=controller.tracking,
             status_code=controller.state_status)
+
+    def run_registered(self, name, **params):
+        gcode = self.printer.gcode
+        gcode.error = CommandError
+        handler, = [call.args[1] for call in gcode.register_command.mock_calls
+                    if call.args[:1] == (name,)]
+        handler(GCodeCommand(gcode, name, name, params, False))
+
+    def test_read_error_rejects_print_start_without_internal_error(self):
+        del self.box.read_live_state
+        self.controller.drop_state = True
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'print.gcode'
+            path.write_text('START_PRINT\nT0\n')
+            sd = self.printer.objects['virtual_sdcard']
+            sd.get_status = lambda now: {'file_path': str(path)}
+            for name in ('CFS_READ_PRINT_SETTINGS', 'PARSE_FLUSH_VOLUMES'):
+                with self.assertRaisesRegex(
+                        CommandError, 'filament could not be checked'):
+                    self.run_registered(name)
+        with self.assertRaisesRegex(
+                CommandError, 'Unable to read CFS state'):
+            self.run_registered('BOX_CONFIRM_EXTERNAL')
+        with mock.patch.object(self.box, 'read_live_state',
+                               side_effect=AssertionError('internal bug')):
+            with self.assertRaisesRegex(AssertionError, 'internal bug'):
+                self.run_registered('BOX_CONFIRM_EXTERNAL')
+
+    def test_dispatch_preserves_internal_error_shutdown(self):
+        printer = self.printer
+        commands = [(call.args[0], call.args[1], call.kwargs.get('desc'))
+                    for call in printer.gcode.register_command.mock_calls]
+        dispatch = GCodeDispatch(printer)
+        for name, handler, desc in commands:
+            dispatch.register_command(name, handler, desc=desc)
+        dispatch._handle_ready()
+        self.box.gcode = self.box.change_engine.gcode = dispatch
+        printer.gcode = printer.objects['gcode'] = dispatch
+        del self.box.read_live_state
+        self.controller.drop_state = True
+        with self.assertRaisesRegex(CommandError, 'Unable to read'):
+            dispatch.run_script('BOX_CONFIRM_EXTERNAL')
+        self.assertIsNone(printer.shutdown)
+        with mock.patch.object(self.box, 'read_live_state',
+                               side_effect=AssertionError('internal bug')):
+            with self.assertRaisesRegex(AssertionError, 'internal bug'):
+                dispatch.run_script('BOX_CONFIRM_EXTERNAL')
+        self.assertIn('Internal error', printer.shutdown)
+
+    def test_rfid_commands_validate_and_rollback_failed_persistence(self):
+        store = self.box.store
+        params = dict(CODE='TEST01', MATERIAL='PLA',
+                      BRAND='Brand', NAME='Name')
+        for change in ({'CODE': ' '}, {'MATERIAL': ' '}):
+            with self.assertRaises(CommandError):
+                self.run_registered(
+                    '_BOX_RFID_MAP_SET', **{**params, **change})
+        for code in ('', ' '):
+            with self.assertRaises(CommandError):
+                self.run_registered('_BOX_RFID_MAP_DELETE', CODE=code)
+        with mock.patch.object(store, 'save', side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(CommandError, 'disk full'):
+                self.run_registered('_BOX_RFID_MAP_SET', **params)
+            self.assertIsNone(store.rfid_mapping('TEST01'))
+            with self.assertRaisesRegex(CommandError, 'disk full'):
+                self.run_registered('_BOX_RFID_MAP_SET', **{
+                    **params, 'MATERIAL': 'NEWFAMILY', 'TARGET_TEMP': '220'})
+            self.assertNotIn('NEWFAMILY', store.materials)
+        self.run_registered('_BOX_RFID_MAP_SET', **params)
+        saved = store.rfid_mapping('TEST01')
+        with mock.patch.object(store, 'save', side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(CommandError, 'disk full'):
+                self.run_registered('_BOX_RFID_MAP_DELETE', CODE='TEST01')
+        self.assertEqual(store.rfid_mapping('TEST01'), saved)
+        self.run_registered('_BOX_RFID_MAP_DELETE', CODE='TEST01')
+        self.assertIsNone(store.rfid_mapping('TEST01'))
+
+    def test_older_live_read_does_not_overwrite_new_path(self):
+        del self.box.read_live_state
+        self.controller.path_present = self.controller.sensor = True
+        driver = self.box.drivers[1]
+        query = driver.query_buffer
+        observed = []
+
+        def interleave(*args, **kwargs):
+            if not observed:
+                observed.append(True)
+                self.controller.path_present = self.controller.sensor = False
+                with self.box._operation():
+                    latest = self.box.read_live_state(include_topology=False)
+                self.assertEqual(latest.loaded_slot, -1)
+                self.assertFalse(latest.filament_detected)
+            return query(*args, **kwargs)
+
+        with mock.patch.object(driver, 'query_buffer', interleave):
+            with self.assertRaisesRegex(box.BoxError, 'state changed'):
+                self.box.read_live_state(include_topology=False, strict=False)
+        self.assertEqual(self.box.snapshot.loaded_slot, -1)
+        self.assertFalse(self.box.snapshot.filament_detected)
+
+    def test_disconnected_read_keeps_unknown_snapshot(self):
+        del self.box.read_live_state
+        self.controller.path_present = self.controller.sensor = True
+        driver = self.box.drivers[1]
+        query = driver.query_buffer
+
+        def interleave(*args, **kwargs):
+            self.box._invalidate_transport()
+            return query(*args, **kwargs)
+
+        with mock.patch.object(driver, 'query_buffer', interleave):
+            with self.assertRaisesRegex(box.BoxError, 'state changed'):
+                self.box.read_live_state(include_topology=False)
+        self.assertFalse(self.box.snapshot.data_ready)
+        self.assertIsNone(self.box.snapshot.loaded_slot)
+
+    def test_superseded_enumeration_cannot_clear_new_connection(self):
+        b = self.box
+        ids = {1: bytes(range(1, 13))}
+        result = SimpleNamespace(errors=[], online=ids, known=ids)
+        entered = []
+
+        def initialize():
+            if not entered:
+                entered.append(True)
+                b._connection_generation += 1
+                b._enumerate(100., b._connection_generation)
+                self.assertTrue(b.drivers_ready)
+
+        with mock.patch.object(b.address_manager, 'enumerate',
+                               return_value=result), mock.patch.object(
+                    b, '_initialize_rfid', side_effect=initialize):
+            b._enumerate(100., b._connection_generation)
+        self.assertTrue(b.drivers_ready)
+
+    def _spoolman_callback(self):
+        spool = dict(id=42, filament=dict(
+            material='PETG', color_hex='ABCDEF', name='Example',
+            vendor=dict(name='Vendor')))
+        callbacks = self.printer.reactor.callbacks
+        outcomes = []
+        with mock.patch('extras.box.threading.Thread') as thread, mock.patch(
+                'extras.box._fetch_spoolman_spool', return_value=spool):
+            self.box._request_spoolman_profile(
+                0, 42, 'X' * 40,
+                {'reserve': '42', 'mat_id': 'TEST01'},
+                on_resolved=outcomes.append)
+            thread.call_args.kwargs['target']()
+        return callbacks.pop(), outcomes
+
+    def test_spoolman_persistence_failure_reports_without_escaping(self):
+        callback, outcomes = self._spoolman_callback()
+        with mock.patch.object(self.box.store, 'save',
+                               side_effect=OSError('disk full')):
+            callback(100.)
+        self.assertEqual(outcomes, ['failed'])
+        self.assertIsNone(self.box.profile(0)['spoolman_id'])
+
+    def test_spoolman_result_cannot_edit_slot_locked_after_request(self):
+        self.box.set_profile(0, dict(material='PLA', color='#111111'))
+        callback, outcomes = self._spoolman_callback()
+        stats = self.printer.objects['print_stats']
+        stats.state, stats.print_start_time = 'printing', 100.
+        engine = self.box.change_engine
+        engine.mapping_filename, engine.active_slot = 'print.gcode', 0
+        engine.tool_map = {0: 0}
+        self.assertTrue(self.box.slot_print_edit_blocker(0))
+        callback(101.)
+        self.assertEqual(outcomes, ['stale'])
+        self.assertEqual(self.box.profile(0)['material'], 'PLA')
+
+    def _schedule_test_finish_unload(self):
+        stats = self.printer.objects['print_stats']
+        stats.state, stats.filename = 'complete', 'finished.gcode'
+        self.box.finish_unload_job = (stats.filename, 100.)
+        self.box.store.set_setting('unload_after_print_enabled', True)
+        gcode = self.printer.gcode
+        gcode.error = CommandError
+        gcode.get_mutex.return_value = nullcontext()
+        calls, heater_commands = [], []
+        self.printer.reactor.register_callback = calls.append
+
+        def dispatch(script):
+            if script == 'CFS_FINISH_PRINT_UNLOAD':
+                self.box.cmd_cfs_finish_print_unload(
+                    GCodeCommand(gcode, script, script, {}, False))
+            else:
+                heater_commands.append(script)
+
+        gcode.run_script_from_command.side_effect = dispatch
+        self.box._schedule_finish_unload()
+        return calls.pop(), heater_commands
+
+    def test_failed_automatic_unload_cools_without_callback_error(self):
+        callback, heater_commands = self._schedule_test_finish_unload()
+        del self.box.read_live_state
+        self.controller.drop_state = True
+        with self.assertLogs(level='ERROR'):
+            callback(101.)
+        self.assertEqual(heater_commands, ['M104 S0'])
+        self.assertIsNone(self.box.finish_unload_job)
+        self.assertFalse(self.box.finish_unload_ready)
+
+    def test_finish_reset_cools_once_without_running_old_unload(self):
+        callback, heater_commands = self._schedule_test_finish_unload()
+        self.printer.send_event('print_stats:reset')
+        stats = self.printer.objects['print_stats']
+        stats.state, stats.filename = 'standby', ''
+        with mock.patch.object(self.box.change_engine, 'unload') as unload:
+            callback(101.)
+            unload.assert_not_called()
+        self.assertEqual(heater_commands, ['M104 S0'])
+
+    def test_old_unload_callback_cannot_claim_same_filename_next_job(self):
+        first, heater_commands = self._schedule_test_finish_unload()
+        self.printer.send_event('print_stats:reset')
+        self.assertEqual(heater_commands, ['M104 S0'])
+        stats = self.printer.objects['print_stats']
+        stats.state, stats.filename = 'complete', 'finished.gcode'
+        self.box.finish_unload_job = (stats.filename, 200.)
+        callbacks = []
+        self.printer.reactor.register_callback = callbacks.append
+        self.box._schedule_finish_unload()
+        second, = callbacks
+        with mock.patch.object(self.box.change_engine, 'unload') as unload:
+            first(201.)
+            unload.assert_not_called()
+            self.assertEqual(heater_commands, ['M104 S0'])
+            self.assertTrue(self.box.finish_unload_ready)
+            second(201.)
+            unload.assert_called_once()
+            second(201.)
+            unload.assert_called_once()
+        self.assertEqual(heater_commands, ['M104 S0', 'M104 S0'])
+
+    def test_cfs_async_pause_uses_shared_fault_pause_path(self):
+        pause = self.box.pause_resume
+        pause.request_fault_pause.return_value = True
+        self.assertTrue(self.box.pause_print(release_extruder=True))
+        pause.request_fault_pause.assert_called_once_with(
+            'PAUSE SKIP_RETRACT_WIPE=1\n'
+            'SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0', None)
+        pause.request_fault_pause.reset_mock()
+        pause.cancel_request_pending = True
+        self.assertFalse(self.box.pause_print(release_extruder=True))
+        pause.request_fault_pause.assert_not_called()
+
+    def test_new_job_cannot_start_while_cancel_is_pending(self):
+        self.box.pause_resume.cancel_request_pending = True
+        with self.assertRaisesRegex(
+                CommandError, 'Wait for print cancellation'):
+            self.run_registered('BOX_PRINT_START')
 
     def test_load_verifies_arrival_and_buffer_before_tracking(self):
         self.assertFalse(self.box.physical_load(0))
@@ -215,7 +467,7 @@ class CFSPipelineTests(unittest.TestCase):
         recovery = self.box.change_engine.resume_recovery
         self.assertEqual(recovery.target, 0)
         self.assertTrue(recovery.automatic)
-        self.box.pause_resume.send_pause_command.assert_called_once()
+        self.box.pause_resume.request_fault_pause.assert_called_once()
         command = mock.Mock()
         command.error = RuntimeError
         with self.assertRaises(RuntimeError):

@@ -2,7 +2,7 @@
 # Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import configparser
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import struct
 import sys
@@ -14,9 +14,11 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "klippy"))
 from configfile import ConfigWrapper
+from gcode import CommandError, GCodeDispatch
 import mcu
 from extras import motor_control as motor
 from extras import serial_485
+from extras.pause_resume import PauseResume
 
 
 class Completion:
@@ -265,6 +267,32 @@ def make_config(printer, **options):
         parser.set("stepper_" + axis, "step_pin", "P" + axis + "1")
         parser.set("stepper_" + axis, "dir_pin", "!P" + axis + "2")
     return ConfigWrapper(printer, parser, {}, "motor_control")
+
+
+def prepare_fault_pause(printer):
+    # Actual PauseResume with a simulated virtual SD and printer status.
+    stats = printer.objects["print_stats"] = mock.Mock()
+    stats.state = "printing"
+    stats.print_start_time = 100.
+    stats.filename = "job.gcode"
+    stats.get_status.side_effect = lambda now: {"state": stats.state}
+    printer.objects["webhooks"] = mock.Mock()
+    printer.send_event = mock.Mock()
+    pause = PauseResume(make_config(printer))
+    printer.objects["pause_resume"] = pause
+    pause.v_sd = mock.Mock()
+    pause.v_sd.is_active.side_effect = lambda: stats.state == "printing"
+    pause.v_sd.bed_inspection_retry_pending = False
+    pause.v_sd.file_error_pending = False
+    printer.gcode.get_mutex.return_value = nullcontext()
+
+    def run_script(script):
+        if script == "PAUSE":
+            pause.cmd_PAUSE(mock.Mock())
+
+    printer.gcode.run_script_from_command.side_effect = run_script
+    printer.gcode.run_script.side_effect = run_script
+    return pause, stats
 
 
 class ProtocolTests(unittest.TestCase):
@@ -676,6 +704,92 @@ class HostTests(unittest.TestCase):
                 self.control._handle_homing_move_begin(hmove)
         self.assertEqual(self.control._homing_move_depth, 0)
 
+    def test_cutter_service_rejects_busy_without_shutdown(self):
+        for reason in ("printing", "paused", "homing", "cleanup",
+                       "queued", "executing"):
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.start()
+                printer = self.printer
+                printer.get_start_args = lambda: {}
+                printer.send_event = mock.Mock()
+                stats = printer.objects["print_stats"] = mock.Mock()
+                stats.get_status.return_value = {
+                    "state": reason if reason in (
+                        "printing", "paused") else "standby"}
+                toolhead = printer.objects["toolhead"]
+                toolhead.reset_mock()
+                if reason == "homing":
+                    self.control.is_homing = True
+                elif reason == "cleanup":
+                    self.control._fault_cleanup_pending = True
+                elif reason == "queued":
+                    toolhead.check_busy.return_value = (0., 100., False)
+                elif reason == "executing":
+                    toolhead.check_busy.return_value = (101., 100., True)
+                self.control.cut_calibration = mock.Mock()
+                gcode = GCodeDispatch(printer)
+                gcode.register_command(
+                    "CALIBRATE_CUT_POS", self.control.cmd_CALIBRATE_CUT_POS)
+                gcode._handle_ready()
+                with self.assertRaisesRegex(CommandError, "did not start"):
+                    gcode.run_script("CALIBRATE_CUT_POS")
+                self.assertIsNone(printer.shutdown)
+                self.control.cut_calibration.run_gcode.assert_not_called()
+                toolhead.flush_step_generation.assert_not_called()
+
+    def test_cutter_service_unexpected_failure_still_shuts_down(self):
+        self.start()
+        printer = self.printer
+        printer.get_start_args = lambda: {}
+        printer.send_event = mock.Mock()
+        self.control.cut_calibration = mock.Mock()
+        toolhead = printer.objects["toolhead"]
+        toolhead.flush_step_generation.side_effect = ValueError("flush failed")
+        gcode = GCodeDispatch(printer)
+        gcode.register_command(
+            "CALIBRATE_CUT_POS", self.control.cmd_CALIBRATE_CUT_POS)
+        gcode._handle_ready()
+        with self.assertRaisesRegex(ValueError, "flush failed"):
+            gcode.run_script("CALIBRATE_CUT_POS")
+        self.assertIn("Internal error", printer.shutdown)
+        self.control.cut_calibration.run_gcode.assert_not_called()
+
+    def test_cutter_service_idle_still_calibrates(self):
+        self.start()
+        self.control.cut_calibration = mock.Mock()
+        command = mock.Mock(error=CommandError)
+        self.control.cmd_CALIBRATE_CUT_POS(command)
+        self.control.cut_calibration.run_gcode.assert_called_once_with(command)
+
+    def test_fault_cleanup_drains_requests_arriving_during_clear(self):
+        self.start()
+        control = self.control
+        reactor = self.printer.reactor
+        control._fault_cleanup_ready = mock.Mock(return_value=True)
+        control._invalidate_axes_homing = mock.Mock()
+        control.query_protection_status = mock.Mock(return_value={})
+        cleared = []
+
+        def clear(axes, data=5):
+            cleared.append(axes)
+            if len(cleared) == 1:
+                control._schedule_fault_cleanup(
+                    reactor.monotonic(), ("x", "y"), during_homing=True)
+            return {}
+
+        control.clear_fault_latches = clear
+        control._schedule_fault_cleanup(reactor.monotonic(), ("x",))
+        deadline = control._fault_cleanup_handler(reactor.monotonic())
+        self.assertNotEqual(deadline, reactor.NEVER)
+        self.assertTrue(control._fault_cleanup_pending)
+        self.assertEqual(control._fault_cleanup_axes, {"x", "y"})
+        self.assertTrue(control._fault_cleanup_homing_fault)
+        self.assertEqual(control._fault_cleanup_handler(deadline),
+                         reactor.NEVER)
+        self.assertEqual(cleared, [("x",), ("x", "y")])
+        self.assertFalse(control._fault_cleanup_pending)
+
     def test_unmanaged_homing_fault_stops_instead_of_waiting(self):
         self.start()
         self.assertTrue(self.control._request_homing_fault_abort({"axis": "x"}))
@@ -808,9 +922,51 @@ class HostTests(unittest.TestCase):
         self.printer.objects["stepper_enable"] = mock.Mock()
         self.printer.firmware.errors[0x85] = 1 << 8
         self.control._process_protection_poll()
-        pause.send_pause_command.assert_called_once()
+        pause.request_fault_pause.assert_called_once()
         self.assertIsNone(self.printer.shutdown)
         self.assertNotIn(0x85, self.printer.firmware.errors)
+
+    def test_motor_fault_pause_does_not_outlive_print(self):
+        for transition in ("same_print", "cancel", "replacement",
+                           "cancel_while_waiting", "pending_cancel"):
+            with self.subTest(transition=transition):
+                self.setUp()
+                self.start()
+                printer = self.printer
+                pause, stats = prepare_fault_pause(printer)
+                self.control.pause_resume = pause
+                printer.objects["stepper_enable"] = mock.Mock()
+                printer.firmware.errors[0x85] = 1 << 8
+                self.control._process_protection_poll()
+                pause.v_sd.do_pause.assert_called_once()
+                self.assertNotIn(0x85, printer.firmware.errors)
+                self.assertIsNone(printer.shutdown)
+                callback, = printer.reactor.callbacks
+                def cancel():
+                    stats.state = "cancelled"
+                    stats.print_start_time = None
+                    pause.cmd_CANCEL_PRINT(mock.Mock())
+
+                if transition == "cancel_while_waiting":
+                    @contextmanager
+                    def mutex():
+                        cancel()
+                        yield
+                    printer.gcode.get_mutex.return_value = mutex()
+                elif transition == "pending_cancel":
+                    pause.cancel_request_pending = True
+                elif transition != "same_print":
+                    cancel()
+                    if transition == "replacement":
+                        # New print, including another run of the same file.
+                        stats.state = "printing"
+                        stats.print_start_time = 200.
+                callback(0.)
+                self.assertEqual(pause.is_paused, transition == "same_print")
+                if transition != "pending_cancel":
+                    self.assertEqual(pause.pause_command_sent,
+                                     transition == "same_print")
+                self.assertIsNone(printer.shutdown)
 
     def test_factory_calibration_cannot_be_written_by_startup_config(self):
         param = self.printer.firmware.registry.get_by_id("x", 9)
@@ -924,6 +1080,34 @@ class HostTests(unittest.TestCase):
             self.control.cmd_MOTOR_RETRY_STARTUP(gcmd)
         self.assertTrue(self.control.is_ready)
         self.assertEqual(len(self.printer.firmware.requests), count)
+
+    def test_startup_retry_does_not_reset_inflight_step(self):
+        control = self.control
+        control._handle_serial485_ready()
+        control._startup_step_index = 1
+        command = mock.Mock(error=CommandError)
+
+        def during_step():
+            with self.assertRaisesRegex(CommandError, "already running"):
+                control.cmd_MOTOR_RETRY_STARTUP(command)
+            self.assertEqual(control._startup_step_index, 1)
+
+        control._startup_steps = lambda: (
+            ("serial", lambda: None), ("next_step", during_step))
+        control._startup_handler(self.printer.reactor.monotonic())
+        self.assertEqual(control._startup_step_index, 2)
+        command.respond_info.assert_not_called()
+
+    def test_startup_retry_rechecks_after_idle_guard_yields(self):
+        control = self.control
+        command = mock.Mock(error=CommandError)
+        control._require_service_idle = control._handle_serial485_ready
+        control._invalidate_axes_homing = mock.Mock()
+        with self.assertRaisesRegex(CommandError, "already running"):
+            control.cmd_MOTOR_RETRY_STARTUP(command)
+        self.assertTrue(control._startup_started)
+        self.assertEqual(control._startup_step_index, 0)
+        control._invalidate_axes_homing.assert_not_called()
 
     def test_startup_retry_invalidates_homing_before_strapping(self):
         self.start()

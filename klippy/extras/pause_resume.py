@@ -4,6 +4,9 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
+import logging
+
+
 class PauseResume:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -13,6 +16,7 @@ class PauseResume:
         self.is_paused = False
         self.sd_paused = False
         self.pause_command_sent = False
+        self.cancel_request_pending = False
         self.printer.register_event_handler("klippy:connect",
                                             self.handle_connect)
         self.gcode.register_command("PAUSE", self.cmd_PAUSE,
@@ -33,12 +37,39 @@ class PauseResume:
     def handle_connect(self):
         self.v_sd = self.printer.lookup_object('virtual_sdcard', None)
     def _handle_cancel_request(self, web_request):
-        self.printer.send_event("pause_resume:cancel_requested")
-        self.gcode.run_script("CANCEL_PRINT")
+        if self.cancel_request_pending:
+            return
+        self.cancel_request_pending = True
+        try:
+            # Interrupt waits and stop SD dispatch, but let the usual
+            # serialized CANCEL_PRINT command own file/print cleanup.
+            self.printer.send_event("pause_resume:cancel_requested")
+            with self.gcode.get_mutex():
+                if self.v_sd is not None:
+                    # Wait for any in-flight SD read to settle. The worker
+                    # releases its timer before error cleanup takes this
+                    # same mutex, so a storage error can own cleanup.
+                    self.v_sd.do_pause()
+                    if self.v_sd.file_error_pending:
+                        return
+                self.gcode.run_script_from_command("CANCEL_PRINT")
+        finally:
+            self.cancel_request_pending = False
+    def _run_pause_resume_request(self, script):
+        if self.cancel_request_pending:
+            return
+        stats = self.printer.lookup_object("print_stats", None)
+        started = stats.print_start_time if stats is not None else None
+        with self.gcode.get_mutex():
+            if (self.cancel_request_pending
+                    or (stats is not None
+                        and stats.print_start_time != started)):
+                return
+            self.gcode.run_script_from_command(script)
     def _handle_pause_request(self, web_request):
-        self.gcode.run_script("PAUSE")
+        self._run_pause_resume_request("PAUSE")
     def _handle_resume_request(self, web_request):
-        self.gcode.run_script("RESUME")
+        self._run_pause_resume_request("RESUME")
     def get_status(self, eventtime):
         return {
             'is_paused': self.is_paused
@@ -49,15 +80,61 @@ class PauseResume:
         # This sends the appropriate pause command from an event.  Note
         # the difference between pause_command_sent and is_paused, the
         # module isn't officially paused until the PAUSE gcode executes.
-        if not self.pause_command_sent:
+        if self.pause_command_sent or self.cancel_request_pending:
+            return
+        # Reserve the pause before do_pause() yields to another callback.
+        self.pause_command_sent = True
+        try:
             if self.is_sd_active():
-                # Printing from virtual sd, run pause command
                 self.sd_paused = True
                 self.v_sd.do_pause()
             else:
                 self.sd_paused = False
                 self.gcode.respond_info("action:paused")
-            self.pause_command_sent = True
+        except Exception:
+            self.pause_command_sent = False
+            self.sd_paused = False
+            raise
+    def request_fault_pause(self, script="PAUSE", after_pause=None):
+        # Sensor/CFS callbacks can run while a command holds the G-code
+        # mutex. Stop SD work immediately, then deliver the pause only
+        # if the same print is still active when the mutex becomes free.
+        stats = self.printer.lookup_object("print_stats", None)
+        if (stats is None or stats.print_start_time is None
+                or self.is_paused or self.pause_command_sent):
+            return False
+        started = stats.print_start_time
+
+        def same_print():
+            return (not self.cancel_request_pending
+                    and not self.printer.is_shutdown()
+                    and stats.print_start_time == started
+                    and stats.state in ("printing", "paused"))
+
+        if not same_print():
+            return False
+        self.send_pause_command()
+        if not same_print() or not self.pause_command_sent:
+            return False
+
+        def pause_when_ready(eventtime):
+            with self.gcode.get_mutex():
+                if not same_print() or not self.pause_command_sent:
+                    return
+                try:
+                    if not self.is_paused or script != "PAUSE":
+                        self.gcode.run_script_from_command(script)
+                    if (after_pause is not None and same_print()
+                            and self.is_paused):
+                        after_pause()
+                except self.gcode.error:
+                    # The SD worker is already gated. Do not turn an
+                    # ordinary command error in deferred work into an
+                    # unhandled reactor exception.
+                    logging.exception("Unable to complete deferred pause")
+
+        self.printer.get_reactor().register_async_callback(pause_when_ready)
+        return True
     cmd_PAUSE_help = ("Pauses the current print")
     def cmd_PAUSE(self, gcmd):
         if self.is_paused:
@@ -104,10 +181,12 @@ class PauseResume:
     def cmd_CANCEL_PRINT(self, gcmd):
         if (self.is_sd_active() or self.sd_paused
                 or (self.v_sd is not None
-                    and self.v_sd.bed_inspection_retry_pending)):
+                    and (self.v_sd.bed_inspection_retry_pending
+                         or self.v_sd.has_work_to_cancel()))):
             self.v_sd.do_cancel()
         else:
             gcmd.respond_info("action:cancel")
+        self.sd_paused = False
         self.cmd_CLEAR_PAUSE(gcmd)
         self.printer.send_event("pause_resume:cancelled")
 

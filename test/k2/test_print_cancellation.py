@@ -1,0 +1,341 @@
+# Real reactor and AIO regression tests; all printer hardware is simulated.
+# This file may be distributed under the terms of the GNU GPLv3 license.
+import configparser
+import io
+import os
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from test_managed_homing import EventPrinter
+from configfile import ConfigWrapper
+from extras import aio_executor, gcode_macro, k2_print_warmup
+from extras import pause_resume, print_stats, virtual_sdcard
+from gcode import CommandError, GCodeDispatch
+from reactor import SelectReactor
+
+
+class CancelIntegrationTest(unittest.TestCase):
+    def setUp(self):
+        self.printer = printer = EventPrinter()
+        printer.reactor = self.loop = SelectReactor()
+        printer.config_error = RuntimeError
+        printer.command_error = CommandError
+        printer.get_start_args = lambda: {}
+        printer.objects["gcode"] = self.gcode = GCodeDispatch(printer)
+        printer.objects["webhooks"] = mock.Mock()
+        printer.objects["gcode_move"] = mock.Mock()
+        printer.objects["gcode_move"].get_status.return_value = {
+            "position": SimpleNamespace(e=0.), "extrude_factor": 1.}
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "print.gcode")
+        with open(self.path, "w") as f:
+            f.write("START_PRINT\nG1 X1\n")
+        self.parser = configparser.RawConfigParser()
+        for section in ("gcode_macro", "aio_executor", "pause_resume",
+                        "print_stats", "virtual_sdcard", "k2_print_warmup"):
+            self.parser.add_section(section)
+        self.parser.set("virtual_sdcard", "path", self.tmp.name)
+        self.parser.set("virtual_sdcard", "on_error_gcode",
+                        "TURN_OFF_HEATERS\nPRINT_CLEANUP")
+        self.parser.set("k2_print_warmup", "soak_seconds", ".05")
+        self.events = []
+        self.targets = [0., 0.]
+        printer.objects["gcode_macro"] = gcode_macro.PrinterGCodeMacro(
+            self.config("gcode_macro"))
+        printer.objects["aio_executor"] = aio_executor.Dispatcher(
+            self.config("aio_executor"))
+        self.stats = printer.objects["print_stats"] = print_stats.PrintStats(
+            self.config("print_stats"))
+        self.pause = printer.objects["pause_resume"] = pause_resume.PauseResume(
+            self.config("pause_resume"))
+        self.sd = printer.objects["virtual_sdcard"] = virtual_sdcard.VirtualSD(
+            self.config("virtual_sdcard"))
+        self.warmup = k2_print_warmup.PrintWarmup(
+            self.config("k2_print_warmup"))
+        printer.send_event("klippy:connect")
+        self.setup_heaters()
+        self.setup_commands()
+        for state in ("cancelled", "complete", "error", "paused"):
+            event = ("print_stats:paused" if state == "paused"
+                     else "print_stats:" + state + "_printing")
+            printer.register_event_handler(
+                event, lambda state=state: self.events.append(state))
+        self.gcode.gcode_handlers = self.gcode.ready_gcode_handlers
+        self.gcode.is_printer_ready = True
+        self.requests = 0
+
+    def config(self, section):
+        return ConfigWrapper(self.printer, self.parser, {}, section)
+
+    def setup_heaters(self):
+        bed = mock.Mock(max_temp=120.)
+        bed.set_temp.side_effect = self.set_bed
+        bed.get_temp.side_effect = (
+            lambda now: (self.targets[0], self.targets[0]))
+        bed.check_busy.return_value = False
+        heaters = self.printer.objects["heaters"] = mock.Mock()
+        chamber = mock.Mock()
+        chamber.get_temp.return_value = (25., 50.)
+        heaters.lookup_heater.side_effect = {
+            "heater_bed": bed, "chamber_heater": chamber}.__getitem__
+        heaters.turn_off_all_heaters.side_effect = self.heaters_off
+        self.printer.objects["k2_print_warmup chamber_assist"] = (
+            SimpleNamespace(bed_temp=105., timeout=1.))
+
+    def set_bed(self, target):
+        self.targets[0] = target
+        self.events.append("bed_target")
+
+    def heaters_off(self, command=None):
+        self.targets[:] = [0., 0.]
+        self.events.append("heaters_off")
+
+    def setup_commands(self):
+        # Exercise the same nested dispatch as the Config CANCEL_PRINT
+        # macro, but with heater, cleanup and parking effects as probes.
+        base = self.gcode.register_command("CANCEL_PRINT", None)
+        self.gcode.register_command("CANCEL_PRINT_BASE", base)
+
+        def cancel(command):
+            self.events.append(("cancel_macro", self.stats.state))
+            self.gcode.run_script_from_command(
+                "CANCEL_PRINT_BASE\nTURN_OFF_HEATERS\nPRINT_CLEANUP")
+        self.gcode.register_command("CANCEL_PRINT", cancel)
+        self.gcode.register_command("TURN_OFF_HEATERS", self.heaters_off)
+        self.gcode.register_command(
+            "PRINT_CLEANUP", lambda cmd: self.events.append("cleanup"))
+        self.gcode.register_command("M141", lambda cmd: None)
+        self.gcode.register_command(
+            "SAVE_GCODE_STATE", lambda cmd: self.events.append("save"))
+        self.gcode.register_command(
+            "RESTORE_GCODE_STATE", lambda cmd: self.events.append("restore"))
+
+    def request(self, eventtime):
+        self.pause._handle_cancel_request(None)
+        self.requests += 1
+
+    def run_case(self, mode):
+        loop, sd, events = self.loop, self.sd, self.events
+        expected_requests = (2 if mode in ("double", "reset") else
+                             int(mode not in ("normal", "infile")))
+        if mode == "infile":
+            with open(self.path, "w") as f:
+                f.write("CANCEL_PRINT\nG1 X1\n")
+        elif mode == "resume":
+            with open(self.path, "w") as f:
+                f.write("G1 X1\nG1 X1\n")
+
+        def start(command):
+            if mode in ("early", "warmup", "double", "chamber"):
+                loop.register_callback(self.request, loop.monotonic() + .01)
+                if mode == "double":
+                    loop.register_callback(self.request, loop.monotonic() + .02)
+                if mode == "early":
+                    # A non-interruptible homing phase before warmup.
+                    loop.pause(loop.monotonic() + .04)
+            chamber = 50. if mode == "chamber" else 0.
+            self.warmup.warmup(command, 65., chamber, False)
+            events.append("warmup_done")
+
+        self.gcode.register_command("START_PRINT", start)
+
+        def move(command):
+            events.append("print_move")
+            if mode == "resume" and events.count("print_move") == 1:
+                self.gcode.run_script_from_command("PAUSE")
+                loop.register_callback(resume, loop.monotonic() + .02)
+
+        def resume(eventtime):
+            self.pause._handle_resume_request(None)
+            self.requests += 1
+
+        def reset(eventtime):
+            self.gcode.run_script("SDCARD_RESET_FILE")
+            self.requests += 1
+
+        self.gcode.register_command("G1", move)
+
+        # Delay the raw close on the AIO worker, allowing the reactor to
+        # deterministically schedule another callback with the buffers held.
+        test = self
+        class SlowRaw(io.FileIO):
+            def readinto(self, buffer):
+                if mode == "read_error":
+                    loop.register_async_callback(test.request)
+                    time.sleep(.04)
+                    raise OSError("injected file read failure")
+                return super().readinto(buffer)
+
+            def close(self):
+                if not self.closed:
+                    events.append("stream_close")
+                    if mode == "eof":
+                        loop.register_async_callback(test.request)
+                    time.sleep(.06)
+                super().close()
+
+        native_open = io.open
+        def open_file(path, *args, **kwargs):
+            if path == self.path:
+                return SlowRaw(path, *args)
+            return native_open(path, *args, **kwargs)
+
+        def begin(eventtime):
+            if mode == "reset":
+                self.gcode.run_script("M23 print.gcode")
+                loop.register_callback(reset, loop.monotonic() + .01)
+                loop.register_callback(reset, loop.monotonic() + .02)
+            else:
+                self.gcode.run_script("SDCARD_PRINT_FILE FILENAME=print.gcode")
+
+        def finish(eventtime):
+            if (sd.work_timer is None and not self.pause.cancel_request_pending
+                    and self.requests == expected_requests
+                    and self.stats.state in ("complete", "cancelled",
+                                             "error", "standby")):
+                loop.end()
+                return loop.NEVER
+            return eventtime + .01
+
+        loop.register_callback(begin)
+        loop.register_timer(finish, loop.monotonic() + .02)
+        loop.register_callback(lambda now: loop.end(), loop.monotonic() + 3.)
+        try:
+            with mock.patch.object(io, "open", side_effect=open_file):
+                loop.run()
+        finally:
+            self.printer.send_event("klippy:disconnect")
+            loop.finalize()
+        self.assertEqual(self.requests, expected_requests, events)
+        self.assertIsNone(self.printer.shutdown, events)
+        self.assertIsNone(sd.work_timer)
+        self.assertIsNone(sd.current_file, events)
+        self.assertFalse(self.pause.cancel_request_pending)
+        self.assertEqual(events.count("stream_close"), 1)
+
+    def assert_cancelled(self, mode):
+        self.run_case(mode)
+        self.assertEqual(self.stats.state, "cancelled")
+        self.assertEqual(self.events.count("cancelled"), 1)
+        self.assertEqual(self.events.count("cleanup"), 1)
+        self.assertEqual(self.events.count(("cancel_macro", "printing")), 1)
+        self.assertNotIn("complete", self.events)
+        self.assertNotIn("paused", self.events)
+        self.assertEqual(self.targets, [0., 0.])
+        self.assertEqual((self.sd.file_position, self.sd.file_size), (0, 0))
+
+    def test_cancel_while_warmup_yields(self):
+        self.assert_cancelled("warmup")
+        self.assertNotIn("print_move", self.events)
+        self.assertNotIn("warmup_done", self.events)
+
+    def test_cancel_during_chamber_assist(self):
+        self.assert_cancelled("chamber")
+        self.assertNotIn("warmup_done", self.events)
+        self.assertNotIn("print_move", self.events)
+
+    def test_cancel_before_warmup(self):
+        self.assert_cancelled("early")
+        self.assertNotIn("bed_target", self.events)
+        self.assertNotIn("print_move", self.events)
+
+    def test_concurrent_cancel_is_coalesced(self):
+        self.assert_cancelled("double")
+        self.assertNotIn("print_move", self.events)
+
+    def test_cancel_during_eof_close(self):
+        self.assert_cancelled("eof")
+        self.assertIn("print_move", self.events)
+
+    def test_cancel_inside_file_stops_dispatch_and_keeps_position_zero(self):
+        self.assert_cancelled("infile")
+        self.assertNotIn("print_move", self.events)
+
+    def test_reset_while_close_yields_is_serialized(self):
+        self.run_case("reset")
+        self.assertEqual(self.stats.state, "standby")
+        self.assertEqual((self.sd.file_position, self.sd.file_size), (0, 0))
+
+    def test_read_failure_during_cancel_owns_cleanup(self):
+        with self.assertLogs(level="ERROR"):
+            self.run_case("read_error")
+        self.assertEqual(self.stats.state, "error")
+        self.assertEqual(self.events.count("cleanup"), 1)
+        self.assertEqual(self.events.count("error"), 1)
+        self.assertNotIn("cancelled", self.events)
+        self.assertNotIn("print_move", self.events)
+        self.assertEqual(self.targets, [0., 0.])
+
+    def test_pause_and_resume_still_dispatch_both_moves(self):
+        self.run_case("resume")
+        self.assertEqual(self.stats.state, "complete")
+        self.assertEqual(self.events.count("print_move"), 2)
+        self.assertEqual(self.events.count("save"), 1)
+        self.assertEqual(self.events.count("restore"), 1)
+        self.assertEqual(self.events.count("paused"), 1)
+        self.assertFalse(self.pause.is_paused)
+
+    def test_pause_resume_requests_during_cancel_are_not_queued(self):
+        self.pause.cancel_request_pending = True
+        try:
+            with mock.patch.object(self.gcode, "get_mutex") as mutex:
+                self.pause._handle_pause_request(None)
+                self.pause._handle_resume_request(None)
+            mutex.assert_not_called()
+        finally:
+            self.printer.send_event("klippy:disconnect")
+            self.loop.finalize()
+
+    def test_queued_pause_resume_do_not_affect_replacement_print(self):
+        loop = self.loop
+        self.stats.print_start_time = 10.
+        self.stats.state = "printing"
+
+        def hold_mutex(eventtime):
+            with self.gcode.get_mutex():
+                loop.register_callback(
+                    lambda now: self.pause._handle_pause_request(None))
+                loop.register_callback(
+                    lambda now: self.pause._handle_resume_request(None))
+                loop.pause(loop.monotonic() + .05)
+                # The queued API requests now belong to a different print.
+                self.stats.print_start_time = 20.
+
+        loop.register_callback(hold_mutex)
+        loop.register_callback(lambda now: loop.end(), loop.monotonic() + .2)
+        try:
+            with mock.patch.object(
+                    self.gcode, "run_script_from_command") as run_script:
+                loop.run()
+            run_script.assert_not_called()
+        finally:
+            self.printer.send_event("klippy:disconnect")
+            loop.finalize()
+
+    def test_manual_idle_pause_still_runs(self):
+        self.loop.register_callback(
+            lambda now: self.pause._handle_pause_request(None))
+        self.loop.register_callback(
+            lambda now: self.loop.end(), self.loop.monotonic() + .05)
+        try:
+            self.loop.run()
+            self.assertTrue(self.pause.is_paused)
+            self.assertEqual(self.events.count("save"), 1)
+        finally:
+            self.printer.send_event("klippy:disconnect")
+            self.loop.finalize()
+
+    def test_normal_completion(self):
+        self.run_case("normal")
+        self.assertEqual(self.stats.state, "complete")
+        self.assertIn("print_move", self.events)
+        self.assertEqual(self.events.count("complete"), 1)
+        self.assertNotIn("cleanup", self.events)
+
+
+if __name__ == "__main__":
+    unittest.main()

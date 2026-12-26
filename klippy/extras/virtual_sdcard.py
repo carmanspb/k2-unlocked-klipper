@@ -102,6 +102,8 @@ class VirtualSD:
                                             self._handle_analyze_shutdown)
         self.printer.register_event_handler("gcode:debuginput_exit",
                                             self._handle_debuginput_exit)
+        self.printer.register_event_handler("pause_resume:cancel_requested",
+                                            self._request_cancel)
     def _handle_analyze_shutdown(self, msg, details):
         if self.work_timer is None:
             return
@@ -177,6 +179,20 @@ class VirtualSD:
             return 0.
     def is_active(self):
         return self.work_timer is not None
+    def _request_cancel(self):
+        # Unlike do_pause(), this event must not wait for a START_PRINT
+        # command that still holds the G-code mutex.
+        self.must_pause_work = True
+        self._stop_prefetch()
+    def _cancel_requested(self):
+        pause = self.printer.lookup_object("pause_resume", None)
+        return pause is not None and pause.cancel_request_pending
+    def has_work_to_cancel(self):
+        return (self._cancel_requested() and not self.file_error_pending
+                and self.print_stats.state in ("printing", "paused"))
+    def require_no_cancel(self):
+        if self._cancel_requested():
+            raise self.gcode.error("Wait for print cancellation to finish")
     def do_pause(self):
         if self.work_timer is not None:
             self.must_pause_work = True
@@ -202,6 +218,7 @@ class VirtualSD:
         self.retrying_bed_inspection = True
 
     def do_resume(self):
+        self.require_no_cancel()
         self.require_no_bed_inspection_retry()
         if self.current_file is None:
             raise self.gcode.error("Select a file before resuming")
@@ -213,13 +230,15 @@ class VirtualSD:
     def do_cancel(self):
         self.bed_inspection_retry_pending = False
         self.retrying_bed_inspection = False
+        self.do_pause()
+        if self.file_error_pending:
+            return
+        # This runs only from the serialized cancellation command. EOF
+        # or a concurrent read failure might have closed the file already.
         if self.current_file is not None:
-            self.do_pause()
-            # A concurrent read failure may have closed the file.
-            if self.current_file is not None:
-                self.current_file.close()
-                self.current_file = None
-                self.print_stats.note_cancel()
+            self.current_file.close()
+            self.current_file = None
+        self.print_stats.note_cancel()
         self.file_position = self.file_size = 0
     # G-Code commands
     def cmd_error(self, gcmd):
@@ -240,6 +259,7 @@ class VirtualSD:
     cmd_SDCARD_RESET_FILE_help = "Clears a loaded SD File. Stops the print "\
         "if necessary"
     def cmd_SDCARD_RESET_FILE(self, gcmd):
+        self.require_no_cancel()
         if self.cmd_from_sd:
             raise gcmd.error(
                 "SDCARD_RESET_FILE cannot be run from the sdcard")
@@ -247,6 +267,7 @@ class VirtualSD:
     cmd_SDCARD_PRINT_FILE_help = "Loads a SD file and starts the print.  May "\
         "include files in subdirectories."
     def cmd_SDCARD_PRINT_FILE(self, gcmd):
+        self.require_no_cancel()
         if self.work_timer is not None:
             raise gcmd.error("SD busy")
         calibrate = self.requested_calibration(gcmd)
@@ -278,6 +299,7 @@ class VirtualSD:
         # Initialize SD card
         gcmd.respond_raw("SD card ok")
     def cmd_M23(self, gcmd):
+        self.require_no_cancel()
         # Select SD file
         if self.work_timer is not None:
             raise gcmd.error("SD busy")
@@ -326,6 +348,7 @@ class VirtualSD:
         # Pause SD print
         self.do_pause()
     def cmd_M26(self, gcmd):
+        self.require_no_cancel()
         # Set SD position
         self.require_no_bed_inspection_retry()
         if self.work_timer is not None:
@@ -460,6 +483,8 @@ class VirtualSD:
                     data = self.current_file.read(8192)
                 except Exception:
                     return self._file_error()
+                if self.must_pause_work:
+                    break
                 if not data:
                     if partial_input:
                         # Dispatch an unterminated last line through the same
@@ -495,12 +520,10 @@ class VirtualSD:
                 self._observe_dispatch_line(line)
                 self.gcode.run_script(line)
             except PrintCancelled:
-                # The queued CANCEL_PRINT macro owns parking and cleanup.
-                # End this job now so the worker cannot publish pause/error.
-                self.do_cancel()
-                self.work_timer = None
-                self.cmd_from_sd = False
-                return self.reactor.NEVER
+                # Leave the file and print state to the queued CANCEL_PRINT
+                # command. Do not close the stream outside the G-code mutex.
+                self.must_pause_work = True
+                break
             except BedInspectionRetry:
                 # Preserve the position before START_PRINT. The confirmation
                 # command retries it from the beginning, with inspection on.
@@ -518,6 +541,9 @@ class VirtualSD:
                 self.dispatch_line = None
                 self.retrying_bed_inspection = False
             self.cmd_from_sd = False
+            # A CANCEL_PRINT dispatched from the file may have closed it.
+            if self.current_file is None:
+                break
             self.file_position = self.next_file_position
             # Do we need to skip around?
             if self.next_file_position != next_file_position:
@@ -532,9 +558,13 @@ class VirtualSD:
         self.cmd_from_sd = False
         if error_message is not None:
             self.print_stats.note_error(error_message)
+        elif self._cancel_requested():
+            # The serialized cancellation command publishes the terminal
+            # state, even if a pending EOF close finished first.
+            pass
         elif self.current_file is not None:
             self.print_stats.note_pause()
-        else:
+        elif not self.must_pause_work:
             self.print_stats.note_complete()
         return self.reactor.NEVER
 
