@@ -63,9 +63,9 @@ that operation must use `RETURN=0`.
 `clean_shake: True` in `[box]` adds an optional side-to-side shake over the
 chute after the final purge chunk only. It is off by default. After the
 first scraper pass the nozzle swings five times between
-`wastebin_pos_x` and `clean_shake_right_x` to drop a loose strand into the
-chute before the remaining wipes. The shake stays within the existing
-scraper stroke, with a default width of 7 mm. It uses the printer's
+the purge position and a point 7 mm to its right to drop a loose strand
+into the chute before the remaining wipes. The stroke is shortened when
+needed to stay within the existing scraper geometry. It uses the printer's
 configured `max_accel` and a velocity capped at the lower of 400 mm/s and
 the configured `max_velocity`. Normal cleaning motion limits return
 immediately after the shake. Intermediate purge chunks, homing, probing,

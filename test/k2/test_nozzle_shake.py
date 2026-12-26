@@ -175,10 +175,10 @@ class NozzleShakeTests(unittest.TestCase):
     def rig(self, model='K2 Plus', **options):
         return Rig(model, self.directory, **options)
 
-    def shake(self, rig):
+    def shake(self, rig, width=7.):
         row = rig.box.wastebin_y
         return [(rig.box.wastebin_x, row)] + [
-            (rig.box.clean_shake_right_x, row),
+            (rig.box.wastebin_x + width, row),
             (rig.box.wastebin_x, row)] * 5
 
     @staticmethod
@@ -402,17 +402,35 @@ class NozzleShakeTests(unittest.TestCase):
                 rig.box.cmd_nozzle_clean(command)
             prep.assert_not_called()
 
-    def test_shake_edge_must_stay_on_the_chute_stroke(self):
+    def test_shake_width_is_clamped_to_a_narrow_scraper_stroke(self):
         for model in MODELS:
-            rig = self.rig(model)
-            for edge in (rig.box.wastebin_x, rig.box.wastebin_x - 1.,
-                         rig.box.clean_chute_right_x + .1):
-                with self.subTest(model=model, edge=edge):
-                    with self.assertRaises(Exception):
-                        self.rig(model, clean_shake_right_x=edge)
-        self.assertEqual(
-            self.rig(clean_chute_left_x=133, clean_chute_right_x=137)
-            .box.clean_shake_right_x, 137.)
+            base = self.rig(model)
+            left = base.box.wastebin_x
+            for width in (0.5, 4., 7., 12.):
+                with self.subTest(model=model, width=width):
+                    rig = self.rig(model, clean_chute_left_x=left,
+                                   clean_chute_right_x=left + width)
+                    rig.clean(shake=True, scrub_pad=False)
+                    moves = self.shake_moves(rig)
+                    self.assertEqual(len(moves), 10)
+                    right = left + min(7., width)
+                    self.assertEqual([end[0] for _, end, _, _ in moves],
+                                     [right, left] * 5)
+
+    def test_legacy_shake_is_clamped_to_the_pad_edge(self):
+        rig = self.rig(clean_pad_left_x=137., clean_chute_right_x=150.)
+        rig.box.clean_brush_y = None
+        rig.clean(shake=True, scrub_pad=False)
+        moves = self.shake_moves(rig)
+        self.assertEqual([end[0] for _, end, _, _ in moves], [137., 133.] * 5)
+
+    def test_shake_refuses_a_degenerate_legacy_stroke(self):
+        rig = self.rig(clean_pad_left_x=133., clean_chute_right_x=150.)
+        rig.box.clean_brush_y = None
+        with self.assertRaisesRegex(box.BoxError, "No room to shake"):
+            rig.clean(shake=True, scrub_pad=False)
+        self.assertFalse(self.shake_moves(rig))
+        self.assertEqual(rig.limits, LIMITS)
 
     def test_serpentine_profile_shakes_after_its_first_stroke(self):
         rig = self.rig(clean_shake=True)

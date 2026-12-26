@@ -679,14 +679,7 @@ class Box:
             "clean_chute_left_x", self.wastebin_x,
             minval=self.wastebin_x, below=self.clean_chute_right_x,
         )
-        # The optional shake swings along the wastebin row, from the purge
-        # position to this X. It may not leave the scraper's own stroke.
         self.clean_shake = config.getboolean("clean_shake", False)
-        self.clean_shake_right_x = config.getfloat(
-            "clean_shake_right_x",
-            min(self.wastebin_x + CLEAN_SHAKE_WIDTH, self.clean_chute_right_x),
-            above=self.wastebin_x, maxval=self.clean_chute_right_x,
-        )
         self.service_park_lift = config.getfloat(
             "service_park_lift", 5., above=0.)
         self.service_park_z_speed = config.getfloat(
@@ -3864,8 +3857,10 @@ class Box:
             self.reactor.monotonic())["settings"]["printer"]
         velocity = min(CLEAN_SHAKE_VELOCITY, limits["max_velocity"])
         # The legacy serpentine wipe uses the pad's left edge for its stroke.
-        right = min(self.clean_shake_right_x, self.clean_pad_left_x
-                    if self.clean_brush_y is None else self.clean_chute_right_x)
+        right = min(self.wastebin_x + CLEAN_SHAKE_WIDTH,
+                    self.clean_chute_right_x)
+        if self.clean_brush_y is None:
+            right = min(right, self.clean_pad_left_x)
         if right <= self.wastebin_x:
             raise BoxError("No room to shake within the scraper stroke")
         # Start every shake from the purge position at the cleaning speed.
