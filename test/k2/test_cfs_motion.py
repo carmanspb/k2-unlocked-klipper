@@ -43,6 +43,7 @@ class NozzleCleanCommandTests(unittest.TestCase):
         box.move_to_wastebin = mock.Mock()
         box._wipe_chute_and_brush = mock.Mock()
         box.clean_brush_y = 315.
+        box.clean_shake = False
         box.wastebin_approach_x = 153.
         box.wastebin_approach_y = 299.
         box.clean_velocity = 12000.
