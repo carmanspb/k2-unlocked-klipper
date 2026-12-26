@@ -18,7 +18,7 @@ import os
 import random
 import threading
 import urllib.request
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 
 from extras import box_protocol
@@ -89,6 +89,8 @@ PATH_CONFLICT_TITLE = "Filament in more than one hub lane"
 # A CFS reply the poll could not use, though the box answered.
 _DRAINING = object()
 STATE_TIMEOUT = 5.0
+# Reads in all when another read or operation keeps overtaking one.
+STATE_READ_ATTEMPTS = 3
 STATE_POLL = 0.1
 STATE_EVENT_DRAIN = 4
 LOAD_TIMEOUT = 45.0
@@ -272,6 +274,10 @@ def _join_and(items):
 
 class StaleBoxRead(BoxError):
     pass
+
+
+class NewerBoxState(StaleBoxRead):
+    """Only another read or operation overtook this one; read again."""
 
 
 @dataclass(frozen=True)
@@ -791,6 +797,7 @@ class Box:
         self.drivers_ready = False
         self.snapshot = BoxSnapshot(loaded_slot=None)
         self.operation_depth = 0
+        self._unit_reconnects = 0
         self.tracking_epoch = 0
         self.tracking_owner = None
         self.path_owner = None
@@ -4783,13 +4790,33 @@ class Box:
     def _address_slot(global_slot):
         return global_slot // SLOTS_PER_BOX + 1, global_slot % SLOTS_PER_BOX
 
-    def read_live_state(self, include_topology=True, strict=True):
+    def read_live_state(self, include_topology=True, strict=True, retry=True):
         """Read one coherent safety snapshot; callers never mix cache epochs.
 
         The snapshot is always published. With filament at more than one hub
         lane the loaded slot is unknown: strict callers, the operations, then
         get a BoxError; the poll passes strict=False and carries on.
+
+        A read that another one overtakes starts again from the beginning,
+        with the poll held off. The poll passes retry=False: it runs again
+        soon anyway. A fault, a reconnect or a disconnect is never retried.
         """
+        attempts = STATE_READ_ATTEMPTS if retry else 1
+        fault_generation = self.fault_generation
+        reconnects = self._unit_reconnects
+        for attempt in range(1, attempts + 1):
+            # Entering an operation also makes a poll already reading stale.
+            with self._operation() if attempt > 1 else nullcontext():
+                try:
+                    return self._read_live_state(include_topology, strict)
+                except NewerBoxState as exc:
+                    if (attempt == attempts
+                            or fault_generation != self.fault_generation
+                            or reconnects != self._unit_reconnects):
+                        raise
+                    _klog("%s (read %d of %d)", exc, attempt, attempts)
+
+    def _read_live_state(self, include_topology, strict):
         generation = self._connection_generation
         fault_generation = self.fault_generation
         previous_snapshot = self.snapshot
@@ -4798,13 +4825,15 @@ class Box:
         def validate(check_fault=True):
             # RS-485 waits yield to the reactor. A newer state read, an
             # operation, or a disconnect can invalidate the sampled path.
+            message = "CFS state changed during read; try again"
             if (generation != self._connection_generation
                     or not self.drivers_ready
-                    or self.snapshot is not previous_snapshot
-                    or self.operation_depth != depth
                     or (check_fault and self.fault_generation
                         != fault_generation)):
-                raise StaleBoxRead("CFS state changed during read; try again")
+                raise StaleBoxRead(message)
+            if (self.snapshot is not previous_snapshot
+                    or self.operation_depth != depth):
+                raise NewerBoxState(message)
 
         validate()
         detected, sensor_error = self.get_filament_sensor_state()
@@ -5090,7 +5119,7 @@ class Box:
         )
         try:
             snap = self.read_live_state(
-                include_topology=include_topology, strict=False
+                include_topology=include_topology, strict=False, retry=False
             )
         except StaleBoxRead:
             self.next_idle_snapshot = 0.0
@@ -5283,6 +5312,7 @@ class Box:
 
     def _box_reconnected(self, address):
         """A power-cycled CFS answers again: forget what it had before."""
+        self._unit_reconnects += 1
         generation = self._connection_generation
         self.box_misses[address] = 0
         self.offline_handled.discard(address)
