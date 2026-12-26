@@ -542,6 +542,50 @@ class CFSPipelineTests(unittest.TestCase):
             with self.assertRaisesRegex(CommandError, 'stock Creality M8200'):
                 engine.parse_flush_volumes(command)
 
+    def run_registered(self, name, **params):
+        # Any exception other than CommandError would shut Klipper down.
+        gcode = self.printer.gcode
+        gcode.error = CommandError
+        handler, = [call.args[1] for call in gcode.register_command.mock_calls
+                    if call.args[:1] == (name,)]
+        handler(GCodeCommand(gcode, name, name, params, False))
+
+    def test_unreadable_cfs_state_is_a_command_error(self):
+        self.box.read_live_state = mock.Mock(side_effect=box.BoxError(
+            'Unable to verify fresh CFS state for box 1'))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'print.gcode'
+            path.write_text('START_PRINT\nT0\n')
+            sd = self.printer.objects['virtual_sdcard']
+            sd.get_status = lambda now: {'file_path': str(path)}
+            with self.assertRaisesRegex(
+                    CommandError, 'print did not start .* CFS state for box 1'):
+                self.run_registered('CFS_READ_PRINT_SETTINGS')
+        with self.assertRaisesRegex(CommandError, 'Unable to read CFS state'):
+            self.run_registered('BOX_CONFIRM_EXTERNAL')
+
+    def test_failed_unload_after_print_does_not_escape_the_reactor(self):
+        gcode = self.printer.gcode
+        gcode.error = CommandError
+        gcode.run_script.side_effect = CommandError('Unload failed')
+        self.box.finish_unload_job = 'print.gcode'
+        callbacks = []
+        self.printer.reactor.register_callback = callbacks.append
+        self.box._schedule_finish_unload()
+        callback, = callbacks
+        with self.assertLogs(level='ERROR') as log:
+            callback(0.)
+        gcode.run_script.assert_called_once_with('CFS_FINISH_PRINT_UNLOAD')
+        self.assertIn('unload after print failed', log.output[0])
+
+    def test_unusable_rfid_mapping_is_a_command_error(self):
+        params = dict(CODE='01001', MATERIAL='PLA', BRAND='Brand', NAME='Name')
+        for change in ({'CODE': ' '}, {'MATERIAL': ' '}):
+            with self.subTest(change=change):
+                with self.assertRaisesRegex(CommandError, 'RFID'):
+                    self.run_registered(
+                        '_BOX_RFID_MAP_SET', **{**params, **change})
+
     def test_slicer_flush_multiplier_is_applied_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'slicer.gcode'
