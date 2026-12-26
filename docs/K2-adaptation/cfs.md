@@ -60,6 +60,21 @@ height before restoring the original Z. During managed homing, cleaning with
 unknown Z is allowed only after bottom preparation has confirmed the switches;
 that operation must use `RETURN=0`.
 
+`clean_shake: True` in `[box]` adds an optional side-to-side shake over the
+chute after the final purge chunk only. It is off by default. After the
+first scraper pass the nozzle swings five times between
+the purge position and a point 7 mm to its right to drop a loose strand
+into the chute before the remaining wipes. The stroke is shortened when
+needed to stay within the existing scraper geometry. It uses the printer's
+configured `max_accel` and a velocity capped at the lower of 400 mm/s and
+the configured `max_velocity`. Normal cleaning motion limits return
+immediately after the shake. Intermediate purge chunks, homing, probing,
+standalone cleaning, and end-of-print cleaning are unchanged. With XYZ
+homed, `NOZZLE_CLEAN SHAKE=1` enables the extra shake for that one clean
+for comparison; `SHAKE=0` or omitting the argument leaves a regular
+standalone clean. The existing scraper passes and final purge chute exit
+remain unchanged.
+
 ## Persistence and readiness
 
 `state_path` defaults to `filament_box.json` beside the active printer
