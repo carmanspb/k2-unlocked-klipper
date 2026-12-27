@@ -234,6 +234,7 @@ class VirtualSD:
             raise self.gcode.error("Select a file before resuming")
         if self.work_timer is not None:
             raise self.gcode.error("SD busy")
+        self.printer.send_event("virtual_sdcard:before_start")
         # An admitted load/start command may have yielded during AIO.
         # Finish handing over to the SD worker, but dispatch no G-code if
         # cancellation arrived. The queued CANCEL_PRINT owns final cleanup.
@@ -283,6 +284,7 @@ class VirtualSD:
         self.require_no_cancel()
         if self.work_timer is not None:
             raise gcmd.error("SD busy")
+        self.printer.send_event("virtual_sdcard:before_start")
         calibrate = self.requested_calibration(gcmd)
         self._reset_file()
         filename = gcmd.get("FILENAME")

@@ -794,6 +794,10 @@ class Box:
         self.drivers = {}
         self.box_ids = {}  # address -> UniID of each box online at enumeration
         self.address_errors = ()
+        self._discovering = set()
+        self._startup_pending = False
+        self._startup_error = None
+        self._stable_since = None
         self.drivers_ready = False
         self.snapshot = BoxSnapshot(loaded_slot=None)
         self.operation_depth = 0
@@ -920,6 +924,9 @@ class Box:
             self.printer.register_event_handler(
                 event, self._reset_runout_defer
             )
+        self.printer.register_event_handler(
+            "virtual_sdcard:before_start", self.require_cfs_ready
+        )
         # After reset_print_recovery, which clears the previous job's map.
         self.printer.register_event_handler(
             "virtual_sdcard:load_file", self._apply_next_print_map
@@ -1134,8 +1141,12 @@ class Box:
         client = box_protocol.AutoAddressClient(self.serial)
         reactor = self.reactor
         self.address_manager.set_known_addresses(self.store.known_addresses)
+        # Show verified addresses as they arrive. Never expose a replacement
+        # identity before checking a retained print's topology.
+        self._discovering = set()
         result = self.address_manager.enumerate(
             client,
+            on_verified=None if preserve_topology else self._discovering.add,
             pause=lambda delay: reactor.pause(reactor.monotonic() + delay),
         )
         if (generation != self._connection_generation
@@ -1171,11 +1182,17 @@ class Box:
             )
             for address in sorted(self.box_ids)
         }
+        self._discovering.clear()
+        for address in result.online:
+            self.box_misses.pop(address, None)
         self.drivers_ready = False
+        self.box_last.clear()
+        self.rfid_presence.clear()
         self._initialize_rfid()
         if (generation != self._connection_generation
                 or self.printer.is_shutdown()):
             return
+        self._begin_startup()
         self.drivers_ready = True
         self._register_t_commands()
         self.printer.send_event("box:ready")
@@ -1408,6 +1425,8 @@ class Box:
         self.drivers_ready = False
         self.snapshot = BoxSnapshot(loaded_slot=None)
         self.box_replies = {}
+        self._discovering = set()
+        self._startup_error = None
         self.box_last.clear()
         self.box_misses = {address: OFFLINE_POLLS for address in self.drivers}
         self.snapped = None
@@ -1452,6 +1471,7 @@ class Box:
             self._log_contained("status", exc, repeat=False)
             if self.last_status is not None:
                 return dict(self.last_status, data_ready=False,
+                            **self._unavailable_status(),
                             slots=[dict(slot, rfid_reading=False)
                                    for slot in self.last_status["slots"]],
                             print_locked_slots=None)
@@ -1489,12 +1509,19 @@ class Box:
         inventory["same_material"] = list(materials.values())
         return inventory
 
+    def _unavailable_status(self):
+        if not self.drivers_ready:
+            return self._startup_status()
+        return dict(cfs_ready=False, startup_phase="error",
+                    startup_error="Unable to read CFS status")
+
     def _empty_status(self):
         """Every field clients read unconditionally, nothing to show.
 
         Fluidd reads slots and load_path even when data_ready is false.
         """
         return {
+            **self._unavailable_status(),
             "api_version": API_VERSION,
             "api_revision": API_REVISION,
             "print_mapping_version": 1,
@@ -1549,6 +1576,7 @@ class Box:
         physical = self._slot_statuses(snap)
         slots = physical + [self._external_status(snap)]
         return {
+            **self._startup_status(),
             "api_version": API_VERSION,
             "api_revision": API_REVISION,
             # Legacy, frozen at 1: print mapping follows
@@ -1587,12 +1615,9 @@ class Box:
 
     def _boxes_status(self):
         """Per-CFS readings from the last poll, keyed by RS-485 address."""
-        if (self.box_replies is None
-                and not (self.rfid_forced or self.rfid_busy)):
-            return []
         boxes = []
-        for address in sorted(self.drivers):
-            online = self._box_online(address)
+        for address in sorted(self._discovering or self.drivers):
+            online = address in self._discovering or self._box_online(address)
             reply = self.box_last.get(address) if online else None
             status_code = reply.status if reply else None
             state_code = reply.box_state if reply else None
@@ -2159,9 +2184,92 @@ class Box:
                 % ", ".join("T%d" % tool for tool in sorted(used))
             )
 
-    def _check_print_targets(self, error, mapping):
+    def _begin_startup(self):
+        self._startup_pending = bool(self.drivers)
+        self._unsettled_since = None
+        self._stable_since = None
+        self._startup_error = None
+        if self.address_errors:
+            self._startup_error = (
+                "CFS discovery failed: %s. Check connections and restart "
+                "Klipper." % self.address_errors[0]
+            )
+
+    def _startup_observation(self, snap):
+        """Return a stable path signature, or a reason to keep polling."""
+        signature = []
+        for address in sorted(self.drivers):
+            reply = self.box_replies.get(address)
+            if not self._box_online(address):
+                return None, "CFS unit %d is offline" % address
+            if reply is None or reply.box_state is None:
+                return None, None
+            if reply.status != box_protocol.STATUS_OK or (
+                    reply.box_state == box_protocol.BOX_STATE_ERROR):
+                return None, "CFS unit %d: %s" % (
+                    address, box_protocol.status_name(reply.status))
+            if reply.box_state not in (box_protocol.BOX_STATE_IDLE,
+                                       box_protocol.BOX_STATE_PRINT):
+                return None, None
+            signature.append((address, reply.box_state, reply.downstream_mask))
+        if not snap.data_ready or snap.conflict:
+            return None, snap.filament_sensor_error
+        return (snap.slot_mask, tuple(signature)), None
+
+    def _observe_startup(self, snap):
+        if not self._startup_pending or self.address_errors:
+            return
+        signature, self._startup_error = self._startup_observation(snap)
+        now = self.reactor.monotonic()
+        if signature is None:
+            self._stable_since = None
+            # Concurrent startup preloads can light several hub sensors.
+            # Block admission immediately, but don't tell the user to pull
+            # filament during a transient conflict.
+            if self._unsettled_since is None:
+                self._unsettled_since = now
+            if (not self._startup_error
+                    and now - self._unsettled_since >= TOPOLOGY_POLL):
+                self._startup_error = snap.conflict or (
+                    "CFS is still busy. Check the units and filament paths.")
+            return
+        self._unsettled_since = None
+        # A six-byte IDLE reply may precede automatic spool preload by
+        # one idle poll. Confirm the same paths over two full intervals.
+        previous = self._stable_since
+        if (previous is None or previous[0] != signature
+                or now - previous[2] >= 2 * IDLE_POLL):
+            # Never count a stalled poll as confirmation.
+            self._stable_since = (signature, now, now)
+        elif now - previous[1] >= 2 * IDLE_POLL:
+            self._startup_pending = False
+        else:
+            self._stable_since = (signature, previous[1], now)
+
+    def _startup_status(self):
         if not self.drivers_ready:
-            raise error("[CFS]: Filament slots are not ready")
+            phase = "discovering"
+        elif self._startup_error:
+            phase = "error"
+        elif self._startup_pending:
+            phase = "initializing"
+        else:
+            phase = "ready"
+        return dict(cfs_ready=phase == "ready", startup_phase=phase,
+                    startup_error=self._startup_error)
+
+    def startup_blocker(self):
+        if not self._startup_status()["cfs_ready"]:
+            return self._startup_error or "CFS is initializing. Please wait."
+        return None
+
+    def require_cfs_ready(self):
+        reason = self.startup_blocker()
+        if reason:
+            raise self.gcode.error("[CFS]: " + reason)
+
+    def _check_print_targets(self, error, mapping):
+        self.require_cfs_ready()
         try:
             live = self.read_live_state()
         except Exception as exc:
@@ -2182,6 +2290,7 @@ class Box:
     def cmd_print_start(self, gcmd):
         if self.pause_resume.cancel_request_pending:
             raise gcmd.error("Wait for print cancellation to finish")
+        self.require_cfs_ready()
         sd = self._print_idle(gcmd)
         # A map from BOX_PRINT_MAP that no print used yet is replaced, not
         # merged. Reject a busy printer before changing the staged map.
@@ -2937,6 +3046,9 @@ class Box:
             raise BoxError("CFS connection changed during RFID initialization")
         local_mask = slots.value & 0x0F
         self.rfid_presence[address] = local_mask
+        if not self.drivers_ready:
+            self.snapshot = replace(
+                self.snapshot, slot_mask=self._presence_mask())
         self._restore_rfid_percentages(address, local_mask)
         return local_mask
 
@@ -5026,6 +5138,7 @@ class Box:
             conflict=None if conflict is None else conflict[1],
         )
         self.snapshot = snap
+        self._observe_startup(snap)
         if strict and sensor_error:
             raise BoxError(
                 "Unable to verify printhead sensor: %s" % sensor_error)
@@ -5141,6 +5254,9 @@ class Box:
             self.next_idle_snapshot = 0.0
             return eventtime + 0.25
         except Exception as exc:
+            if self._startup_pending and not self.address_errors:
+                self._stable_since = None
+                self._startup_error = "Unable to read CFS startup status"
             self._log_contained("status poll", exc)
             return eventtime + ERROR_BACKOFF
         self._clear_contained("status poll")
@@ -5339,6 +5455,7 @@ class Box:
         self._connection_generation += 1
         self.fault_generation += 1
         self.last_fatal_reason = "CFS unit %d reconnected" % address
+        self._begin_startup()
         generation = self._connection_generation
         self.snapshot = replace(self.snapshot, data_ready=False)
         self.box_misses[address] = 0

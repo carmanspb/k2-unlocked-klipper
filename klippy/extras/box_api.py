@@ -128,6 +128,9 @@ class CFSAPI:
                 "The printer is still checking the CFS. Wait for the slots to "
                 "appear.",
             )
+        reason = self.box.startup_blocker()
+        if reason:
+            raise APIError("not_ready", reason)
         stats = self.printer.lookup_object("print_stats", None)
         if stats is not None and stats.state == "printing":
             raise APIError(

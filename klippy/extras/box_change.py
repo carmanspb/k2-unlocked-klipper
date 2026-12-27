@@ -590,8 +590,15 @@ class BoxChangeEngine:
             else None
         )
 
+        # A reconnect may overlap a T command. Keep the file's change
+        # pending for RESUME just as for an unverified live state.
+        blocker = self.box.startup_blocker()
+        if blocker and (within_resume or not self._is_print_file_command()):
+            raise gcmd.error("[CFS]: " + blocker)
         read_error = None
         try:
+            if blocker:
+                raise RuntimeError(blocker)
             live = self.box.read_live_state()
             if live.loaded_slot is None:
                 raise RuntimeError("CFS loaded-slot state is unavailable")
