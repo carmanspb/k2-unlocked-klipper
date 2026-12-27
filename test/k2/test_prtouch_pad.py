@@ -169,6 +169,9 @@ class PadTests(unittest.TestCase):
         box.travel_velocity = 1800.
 
         def run(line):
+            if line.startswith('M190 '):
+                reactor = self.probe.reactor
+                reactor.pause(reactor.monotonic() + 1.)
             if line == 'BOX_GO_TO_WASTEBIN':
                 zone = self.probe._extended_zone
                 zone.manual_move(
