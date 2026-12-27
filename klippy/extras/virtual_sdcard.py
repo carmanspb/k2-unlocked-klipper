@@ -213,9 +213,10 @@ class VirtualSD:
             return True
         if not self.cmd_from_sd or self.dispatch_line is None:
             return False
-        # Also allow slicers to issue the chamber wait independently.
+        # Slicers may issue warmup commands outside START_PRINT.
         line = self.dispatch_line.split(";", 1)[0].strip()
-        return bool(re.match(r"^(?:N\d+\s*)?M191(?=\s|S|$)",
+        return bool(re.match(r"^(?:N\d+\s*)?(?:M191(?=\s|S|$)"
+                             r"|(?:PRINT_WARMUP|WAIT_FOR_CHAMBER)(?=\s|$))",
                              line, re.IGNORECASE))
 
     def retry_bed_inspection(self):
