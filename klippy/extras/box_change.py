@@ -347,6 +347,7 @@ class BoxChangeEngine:
         self.last_purge_length = 0.0
         # External filament can be replaced by hand while Klipper is down.
         self.external_confirmed = False
+        self.external_seen_empty = False
         self.purge_retract_pending = False
         self.pause_retract = None
         self.pause_prime_completed = False
@@ -1225,6 +1226,21 @@ class BoxChangeEngine:
     def _op_end(self):
         self.operation = None
 
+    def _needs_external_feed(self, request, live):
+        # The sensor is upstream of the gears. On an external-only printer
+        # an explicit Load can capture filament already touching the sensor.
+        # At print start avoid an extra feed for a path present on reboot.
+        return (
+            request.target == self.box.external_slot
+            and not self.box.drivers
+            and live.loaded_slot == request.target
+            and live.filament_detected
+            and request.flush
+            and not self.external_confirmed
+            and not self.box.hotend_feed_pending(request.target)
+            and (not request.print_context or self.external_seen_empty)
+        )
+
     def _change_plan(self, request, live):
         target = request.target
         loaded = live.loaded_slot
@@ -1252,7 +1268,7 @@ class BoxChangeEngine:
             )
         else:
             load_heat = self._nozzle_below(load_temperature)
-        if loaded != target:
+        if loaded != target or self._needs_external_feed(request, live):
             if target == self.box.external_slot:
                 if load_heat:
                     # The External feed waits for a hot nozzle first.
@@ -1648,6 +1664,7 @@ class BoxChangeEngine:
             and ready
             and (
                 self.external_released
+                or self._needs_external_feed(request, live)
                 or (
                     request.last_step in ("attendance", "load")
                     and not self.box.hotend_feed_pending(target)
@@ -2105,6 +2122,7 @@ class BoxChangeEngine:
         """The printhead sensor went clear: released filament was pulled."""
         self.external_released = False
         self.external_confirmed = False
+        self.external_seen_empty = True
 
     def _release_external(self, gcmd, request, fault_generation):
         """Free the External filament for the user to pull out, once."""

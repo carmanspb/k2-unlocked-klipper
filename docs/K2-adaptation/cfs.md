@@ -17,6 +17,19 @@ Restart Klipper to apply catalog changes.
 The [shared CFS API](cfs-api.md) exposes versioned requests and bounded
 results for Moonraker clients without duplicating native execution.
 
+## External spool without a CFS
+
+The printhead switch reports filament at the sensor before the gears feed
+it. Use `box.filament_detected` for presence and `box.external_primed` for
+confirmed nozzle preparation. The latter is null when a CFS is fitted or
+status is unavailable. Removal clears confirmation.
+
+Load uses the usual external feed and purge steps even when the switch
+is already active. A completed load does not feed again on another tap.
+After a restart, filament still at the switch is unconfirmed. Print start
+keeps the existing purge policy for that case. A new insertion after an
+empty sensor also receives the external feed step.
+
 ## Side-panel RFID reader
 
 The K2 Plus and K2 Pro profiles enable the side-panel reader. Both use the

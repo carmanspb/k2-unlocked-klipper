@@ -1471,6 +1471,7 @@ class Box:
             self._log_contained("status", exc, repeat=False)
             if self.last_status is not None:
                 return dict(self.last_status, data_ready=False,
+                            external_primed=None,
                             **self._unavailable_status(),
                             slots=[dict(slot, rfid_reading=False)
                                    for slot in self.last_status["slots"]],
@@ -1550,6 +1551,7 @@ class Box:
             "rfid_insert_reading_enabled": False,
             "rfid_startup_reading_enabled": False,
             "filament_detected": None,
+            "external_primed": None,
             "filament_sensor_error": None,
             "load_path": {
                 "source_slot": None,
@@ -1603,6 +1605,13 @@ class Box:
             "rfid_insert_reading_enabled": self.rfid_insert_reading_enabled,
             "rfid_startup_reading_enabled": self.rfid_startup_reading_enabled,
             "filament_detected": snap.filament_detected,
+            "external_primed": (
+                None if self.drivers or not snap.data_ready
+                or snap.filament_detected is None
+                else snap.filament_detected
+                and self.change_engine.external_confirmed
+                and not self.hotend_feed_pending(self.external_slot)
+            ),
             "filament_sensor_error": snap.filament_sensor_error,
             "load_path": self._load_path_status(snap),
             "recovery": self.change_engine.recovery_status(),
@@ -4968,6 +4977,8 @@ class Box:
         if detected is False:
             # The external spool can be pulled and replaced while idle.
             self.change_engine.external_confirmed = False
+            if not self.drivers:
+                self.change_engine.external_seen_empty = True
         loaded = -1
         loaded_mask = 0
         replies = {}
