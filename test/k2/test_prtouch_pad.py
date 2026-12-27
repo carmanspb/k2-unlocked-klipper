@@ -73,7 +73,8 @@ class PadTests(unittest.TestCase):
         printer.gcode.create_gcode_command.side_effect = self.command
         printer.gcode.run_script_from_command.side_effect = self.run_script
         printer.objects['k2_homing_sequence'] = mock.Mock(
-            clearance=5., travel_clearance=30., xy_service_speed=120.,
+            clearance=5., travel_clearance=30., center_height=30.,
+            xy_service_speed=120.,
             z_service_speed=5., probe_max_temperature=150.)
         printer.objects['k2_print_warmup'] = mock.Mock(
             max_chamber_target=60., warmup=mock.Mock(
@@ -350,6 +351,19 @@ class PadTests(unittest.TestCase):
                 align.perform_known_z_rise.assert_called_once_with(
                     30., blow_off=False)
                 self.assertEqual(len(self.contacts), 1)
+
+    def test_trusted_pad_return_keeps_fast_rise_above_center_height(self):
+        self.build(175, 'right')
+        self.route_cleaning()
+        self.position[2] = 175.
+        self.printer.objects['k2_homing_sequence'].travel_clearance = 5.
+        align = self.printer.objects['z_align'] = mock.Mock()
+        align.perform_known_z_rise.side_effect = (
+            lambda height, blow_off: self.move([None, None, height], 10.))
+        self.invoke()
+        align.perform_known_z_rise.assert_called_once_with(
+            30., blow_off=False)
+        self.assertEqual(self.position[2], 5.)
 
     def test_failed_chamber_return_prevents_pad_and_final_contact(self):
         self.build(175, 'right')

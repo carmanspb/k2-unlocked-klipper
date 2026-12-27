@@ -43,6 +43,8 @@ class K2Homing:
         if config.getsection("printer").get("kinematics") != "corexy":
             raise config.error(
                 "[k2_homing_sequence] requires CoreXY kinematics")
+        self.single_z = not config.has_section("stepper_z1")
+        self._contact_verified = False
         self.clearance = config.getfloat(
             "clearance", DEFAULT_CLEARANCE, above=0.)
         self.service_clearance = max(self.clearance, config.getfloat(
@@ -78,9 +80,29 @@ class K2Homing:
 
     def _track_xy(self):
         enables = self.printer.lookup_object("stepper_enable")
+        enables.lookup_enable("stepper_z").register_state_callback(
+            self._z_enable_changed)
         for name in ("stepper_x", "stepper_y"):
             enables.lookup_enable(name).register_state_callback(
                 self._xy_enable_changed)
+
+    def _z_enable_changed(self, print_time, enabled):
+        if not enabled:
+            self._contact_verified = False
+
+    def contact_completed(self):
+        self._contact_verified = True
+
+    def has_trusted_z(self):
+        toolhead = self.printer.lookup_object("toolhead")
+        status = toolhead.get_status(self.reactor.monotonic())
+        if "z" not in status["homed_axes"]:
+            self._contact_verified = False
+            return False
+        tilt = self.printer.lookup_object("z_tilt", None)
+        if tilt is not None:
+            return tilt.z_status.applied
+        return self.single_z and self._contact_verified
 
     def _xy_enable_changed(self, print_time, enabled):
         if not enabled:
@@ -170,7 +192,8 @@ class K2Homing:
             if "x" not in homed or "y" not in homed:
                 # The upcoming XY home already lifts to travel_clearance.
                 return True
-            target = self.service_clearance
+            target = (self.clearance if self.has_trusted_z()
+                      else self.service_clearance)
             if toolhead.get_position()[2] < target:
                 self._move(toolhead, zone, [None, None, target],
                            self.z_service_speed)
@@ -257,7 +280,7 @@ class K2Homing:
     @property
     def travel_clearance(self):
         align = self.printer.lookup_object("z_align", None)
-        if align is None:
+        if align is None or self.has_trusted_z():
             return self.clearance
         return self.center_height
 
@@ -269,6 +292,8 @@ class K2Homing:
                       inspection, cool_nozzle, standby, park=None):
         clearance = self.clearance
         z_unknown = "z" in axes and "z" not in homed
+        if "z" not in homed:
+            self._contact_verified = False
         configured_align = self.printer.lookup_object("z_align", None)
         z_align = (configured_align
                    if "z" not in homed and (z_unknown or standby) else None)
@@ -281,7 +306,7 @@ class K2Homing:
             "Homing %s so the printer knows its starting position."
             % ", ".join(axis.upper() for axis in axes))
         if z_align is not None and not z_unknown:
-            z_align.prepare_xy_clearance(self.center_height)
+            z_align.prepare_xy_clearance(self.center_height, reuse=True)
         elif z_align is not None:
             z_align.start_prepare()
             # Full Z homing needs the bottom reference.
@@ -364,7 +389,9 @@ class K2Homing:
                 self._wait_for_probe_temperature()
             if not z_unknown:
                 probe.stage_contact_approach(toolhead)
+            self._contact_verified = False
             self._home_axis("z")
+            self.contact_completed()
             self._move(toolhead, zone, [None, None, clearance],
                        self.z_service_speed)
 

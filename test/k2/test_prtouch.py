@@ -698,7 +698,8 @@ class PRTouchTests(unittest.TestCase):
 
     def test_precise_home_does_not_stack_hop_on_clearance(self):
         self.printer.objects['k2_homing_sequence'] = mock.Mock(
-            travel_clearance=30., xy_service_speed=120.)
+            clearance=7., travel_clearance=30., xy_service_speed=120.,
+            has_trusted_z=lambda: False)
         self.printer.objects['z_align'] = mock.Mock(rise_slow_speed=10.)
         self.wrapper._check_operation = mock.Mock()
         self.wrapper._multi_sample_probe_z = mock.Mock(
@@ -714,6 +715,7 @@ class PRTouchTests(unittest.TestCase):
         self.assertEqual(moves[0].args[1], 120.)
         self.assertIsNone(moves[0].args[0][2])
         self.assertEqual(len(moves), 2)
+        self.assertEqual(moves[1].args[0][2], 7.)
         self.assertEqual(moves[1].args[1], self.wrapper.lift_speed)
         toolhead.get_position.return_value = [120., 130., 30., 0.]
         self.wrapper.stage_contact_approach(toolhead)
@@ -731,6 +733,7 @@ class PRTouchTests(unittest.TestCase):
         command = mock.Mock(error=RuntimeError)
         command.get_float.side_effect = lambda key, default=None, **kw: default
         wrapper._cmd_HOME_Z_PRECISE(command, current_xy=True)
+        self.assertEqual(toolhead.manual_move.call_args.args[0][2], 5.)
         rewritten = toolhead.set_position.call_args.args[0]
         self.assertAlmostEqual(rewritten[2], 4.7)
         for call in toolhead.manual_move.call_args_list:
