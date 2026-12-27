@@ -1206,23 +1206,28 @@ class PRTouchEndstopWrapper:
                     % clean_temp)
             self.gcode.run_script_from_command("M109 S%g" % clean_temp)
             self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=0")
-            if clean_temp > touch_temp:
+            cooled = clean_temp > touch_temp
+            if cooled:
                 self.gcode.respond_info(
                     "Cooling the nozzle to %g C before probing." % touch_temp)
                 with activity(self.printer, 'cooling_nozzle_to_probe'):
                     self.gcode.run_script_from_command(
                         "M109 S%g" % touch_temp)
-                # Remove anything deposited while cooling.
-                self.gcode.run_script_from_command(
-                    "NOZZLE_CLEAN RETURN=0 SCRUB=0")
+                if wait_at_wastebin is None:
+                    self.gcode.run_script_from_command(
+                        "NOZZLE_CLEAN RETURN=0 SCRUB=0")
             # Let the nozzle relax at the waste area after cleaning.
             toolhead.dwell(2.0)
             toolhead.wait_moves()
+            # Clear cooldown and warmup residue together before contact.
             if wait_at_wastebin is not None:
+                started = self.reactor.monotonic()
                 wait_at_wastebin()
-                # Clear residue from the time spent waiting over the bin.
-                self.gcode.run_script_from_command(
-                    "NOZZLE_CLEAN RETURN=0 SCRUB=0")
+                # One warmup poll distinguishes a wait from command overhead.
+                waited = self.reactor.monotonic() - started >= .25
+                if cooled or waited:
+                    self.gcode.run_script_from_command(
+                        "NOZZLE_CLEAN RETURN=0 SCRUB=0")
             # Finish all cleaning before tilt or precise contact. Scrub
             # directly from the waste area; return only to the probe target.
             self._auto_scrub(gcmd, return_to_start=False)
