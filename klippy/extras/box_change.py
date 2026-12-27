@@ -418,7 +418,6 @@ class BoxChangeEngine:
         self.active_tool, self.active_slot = tool, slot
 
     def select_tool(self, gcmd, tool, chute_flush_volume=None):
-        self.box.require_cfs_ready()
         flush = bool(gcmd.get_int("FLUSH", 1))
         if self.mapping_filename is None:
             return self.change(
@@ -591,8 +590,15 @@ class BoxChangeEngine:
             else None
         )
 
+        # A reconnect may overlap a T command. Keep the file's change
+        # pending for RESUME just as for an unverified live state.
+        blocker = self.box.startup_blocker()
+        if blocker and (within_resume or not self._is_print_file_command()):
+            raise gcmd.error("[CFS]: " + blocker)
         read_error = None
         try:
+            if blocker:
+                raise RuntimeError(blocker)
             live = self.box.read_live_state()
             if live.loaded_slot is None:
                 raise RuntimeError("CFS loaded-slot state is unavailable")

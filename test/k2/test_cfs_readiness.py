@@ -19,6 +19,7 @@ class StartupTests(unittest.TestCase):
         sd.printer = self.printer
         sd.gcode = self.printer.gcode
         sd.work_timer = None
+        sd.cmd_from_sd = False
         sd.current_file = None
         sd.bed_inspection_retry_pending = False
         sd._reset_file = mock.Mock()
@@ -186,3 +187,43 @@ class StartupTests(unittest.TestCase):
         self.assertFalse(self.sample(5.)['cfs_ready'])
         self.assertFalse(self.sample(5.)['cfs_ready'])
         self.assertTrue(self.sample(5.)['cfs_ready'])
+
+    def test_file_tool_change_waits_for_unused_unit_reconnect_and_retries(self):
+        self.enumerate_units(2)
+        for delay in (0., 5., 5.):
+            self.sample(delay)
+        engine = self.box.change_engine
+        engine.mapping_filename = 'mapped.gcode'
+        engine.tool_map = {0: 0, 1: 1}
+        engine.active_tool, engine.active_slot = 0, 0
+        self.box.path_owner = 0
+        self.box.pause_print = mock.Mock()
+        stats = SimpleNamespace(state='printing', print_start_time=100.,
+                                info_current_layer=2)
+        self.printer.objects['print_stats'] = stats
+        self.sd.cmd_from_sd = True
+        with mock.patch.object(self.box, '_initialize_box_rfid'), \
+                mock.patch.object(self.box, '_refresh_rfid_remaining'):
+            self.box._box_reconnected(2)
+        with mock.patch.object(self.box, 'read_live_state') as read:
+            self.assertFalse(engine.select_tool(self.cmd, 1))
+            self.box.pause_print.assert_called_once()
+            self.assertEqual(engine.tool_map, {0: 0, 1: 1})
+            self.assertEqual(engine.pending.target, 1)
+            self.assertEqual(engine.pending.target_tool, 1)
+            self.assertTrue(engine.resume_recovery.automatic)
+            stats.state = 'paused'
+            self.sd.cmd_from_sd = False
+            with self.assertRaisesRegex(RuntimeError, 'initializing'):
+                engine.resume_check(self.cmd, retry=True)
+            self.assertEqual(engine.pending.target, 1)
+            read.assert_not_called()
+        for delay in (0., 5., 5.):
+            self.sample(delay)
+        execute = mock.Mock(return_value=False)
+        with mock.patch.object(engine, '_execute', execute), \
+                mock.patch.object(self.box, 'read_live_state',
+                                  return_value=box.BoxSnapshot(loaded_slot=0)):
+            self.assertTrue(engine.resume_check(self.cmd, retry=True))
+            self.assertEqual(execute.call_args.args[1].target_tool, 1)
+            self.assertIsNone(engine.pending)
