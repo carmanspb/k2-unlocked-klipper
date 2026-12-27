@@ -698,7 +698,8 @@ class PRTouchTests(unittest.TestCase):
 
     def test_precise_home_does_not_stack_hop_on_clearance(self):
         self.printer.objects['k2_homing_sequence'] = mock.Mock(
-            travel_clearance=30., xy_service_speed=120.)
+            travel_clearance=30., xy_service_speed=120.,
+            has_trusted_z=lambda: False)
         self.printer.objects['z_align'] = mock.Mock(rise_slow_speed=10.)
         self.wrapper._check_operation = mock.Mock()
         self.wrapper._multi_sample_probe_z = mock.Mock(

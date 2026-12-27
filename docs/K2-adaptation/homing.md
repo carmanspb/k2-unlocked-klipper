@@ -73,11 +73,11 @@ The MCU runs bottom switch alignment separately.
 | Slower rise and staged approach before probing | `z_align.rise_slow_speed` | 10 | 5 |
 | Short homing clearance | `stepper_z.homing_speed` | 5 | 5 |
 
-XY homing and precise Z preparation request `rise_center_z` (Z30),
+Before Z is trusted, XY homing and precise Z preparation request `rise_center_z` (Z30),
 subject to the configured minimum `clearance`. A larger gap is preserved
 until the head is in position. Chamber heating can park at half travel.
 After automatic pad cleaning the bed clears the pad at probe lift speed,
-then goes to Z30 for the trip to center. The default probe hop does not
+then travels to center at Z30 before trust or Z5 after trust. The default probe hop does not
 add to that height. An explicit `Z_HOP` overrides this behavior.
 
 Set `rise_end_z` to the desired endpoint (Z10 on both models). Klipper
@@ -131,8 +131,19 @@ Full Z homing and print-start inspection still require bottom preparation.
 
 When XY is already homed, filament service, cutter calibration and wastebin
 travel check clearance even if the homing macro skips both axes. With known
-Z they keep at least 10 mm of machine Z or the configured clearance if larger.
-With unknown Z, service uses the guarded XY drop. It checks both switch
+Z but no verified correction they use the service minimum (normally Z10).
+
+With homed Z, dual-Z printers require applied Z tilt correction. Single-Z
+printers without tilt require a completed contact home since motor release.
+Routine XY homing, probe positioning and idle service then use the configured
+`clearance` (normally Z5) as an absolute machine minimum. Existing larger
+gaps are preserved for travel. This supersedes `service_clearance` after
+verification. Set `clearance` higher for machines needing a larger minimum.
+Bottom alignment alone does not establish nozzle zero. Full print inspection,
+blow-off, staged rises and standalone wipes retain their own protections.
+
+With unknown Z, service and standby XY homing use the guarded drop.
+Both check the switch
 samples again before reusing clearance. Reuse requires the same requested
 gap and unchanged step counts on every Z motor. Motor release, failed
 clearance checks and Z reference invalidation discard the saved gap.
