@@ -1,0 +1,188 @@
+# CFS startup and print admission regressions.
+# This file may be distributed under the terms of the GNU GPLv3 license.
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+import test_cfs_lifecycle as lifecycle
+from extras import box, box_protocol as protocol, virtual_sdcard
+
+
+class StartupTests(unittest.TestCase):
+    def setUp(self):
+        lifecycle.CFSLifecycleTests.setUp(self)
+        self.cmd = mock.Mock(error=RuntimeError)
+        self.cmd.get.return_value = "external.gcode"
+        self.cmd.get_int.return_value = 0
+        self.cmd.get_float.return_value = None
+        sd = self.sd = object.__new__(virtual_sdcard.VirtualSD)
+        sd.printer = self.printer
+        sd.gcode = self.printer.gcode
+        sd.work_timer = None
+        sd.current_file = None
+        sd.bed_inspection_retry_pending = False
+        sd._reset_file = mock.Mock()
+        sd.do_resume = mock.Mock()
+        sd._load_file = mock.Mock()
+        self.printer.objects['virtual_sdcard'] = sd
+
+    def enumerate_units(self, count, errors=()):
+        online = {i: bytes([i]) * 12 for i in range(1, count + 1)}
+        self.box.address_manager.enumerate = mock.Mock(
+            return_value=SimpleNamespace(
+                errors=errors, online=online, known=online))
+        self.box._initialize_rfid = mock.Mock()
+        self.box._serial_ready()
+        self.printer.reactor.callbacks[-1](self.printer.reactor.now)
+
+    def test_discovery_rejects_direct_and_mapped_start(self):
+        with self.assertRaisesRegex(RuntimeError, 'initializing'):
+            self.sd.cmd_SDCARD_PRINT_FILE(self.cmd)
+        with self.assertRaisesRegex(RuntimeError, 'initializing'):
+            self.box.cmd_print_start(self.cmd)
+        self.sd._load_file.assert_not_called()
+        self.sd._reset_file.assert_not_called()
+        self.assertFalse(self.box.get_status(0.)['cfs_ready'])
+        self.enumerate_units(0)
+        self.assertTrue(self.box.get_status(0.)['cfs_ready'])
+        self.sd.cmd_SDCARD_PRINT_FILE(self.cmd)
+        self.sd.do_resume.assert_called_once()
+
+    def sample(self, delay=0., *, preloading=(), conflict=False, fault=None):
+        self.printer.reactor.now += delay
+        replies = {}
+        for address in self.box.drivers:
+            state = (protocol.BOX_STATE_PRELOAD if address in preloading
+                     else protocol.BOX_STATE_IDLE)
+            replies[address] = SimpleNamespace(
+                status=protocol.STATUS_BUSY if address == fault else 0,
+                box_state=state, downstream_mask=int(conflict),
+                temp_c=25, humidity_pct=50, slot_events=None)
+        with mock.patch.object(
+                self.box, '_query_box_snapshot',
+                side_effect=lambda address, *_: replies[address]), \
+                mock.patch.object(self.box, 'get_filament_sensor_state',
+                                  return_value=(False, None)):
+            for driver in self.box.drivers.values():
+                driver.query_buffer = mock.Mock(return_value=None)
+            self.box.read_live_state(strict=False)
+        return self.box.get_status(0.)
+
+    def test_two_units_delayed_preload_blocks_until_stable(self):
+        self.enumerate_units(2)
+        status = self.sample()
+        self.assertTrue(status['driver_ready'])
+        self.assertTrue(status['data_ready'])
+        self.assertEqual(len(status['boxes']), 2)
+        self.assertFalse(status['cfs_ready'])
+        self.sample(5., preloading=(2,), conflict=True)
+        status = self.sample(5., conflict=True)
+        self.assertEqual(status['startup_phase'], 'initializing')
+        self.assertIsNone(status['startup_error'])
+        with self.assertRaisesRegex(RuntimeError, 'initializing'):
+            self.box.cmd_print_start(self.cmd)
+        with self.assertRaisesRegex(RuntimeError, 'initializing'):
+            self.sd.cmd_SDCARD_PRINT_FILE(self.cmd)
+        self.sd.current_file = mock.Mock()
+        del self.sd.do_resume
+        with self.assertRaisesRegex(RuntimeError, 'initializing'):
+            self.sd.cmd_M24(self.cmd)
+        self.assertFalse(self.sample(5.)['cfs_ready'])
+        self.assertFalse(self.sample(5.)['cfs_ready'])
+        self.assertTrue(self.sample(5.)['cfs_ready'])
+
+    def test_fourth_unit_fault_holds_startup_and_can_recover(self):
+        self.enumerate_units(4)
+        self.sample()
+        self.sample(5.)
+        state = self.sample(5., fault=4)
+        self.assertEqual(state['startup_phase'], 'error')
+        self.assertIn('unit 4', state['startup_error'])
+        self.assertFalse(self.sample(5.)['cfs_ready'])
+        self.assertFalse(self.sample(5.)['cfs_ready'])
+        state = self.sample(5.)
+        self.assertTrue(state['cfs_ready'])
+        self.assertIsNone(state['startup_error'])
+
+    def test_persistent_conflict_requires_user_attention(self):
+        self.enumerate_units(2)
+        self.sample(conflict=True)
+        state = self.sample(box.TOPOLOGY_POLL, conflict=True)
+        self.assertEqual(state['startup_phase'], 'error')
+        self.assertIn('hub', state['startup_error'])
+        self.assertFalse(state['cfs_ready'])
+
+    def test_failed_discovery_is_not_an_external_only_printer(self):
+        self.enumerate_units(0, errors=('Controller address failed',))
+        status = self.box.get_status(0.)
+        self.assertFalse(status['cfs_ready'])
+        self.assertEqual(status['startup_phase'], 'error')
+        self.assertIn('Controller address failed', status['startup_error'])
+
+    def test_single_unit_reconnect_requires_new_observations(self):
+        self.enumerate_units(1)
+        self.sample()
+        self.sample(5.)
+        self.assertTrue(self.sample(5.)['cfs_ready'])
+        with mock.patch.object(self.box, '_initialize_box_rfid'), \
+                mock.patch.object(self.box, '_refresh_rfid_remaining'):
+            self.box._box_reconnected(1)
+        self.assertFalse(self.box.get_status(0.)['cfs_ready'])
+        self.assertFalse(self.sample(10.)['cfs_ready'])
+        self.sample(5.)
+        self.assertTrue(self.sample(5.)['cfs_ready'])
+
+    def test_preloading_rejects_filament_operations(self):
+        self.enumerate_units(1)
+        self.sample(preloading=(1,))
+        for handler in (self.box.cmd_load, self.box.cmd_unload,
+                        self.box.cmd_select_slot, self.box.cmd_cfs_select_tool):
+            with self.subTest(command=handler.__name__):
+                with self.assertRaisesRegex(RuntimeError, 'initializing'):
+                    handler(self.cmd)
+        with self.assertRaisesRegex(box.APIError, 'initializing'):
+            self.box.api.require_manual_operation()
+
+    def test_fallback_never_advertises_cached_ready(self):
+        self.enumerate_units(0)
+        self.assertTrue(self.box.get_status(0.)['cfs_ready'])
+        with mock.patch.object(self.box, '_status', side_effect=ValueError):
+            self.assertFalse(self.box.get_status(0.)['cfs_ready'])
+            self.box.last_status = None
+            self.assertFalse(self.box.get_status(0.)['cfs_ready'])
+
+    def test_discovery_exposes_verified_addresses_progressively(self):
+        client = mock.Mock()
+
+        def query(address):
+            status = self.box.get_status(0.)
+            self.assertFalse(status['cfs_ready'])
+            self.assertEqual([unit['address'] for unit in status['boxes']],
+                             list(range(1, address)))
+            return SimpleNamespace(uniid=bytes([address]) * 12, mode=0)
+        client.query.side_effect = query
+        self.box._initialize_rfid = mock.Mock()
+        with mock.patch.object(protocol, 'AutoAddressClient',
+                               return_value=client):
+            self.box._enumerate(100.)
+        self.assertEqual(self.box.address_errors, ())
+        self.assertEqual(len(self.box.get_status(0.)['boxes']), 4)
+
+    def test_stalled_polls_do_not_count_as_stable(self):
+        self.enumerate_units(1)
+        self.sample()
+        self.assertFalse(self.sample(20.)['cfs_ready'])
+        self.assertFalse(self.sample(5.)['cfs_ready'])
+        self.assertTrue(self.sample(5.)['cfs_ready'])
+
+    def test_poll_exception_invalidates_startup_evidence(self):
+        self.enumerate_units(1)
+        self.sample()
+        self.sample(5.)
+        with mock.patch.object(self.box, 'read_live_state',
+                               side_effect=RuntimeError('failed read')):
+            self.box._poll(self.printer.reactor.now)
+        self.assertEqual(self.box.get_status(0.)['startup_phase'], 'error')
+        self.assertFalse(self.sample(5.)['cfs_ready'])
+        self.assertFalse(self.sample(5.)['cfs_ready'])
+        self.assertTrue(self.sample(5.)['cfs_ready'])

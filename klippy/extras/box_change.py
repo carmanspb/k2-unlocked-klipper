@@ -418,6 +418,7 @@ class BoxChangeEngine:
         self.active_tool, self.active_slot = tool, slot
 
     def select_tool(self, gcmd, tool, chute_flush_volume=None):
+        self.box.require_cfs_ready()
         flush = bool(gcmd.get_int("FLUSH", 1))
         if self.mapping_filename is None:
             return self.change(

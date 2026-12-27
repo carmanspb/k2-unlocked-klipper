@@ -83,8 +83,23 @@ do not replace it with another printer's runtime file. Profiles follow box
 identity rather than transient address. The external spool has a stable stored
 identity even when its displayed slot changes with online topology.
 
-Readiness is published after enumeration and RFID initialization. Disconnect
-invalidates operations, stops polling and cancels deferred runout. A new
+Clients can display verified CFS addresses during discovery and fill in
+slots as inlet readings arrive. `driver_ready` means enumeration and RFID
+initialization finished. `data_ready` describes the current sensor snapshot.
+Use `box.cfs_ready` to decide when to offer printing and filament operations.
+The `startup_phase` field reports `discovering`, `initializing`, `ready` or
+`error`. Show `startup_error` when present.
+
+A successful discovery with no controllers permits external spool use
+immediately. A connected controller can report idle before automatic
+preloading begins. Klipper checks for consistent, verified paths and spool
+presence across two idle polling intervals. A conflict, missing response
+or change in the readings restarts this check. A persistent conflict
+reports an error and can recover when the path stabilizes. Print admission
+and manual filament operations share this check. Homing, heating and
+cancellation remain independent.
+
+Disconnect invalidates operations, stops polling and cancels deferred runout. A new
 connection refreshes identity reservations from the persisted store. Results
 from an earlier connection cannot restore readiness after disconnect.
 
