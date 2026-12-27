@@ -744,6 +744,56 @@ class CFSPipelineTests(unittest.TestCase):
             [2.0, -2.0],
         )
 
+    def test_print_cut_parks_only_when_needed(self):
+        from extras.box_change import ChangeRequest
+
+        engine = self.box.change_engine
+        live = box.BoxSnapshot(loaded_slot=0, filament_detected=True)
+        engine._capture_service_origin = mock.Mock()
+        engine._remember_hotend_filament = mock.Mock()
+        engine._purge_temperature = lambda source, target: 220
+        engine._cutter_ready = lambda: True
+        self.box.tail_loaded = lambda snapshot: False
+        self.box.filament_detected = lambda: True
+        heater = mock.Mock()
+        self.printer.objects['heaters'] = mock.Mock()
+        self.printer.objects['heaters'].lookup_heater.return_value = heater
+        motion = mock.Mock()
+        engine._enter_service = motion.clearance
+        engine._wait_for_heat = motion.wait
+        engine._move_to_wastebin = motion.park
+        engine._cut_filament = motion.cut
+        self.box.retract_for_cut = motion.retract
+        engine._shape_unload_tip = motion.shape
+        self.box.physical_unload = motion.rewind
+        motion.rewind.side_effect = StopIteration
+
+        self.printer.objects["print_stats"].state = "printing"
+        for temp, fresh, paused, from_sd, park in (
+            (218, True, False, True, False),
+            (217, True, False, True, True),
+            (float('nan'), True, False, True, True),
+            (220, False, False, True, True),
+            (220, True, True, True, True),
+            (220, True, False, False, True),
+        ):
+            with self.subTest(temp=temp, fresh=fresh, paused=paused,
+                              from_sd=from_sd):
+                motion.reset_mock()
+                heater.get_temp.return_value = (temp, 220)
+                self.printer.objects['pause_resume'].is_paused = paused
+                self.printer.objects['virtual_sdcard'].is_cmd_from_sd = (
+                    mock.Mock(return_value=from_sd))
+                request = ChangeRequest(target=1, source=0, flush=False,
+                                        print_context=True)
+                with self.assertRaises(StopIteration):
+                    engine._execute(None, request, live,
+                                    self.box.fault_generation, fresh)
+                self.assertEqual([call[0] for call in motion.mock_calls],
+                                 ['clearance'] + (['park'] if park else [])
+                                 + ['wait', 'retract', 'cut', 'park',
+                                    'shape', 'rewind'])
+
     def test_unload_retry_requires_independent_release_checkpoint(self):
         from extras.box_change import ChangeRequest
         engine = self.box.change_engine
@@ -1108,7 +1158,8 @@ class CFSPipelineTests(unittest.TestCase):
         )
         engine.pending = request
 
-        def finish_change(gcmd, current, live, generation, report_noop):
+        def finish_change(gcmd, current, live, generation, fresh_change,
+                          *, within_resume):
             current.settled_temperature = 240
             return False
 

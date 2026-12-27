@@ -777,7 +777,8 @@ class BoxChangeEngine:
                     self._restore_pre_box_target(request)
             else:
                 noop_reported = self._execute(
-                    gcmd, request, live, fault_generation, fresh_change
+                    gcmd, request, live, fault_generation, fresh_change,
+                    within_resume=within_resume,
                 )
                 if request.runout_recovery:
                     request.last_step = "restore"
@@ -1273,7 +1274,7 @@ class BoxChangeEngine:
             steps.append("return")
         return steps
 
-    def _nozzle_below(self, temperature):
+    def _nozzle_below(self, temperature, *, if_unknown=False):
         try:
             heater = self.printer.lookup_object("heaters").lookup_heater(
                 "extruder"
@@ -1282,7 +1283,9 @@ class BoxChangeEngine:
                 self.printer.get_reactor().monotonic()
             )
         except Exception:
-            return False
+            return if_unknown
+        if not math.isfinite(current):
+            return if_unknown
         return current < temperature - TEMP_TOLERANCE
 
     @staticmethod
@@ -1597,7 +1600,8 @@ class BoxChangeEngine:
     # Unified execution
     # ------------------------------------------------------------------
 
-    def _execute(self, gcmd, request, live, fault_generation, report_noop):
+    def _execute(self, gcmd, request, live, fault_generation, fresh_change,
+                 *, within_resume=False):
         self._check_abort(fault_generation)
         target = request.target
         source = request.source
@@ -1665,7 +1669,7 @@ class BoxChangeEngine:
             and not needs_preparation
             and not retrying_finish
         )
-        report_noop = report_noop and already_prepared
+        report_noop = fresh_change and already_prepared
         if live.loaded_slot == target:
             message = (
                 "%s already loaded and primed"
@@ -1698,7 +1702,16 @@ class BoxChangeEngine:
             if self.box.is_physical_slot(live.loaded_slot):
                 source = live.loaded_slot
                 request.source = source
-                self._unload_physical(gcmd, request, live, fault_generation)
+                self._unload_physical(
+                    gcmd, request, live, fault_generation,
+                    direct_cut=(
+                        fresh_change and not within_resume
+                        and request.print_context and self._is_print_active()
+                        and self.box.is_physical_slot(target)
+                        and self._is_print_file_command()
+                        and not self._is_print_paused()
+                    ),
+                )
             elif live.loaded_slot == self.box.external_slot:
                 source = self.box.external_slot
                 request.source = source
@@ -1913,7 +1926,8 @@ class BoxChangeEngine:
             self._warn("Could not restore the nozzle temperature from "
                        "before the CFS operation.")
 
-    def _unload_physical(self, gcmd, request, live, fault_generation):
+    def _unload_physical(self, gcmd, request, live, fault_generation,
+                         *, direct_cut=False):
         self._check_abort(fault_generation)
         if live.filament_detected is None:
             raise RuntimeError("Printhead filament sensor state is unavailable")
@@ -1938,6 +1952,7 @@ class BoxChangeEngine:
                     fault_generation,
                     request,
                     park_at_chute=True,
+                    skip_park_if_hot=direct_cut and can_cut,
                 )
             cut_completed = False
             if (
@@ -2215,13 +2230,16 @@ class BoxChangeEngine:
 
     def _start_heat_home_and_wait(
         self, gcmd, temperature, fault_generation, request=None,
-        park_at_chute=False,
+        park_at_chute=False, skip_park_if_hot=False,
     ):
         self._start_heat(temperature)
         self._enter_service(request)
         self.gcode.run_script_from_command("HOME_IF_NEEDED AXIS=XY")
         self._check_abort(fault_generation)
-        if park_at_chute:
+        if park_at_chute and (
+            not skip_park_if_hot
+            or self._nozzle_below(temperature, if_unknown=True)
+        ):
             self._move_to_wastebin(request)
             self.printer.lookup_object("toolhead").wait_moves()
         self._wait_for_heat(gcmd, temperature, fault_generation)
