@@ -139,12 +139,14 @@ Routine XY homing, probe positioning and idle service then use the configured
 `clearance` (normally Z5) as an absolute machine minimum. Existing larger
 gaps are preserved for travel. This supersedes `service_clearance` after
 verification. Set `clearance` higher for machines needing a larger minimum.
+After contact, `HOME_Z_PRECISE` retracts directly to the same configured
+clearance as `G28` (default Z5). A trusted service move can then cross
+the bed without another Z move.
 Bottom alignment alone does not establish nozzle zero. Full print inspection,
 blow-off, staged rises and standalone wipes retain their own protections.
 
 With unknown Z, service and standby XY homing use the guarded drop.
-Both check the switch
-samples again before reusing clearance. Reuse requires the same requested
+Both check the switch samples again before reusing clearance. Reuse requires the same requested
 gap and unchanged step counts on every Z motor. Motor release, failed
 clearance checks and Z reference invalidation discard the saved gap.
 Print and pause routines keep their own clearance rules. Nested cleaning

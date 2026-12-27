@@ -19,7 +19,6 @@ from .k2_homing_sequence import (
     require_z_homing_allowed,
 )
 
-_POST_HOME_LIFT = 3.0
 _SCRUB_ROUND_TRIPS = 3
 _PRE_TOUCH_SLOW_START = 15.0
 
@@ -1455,10 +1454,11 @@ class PRTouchEndstopWrapper:
 
         self._check_operation()
         toolhead.set_position(pos, homing_axes="z")
-        pos = toolhead.get_position()
-        pos[2] = _POST_HOME_LIFT
+        clearance = (sequence.clearance if sequence is not None
+                     else DEFAULT_CLEARANCE)
         self._check_operation()
-        toolhead.manual_move([None, None, pos[2]], self.lift_speed)
+        toolhead.manual_move([None, None, clearance], self.lift_speed)
+        pos = toolhead.get_position()
         toolhead.wait_moves()
         gcode_move = self.printer.lookup_object("gcode_move", None)
         if gcode_move is not None:
