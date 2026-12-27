@@ -52,6 +52,10 @@ CUT_CAL_EPSILON = 1.0e-6
 CUT_CAL_STATE_NAME = "_motor_check_cut_pos_state"
 
 
+class MotorServiceUnavailable(RuntimeError):
+    """A motor service command was refused by an idle precondition."""
+
+
 class MotorCutCalibrationHelper:
     def __init__(self, replacement):
         self.replacement = replacement
@@ -1766,7 +1770,9 @@ class MotorControlDebugSurfaceMixin:
 
     def cmd_MOTOR_RETRY_STARTUP(self, gcmd):
         try:
+            self._require_startup_not_running()
             self._require_service_idle()
+            self._require_startup_not_running()
             self._invalidate_axes_homing(self.kinematic_axes, strict=True)
             self._begin_startup(force=True, allow_auto_retry=False)
         except Exception as exc:
@@ -4521,11 +4527,17 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             self._protection_poll_timer, self.reactor.NEVER
         )
 
+    def _require_startup_not_running(self):
+        if self._startup_started and not self._startup_complete:
+            raise MotorServiceUnavailable("Motor startup is already running")
+
     def _begin_startup(
         self, force: bool = False, allow_auto_retry: bool = True
     ):
         if self._startup_started and not force:
             return
+        if force:
+            self._require_startup_not_running()
         self._reset_startup_state(reset_retry_state=True)
         self._startup_allow_auto_retry = allow_auto_retry
         when = self.reactor.monotonic()
@@ -4748,22 +4760,27 @@ class MotorControl(MotorControlDebugSurfaceMixin):
 
     def _require_service_idle(self, require_disabled=True):
         if self.printer.is_shutdown():
-            raise RuntimeError("Motor service is unavailable after shutdown")
+            raise MotorServiceUnavailable(
+                "Motor service is unavailable after shutdown")
         if self._is_homing_context_active() or self._fault_cleanup_pending:
-            raise RuntimeError("Motor service is unavailable during homing")
+            raise MotorServiceUnavailable(
+                "Motor service is unavailable during homing")
         now = self.reactor.monotonic()
         stats = self.printer.lookup_object("print_stats", None)
         if stats is not None and stats.get_status(now).get("state") in (
                 "printing", "paused"):
-            raise RuntimeError("Motor service is unavailable during a print")
+            raise MotorServiceUnavailable(
+                "Motor service is unavailable during a print")
         toolhead = self.printer.lookup_object("toolhead")
         print_time, estimated, empty = toolhead.check_busy(now)
         if not empty or print_time > estimated:
-            raise RuntimeError("Motor service requires an idle motion queue")
+            raise MotorServiceUnavailable(
+                "Motor service requires an idle motion queue")
         toolhead.flush_step_generation()
         enabled = self.printer.lookup_object("stepper_enable").get_status(now)
         if require_disabled and any(enabled["steppers"].values()):
-            raise RuntimeError("Disable motors before motor service")
+            raise MotorServiceUnavailable(
+                "Disable motors before motor service")
 
     def _is_homing_context_active(self) -> bool:
         session = self._get_homing_session_state()
@@ -5095,10 +5112,16 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                 level=logging.exception,
             )
             return eventtime + FAULT_CLEANUP_RETRY_DELAY
+        # Consume this batch before serial operations can yield. A new
+        # fault (even on the same axis) belongs to the next batch.
         axes = tuple(sorted(self._fault_cleanup_axes))
-        invalidate_axes = axes
+        self._fault_cleanup_axes.clear()
         startup_fault = self._fault_cleanup_startup_fault
-        if self._fault_cleanup_homing_fault:
+        homing_fault = self._fault_cleanup_homing_fault
+        self._fault_cleanup_startup_fault = False
+        self._fault_cleanup_homing_fault = False
+        invalidate_axes = axes
+        if homing_fault:
             invalidate_axes = tuple(
                 sorted(set(self.kinematic_axes).union(axes))
             )
@@ -5193,6 +5216,10 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             else:
                 _klog("%s", startup_result_msg, level=logging.warning)
             self.gcode.respond_info(startup_result_msg)
+        # update_timer() cannot rearm a timer while its callback is
+        # running. Explicitly return another deadline for new requests.
+        if self._fault_cleanup_axes and not self.printer.is_shutdown():
+            return self.reactor.monotonic() + FAULT_CLEANUP_RETRY_DELAY
         self._fault_cleanup_pending = False
         self._fault_cleanup_axes.clear()
         self._fault_cleanup_homing_fault = False
@@ -5370,10 +5397,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         # macro runs later through the reactor.
         try:
             if not self.pause_resume.pause_command_sent:
-                self.pause_resume.send_pause_command()
-                self.reactor.register_async_callback(
-                    lambda e: self.gcode.run_script("PAUSE")
-                )
+                self.pause_resume.request_fault_pause()
         except Exception:
             _klog(
                 "failed requesting pause for recoverable fault",
@@ -5972,7 +5996,10 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             raise gcmd.error(str(exc))
 
     def cmd_CALIBRATE_CUT_POS(self, gcmd):
-        self._require_service_idle(require_disabled=False)
+        try:
+            self._require_service_idle(require_disabled=False)
+        except MotorServiceUnavailable as exc:
+            raise gcmd.error("CALIBRATE_CUT_POS did not start: %s" % exc)
         return self.cut_calibration.run_gcode(gcmd)
 
     def cmd_MOTOR_CALIBRATE(self, gcmd):

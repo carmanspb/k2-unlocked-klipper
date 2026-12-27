@@ -42,16 +42,38 @@ class RunoutHelper:
             desc=self.cmd_SET_FILAMENT_SENSOR_help)
     def _handle_ready(self):
         self.min_event_systime = self.reactor.monotonic() + 2.
-    def _runout_event_handler(self, eventtime):
-        # Pausing from inside an event requires that the pause portion
-        # of pause_resume execute immediately.
+    def _runout_event_handler(self, eventtime, print_started=None):
+        # A delayed SD runout belongs to the print that reported it.
+        # Non-SD printing retains the upstream host-driven behavior.
+        stats = self.printer.lookup_object('print_stats', None)
+        pause = self.printer.lookup_object('pause_resume', None)
+        def same_print():
+            return (stats is not None
+                    and stats.print_start_time == print_started
+                    and stats.state in ('printing', 'paused')
+                    and not (pause is not None
+                             and pause.cancel_request_pending))
+        if print_started is not None and not same_print():
+            self.min_event_systime = self.reactor.monotonic() + self.event_delay
+            return
+        # Reserve SD pause before yielding for the configured delay.
         pause_prefix = ""
         if self.runout_pause:
-            pause_resume = self.printer.lookup_object('pause_resume')
-            pause_resume.send_pause_command()
+            pause.send_pause_command()
             pause_prefix = "PAUSE\n"
-            self.printer.get_reactor().pause(eventtime + self.pause_delay)
-        self._exec_gcode(pause_prefix, self.runout_gcode)
+            self.reactor.pause(eventtime + self.pause_delay)
+        if print_started is None:
+            self._exec_gcode(pause_prefix, self.runout_gcode)
+            return
+        try:
+            with self.gcode.get_mutex():
+                if same_print():
+                    self.gcode.run_script_from_command(
+                        pause_prefix + self.runout_gcode.render() + "\nM400")
+        except Exception:
+            logging.exception("Script running error")
+        finally:
+            self.min_event_systime = self.reactor.monotonic() + self.event_delay
     def _insert_event_handler(self, eventtime):
         self._exec_gcode("", self.insert_gcode)
     def _exec_gcode(self, prefix, template):
@@ -91,7 +113,10 @@ class RunoutHelper:
             logging.info(
                 "Filament Sensor %s: runout event detected, Time %.2f" %
                 (self.name, now))
-            self.reactor.register_callback(self._runout_event_handler)
+            stats = self.printer.lookup_object('print_stats', None)
+            started = stats.print_start_time if stats is not None else None
+            self.reactor.register_callback(
+                lambda now: self._runout_event_handler(now, started))
     def get_status(self, eventtime):
         return {
             "filament_detected": bool(self.filament_present),

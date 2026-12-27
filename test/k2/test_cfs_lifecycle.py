@@ -3,6 +3,7 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import configparser
 from pathlib import Path
+from contextlib import nullcontext
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -22,12 +23,14 @@ class CFSLifecycleTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.printer = printer = EventPrinter()
         printer.gcode.error = RuntimeError
+        printer.gcode.get_mutex.return_value = nullcontext()
         printer.get_start_args = lambda: {
             'config_file': str(Path(self.directory.name) / 'printer.cfg')}
         printer.reactor.register_callback = (
             printer.reactor.register_async_callback)
         printer.objects['pause_resume'].is_paused = False
         printer.objects['pause_resume'].pause_command_sent = False
+        printer.objects['pause_resume'].cancel_request_pending = False
         printer.objects['extended_zone_transform'] = mock.Mock()
         parser = configparser.RawConfigParser()
         parser.read_dict({'box': {}, 'printer': {'kinematics': 'corexy'},
@@ -344,6 +347,42 @@ class CFSLifecycleTests(unittest.TestCase):
         driver.query_rfid_records.assert_not_called()
         driver.force_rfid_read.assert_not_called()
 
+    def test_old_percentage_cannot_be_applied_after_replacement(self):
+        b = self.box
+        driver = mock.Mock()
+        b.drivers = {1: driver}
+        b.rfid_presence[1] = 1
+        b.rfid_identified.add(0)
+        driver.query_rfid_records.return_value = SimpleNamespace(
+            status=0, records={"A": "X" * 40})
+
+        def replace_spool(*args, **kwargs):
+            b._rfid_removed(0)
+            return SimpleNamespace(status=0, values={"A": 41})
+
+        driver.query_rfid_remaining.side_effect = replace_spool
+        b._mirror_rfid_remaining(1, driver, 1)
+        self.assertNotIn(0, b.rfid_percent)
+
+    def test_stale_reclaim_does_not_reconnect_new_generation(self):
+        b = self.box
+        b.drivers_ready = True
+        b.drivers = {1: mock.Mock()}
+        b.box_ids = {1: bytes(range(1, 13))}
+        b.box_misses[1] = box.OFFLINE_POLLS
+        b.serial = mock.Mock()
+
+        def reclaim(*args, **kwargs):
+            b._connection_generation += 1
+            return 1, []
+
+        with mock.patch.object(b, "_homing", return_value=False), \
+                mock.patch.object(b.address_manager, "reclaim",
+                                  side_effect=reclaim), \
+                mock.patch.object(b, "_box_reconnected") as reconnect:
+            b._reconnect_lost_boxes(100.)
+        reconnect.assert_not_called()
+
     def test_replacement_starts_unknown_without_losing_runout_source(self):
         driver = mock.Mock()
         self.box.drivers = {1: driver}
@@ -543,7 +582,7 @@ class CFSLifecycleTests(unittest.TestCase):
         self.assertFalse(self.box.runout_defer_active)
         self.assertIsNone(self.box._deferred_runout_handler)
         self.box._observe_sd_line(';TYPE:Internal infill')
-        self.printer.gcode.run_script.assert_called_once_with(
+        self.printer.gcode.run_script_from_command.assert_called_once_with(
             '_RUNOUT_REFILL\nM400')
 
     def test_sensor_runout_after_cancel_does_not_pause_an_idle_printer(self):
@@ -557,6 +596,7 @@ class CFSLifecycleTests(unittest.TestCase):
         helper.runout_pause = True
         helper.filament_present = True
         self.printer.gcode.run_script.reset_mock()
+        self.printer.gcode.run_script_from_command.reset_mock()
 
         # Service motion still reports idle_timeout=Printing after cancel.
         helper.note_filament_present(110., False)
@@ -564,6 +604,7 @@ class CFSLifecycleTests(unittest.TestCase):
 
         pause.send_pause_command.assert_not_called()
         self.printer.gcode.run_script.assert_not_called()
+        self.printer.gcode.run_script_from_command.assert_not_called()
         self.assertEqual(stats.state, 'cancelled')
         self.assertLess(helper.min_event_systime, self.printer.reactor.NEVER)
         self.assertIs(self.box._print_idle(mock.Mock()),
@@ -580,6 +621,7 @@ class CFSLifecycleTests(unittest.TestCase):
         helper.runout_pause = True
         helper.filament_present = True
         self.printer.gcode.run_script.reset_mock()
+        self.printer.gcode.run_script_from_command.reset_mock()
         events = []
         for name in ('runout', 'insert'):
             self.printer.register_event_handler(
@@ -595,6 +637,7 @@ class CFSLifecycleTests(unittest.TestCase):
         self.assertEqual(events, ['runout', 'insert'])
         pause.send_pause_command.assert_not_called()
         self.printer.gcode.run_script.assert_not_called()
+        self.printer.gcode.run_script_from_command.assert_not_called()
         self.assertTrue(pause.is_paused)
         self.assertEqual(stats.state, 'paused')
 
@@ -606,13 +649,14 @@ class CFSLifecycleTests(unittest.TestCase):
         helper.runout_pause = True
         helper.filament_present = True
         self.printer.gcode.run_script.reset_mock()
+        self.printer.gcode.run_script_from_command.reset_mock()
 
         helper.note_filament_present(110., False)
         self.printer.reactor.callbacks.pop()(110.)
 
         pause = self.printer.objects['pause_resume']
         pause.send_pause_command.assert_called_once()
-        self.printer.gcode.run_script.assert_called_once_with(
+        self.printer.gcode.run_script_from_command.assert_called_once_with(
             'PAUSE\n_RUNOUT_REFILL\nM400')
 
     def install_deferred_runout_sensor(self, external=False):
@@ -646,6 +690,23 @@ class CFSLifecycleTests(unittest.TestCase):
         printer.reactor.callbacks.pop()(103.)
         return helper, extruder
 
+    def test_stale_sensor_callback_does_not_cancel_replacement_runout(self):
+        helper, _ = self.install_deferred_runout_sensor()
+        stats = self.printer.objects['print_stats']
+        old_started = stats.print_start_time
+        stats.note_cancel()
+        stats.reset()
+        self.printer.reactor.pause(120.)
+        stats.note_start()
+        # New print now owns its own armed runout.
+        self.box.runout_defer_active = True
+        self.box._deferred_runout_handler = mock.Mock()
+        current_handler = self.box._deferred_runout_handler
+        for started in (old_started, None):
+            helper._runout_event_handler(121., started)
+            self.assertTrue(self.box.runout_defer_active)
+            self.assertIs(self.box._deferred_runout_handler, current_handler)
+
     def test_runout_distance_fallback_counts_executed_net_extrusion(self):
         helper, extruder = self.install_deferred_runout_sensor()
         extruder.find_past_position.return_value = 80.
@@ -657,7 +718,7 @@ class CFSLifecycleTests(unittest.TestCase):
         extruder.find_past_position.return_value = 150.
         self.assertEqual(self.box._poll_deferred_runout(106.),
                          self.printer.reactor.NEVER)
-        self.printer.gcode.run_script.assert_called_once_with(
+        self.printer.gcode.run_script_from_command.assert_called_once_with(
             'BOX_RUNOUT_CHECK\nM400')
         self.assertFalse(self.box.runout_defer_active)
 

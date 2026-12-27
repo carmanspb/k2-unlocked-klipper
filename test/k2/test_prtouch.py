@@ -498,6 +498,26 @@ class PRTouchTests(unittest.TestCase):
             'BOX_GO_TO_WASTEBIN', 'M109 S175', 'NOZZLE_CLEAN RETURN=0',
             'M109 S140', 'NOZZLE_CLEAN RETURN=0 SCRUB=0', 'M104 S0'])
 
+    def test_cooldown_and_bed_wait_share_one_final_wipe(self):
+        for delay in (0., 1.):
+            with self.subTest(delay=delay):
+                self.build()
+                reactor = self.wrapper.reactor
+                run = self.printer.gcode.run_script_from_command
+
+                def finish():
+                    run('TEST_FINISH_WARMUP')
+                    reactor.pause(reactor.monotonic() + delay)
+
+                with self.wrapper._nozzle_ready_for_touch(
+                        mock.Mock(), clean_temp=175., wait_at_wastebin=finish):
+                    run('TEST_CONTACT')
+                commands = [c.args[0] for c in run.call_args_list]
+                self.assertEqual(commands, [
+                    'BOX_GO_TO_WASTEBIN', 'M109 S175', 'NOZZLE_CLEAN RETURN=0',
+                    'M109 S140', 'TEST_FINISH_WARMUP',
+                    'NOZZLE_CLEAN RETURN=0 SCRUB=0', 'TEST_CONTACT', 'M104 S0'])
+
     def test_precise_clean_restores_nozzle_target_after_failure(self):
         self.printer.objects['toolhead'].get_status.return_value = {
             'homed_axes': 'xyz'}
@@ -533,7 +553,7 @@ class PRTouchTests(unittest.TestCase):
         self.assertEqual(commands, [
             'BED_MESH_CLEAR', 'M140 S40', 'HOME_IF_NEEDED AXIS=XYZ',
             *self.TOUCH_CLEAN[:-1], 'M190 S40',
-            'NOZZLE_CLEAN RETURN=0 SCRUB=0', 'Z_TILT_ADJUST_BASE SAMPLES=3',
+            'Z_TILT_ADJUST_BASE SAMPLES=3',
             'HOME_Z_PRECISE CLEAN=0', 'M104 S0'])
         self.box.service_zone.manual_move.assert_called_once_with(
             [175., 175., None, None], 30.)
@@ -571,6 +591,8 @@ class PRTouchTests(unittest.TestCase):
                 self.box.service_zone.manual_move.assert_not_called()
                 self.printer.gcode.run_script_from_command(
                     'TEST_FINISH_WARMUP')
+                reactor = self.wrapper.reactor
+                reactor.pause(reactor.monotonic() + .25)
 
             prepare(finish)
 
@@ -698,7 +720,8 @@ class PRTouchTests(unittest.TestCase):
 
     def test_precise_home_does_not_stack_hop_on_clearance(self):
         self.printer.objects['k2_homing_sequence'] = mock.Mock(
-            travel_clearance=30., xy_service_speed=120.)
+            clearance=7., travel_clearance=30., xy_service_speed=120.,
+            has_trusted_z=lambda: False)
         self.printer.objects['z_align'] = mock.Mock(rise_slow_speed=10.)
         self.wrapper._check_operation = mock.Mock()
         self.wrapper._multi_sample_probe_z = mock.Mock(
@@ -714,6 +737,7 @@ class PRTouchTests(unittest.TestCase):
         self.assertEqual(moves[0].args[1], 120.)
         self.assertIsNone(moves[0].args[0][2])
         self.assertEqual(len(moves), 2)
+        self.assertEqual(moves[1].args[0][2], 7.)
         self.assertEqual(moves[1].args[1], self.wrapper.lift_speed)
         toolhead.get_position.return_value = [120., 130., 30., 0.]
         self.wrapper.stage_contact_approach(toolhead)
@@ -731,6 +755,7 @@ class PRTouchTests(unittest.TestCase):
         command = mock.Mock(error=RuntimeError)
         command.get_float.side_effect = lambda key, default=None, **kw: default
         wrapper._cmd_HOME_Z_PRECISE(command, current_xy=True)
+        self.assertEqual(toolhead.manual_move.call_args.args[0][2], 5.)
         rewritten = toolhead.set_position.call_args.args[0]
         self.assertAlmostEqual(rewritten[2], 4.7)
         for call in toolhead.manual_move.call_args_list:

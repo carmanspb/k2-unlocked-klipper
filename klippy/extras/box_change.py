@@ -590,8 +590,15 @@ class BoxChangeEngine:
             else None
         )
 
+        # A reconnect may overlap a T command. Keep the file's change
+        # pending for RESUME just as for an unverified live state.
+        blocker = self.box.startup_blocker()
+        if blocker and (within_resume or not self._is_print_file_command()):
+            raise gcmd.error("[CFS]: " + blocker)
         read_error = None
         try:
+            if blocker:
+                raise RuntimeError(blocker)
             live = self.box.read_live_state()
             if live.loaded_slot is None:
                 raise RuntimeError("CFS loaded-slot state is unavailable")
@@ -1026,7 +1033,8 @@ class BoxChangeEngine:
             self._finish_runout(request)
             self._check_abort(fault_generation)
         except Exception as exc:
-            self._restore_pre_box_target(request)
+            if not self.pause_resume.cancel_request_pending:
+                self._restore_pre_box_target(request)
             try:
                 return self._pause_runout(
                     gcmd,
@@ -1065,6 +1073,9 @@ class BoxChangeEngine:
         if metadata["stock_cfs_commands"] and not self.box.has_stock_cfs_macro:
             raise gcmd.error(STOCK_CFS_ERROR)
 
+        for warning in metadata["metadata_warnings"]:
+            self._info(gcmd, "Slicer metadata: " + warning)
+
         self.matrix = metadata["matrix"]
         self.purge_in_prime_tower = metadata["purge_in_prime_tower"]
         self.temp_print = metadata["temp_print"]
@@ -1080,9 +1091,16 @@ class BoxChangeEngine:
             raise gcmd.error("Wait for CFS discovery before starting the print")
         use_external = source == "EXTERNAL"
         if source == "AUTO" and self.mapping_filename is None:
-            use_external = not self.box.drivers or (
-                self.box.read_live_state().loaded_slot == self.box.external_slot
-            )
+            try:
+                use_external = not self.box.drivers or (
+                    self.box.read_live_state().loaded_slot
+                    == self.box.external_slot
+                )
+            except box_protocol.BoxError as exc:
+                raise gcmd.error(
+                    "[CFS]: The print did not start because the loaded "
+                    "filament could not be checked: %s" % exc
+                )
         if source == "CFS" and not self.box.drivers:
             raise gcmd.error("No CFS was discovered for this print")
         if use_external:
@@ -1551,9 +1569,10 @@ class BoxChangeEngine:
             ):
                 raise gcmd.error("[CFS]: " + self.recovery_instruction())
         except Exception:
-            self.gcode.run_script_from_command(
-                "M104 S%g" % self.box.pause_standby_temperature
-            )
+            if not self.pause_resume.cancel_request_pending:
+                self.gcode.run_script_from_command(
+                    "M104 S%g" % self.box.pause_standby_temperature
+                )
             raise
         return True
 
@@ -2016,6 +2035,7 @@ class BoxChangeEngine:
                             clog_epoch,
                             fault_generation,
                             done=purged,
+                            final_batch=False,
                         )
                         remaining -= amount
                     # The end still has to pass the extruder gears.
@@ -2452,6 +2472,7 @@ class BoxChangeEngine:
         done=0.0,
         fan_after=0.0,
         scrub_intermediate=True,
+        final_batch=True,
     ):
         """Purge in chunks, releasing each blob and wiping the final chunk.
 
@@ -2471,7 +2492,7 @@ class BoxChangeEngine:
             self._check_abort(fault_generation, clog_epoch)
             self.box.flush_clean_snap(
                 fan_after=fan_after if index == chunks - 1 else 0.0,
-                final_chunk=index == chunks - 1,
+                final_chunk=final_batch and index == chunks - 1,
                 scrub_intermediate=scrub_intermediate,
             )
             done += distance / chunks
@@ -2869,6 +2890,8 @@ class BoxChangeEngine:
 
     def _stop_for_user(self, gcmd, request, step, raise_error=False):
         request.last_error = step.reason
+        if request.print_context and self.pause_resume.cancel_request_pending:
+            return False
         if request.runout_recovery:
             self._restore_pre_box_target(request)
         if request.print_context:
@@ -2887,6 +2910,8 @@ class BoxChangeEngine:
             if paused or not self.box.pause_print(
                 release_extruder=step.release_extruder, after_pause=after_pause
             ):
+                if self.pause_resume.cancel_request_pending:
+                    return False
                 if step.release_extruder:
                     self._release_extruder()
                 if after_pause is not None:
@@ -2908,7 +2933,8 @@ class BoxChangeEngine:
         return False
 
     def _show_filament_prompt(self, request, instruction):
-        if request is not self.pending or not self._is_print_paused():
+        if (request is not self.pending or not self._is_print_paused()
+                or self.pause_resume.cancel_request_pending):
             return
         self.filament_prompt_open = True
         for action in (
@@ -2931,7 +2957,8 @@ class BoxChangeEngine:
         self, gcmd, request, exc, fault_generation, raise_error=False
     ):
         request.last_error = str(exc)
-        if request.runout_recovery:
+        if (request.runout_recovery
+                and not self.pause_resume.cancel_request_pending):
             self._restore_pre_box_target(request)
         # Retract, cut, and unload act on the outgoing slot, not the target.
         if (
@@ -2946,6 +2973,12 @@ class BoxChangeEngine:
             request.last_error,
         )
         if request.print_context:
+            if self.pause_resume.cancel_request_pending:
+                self._op_stop("failed")
+                if raise_error:
+                    raise gcmd.error("[CFS]: " + message)
+                self._warn(message)
+                return False
             self.block_resume(message)
             self._op_stop("failed")
             if not self._is_print_paused():
@@ -3012,6 +3045,8 @@ class BoxChangeEngine:
         skip_retract_wipe=False,
         action=LOAD_FILAMENT_ACTION,
     ):
+        if self.pause_resume.cancel_request_pending:
+            return False
         target = (
             self.pending.target
             if self.pending is not None
@@ -3031,7 +3066,11 @@ class BoxChangeEngine:
         if not self.box.pause_print(
             synchronous=True, skip_retract_wipe=skip_retract_wipe
         ):
+            if self.pause_resume.cancel_request_pending:
+                return False
             raise RuntimeError("PAUSE did not settle before runout recovery")
+        if self.pause_resume.cancel_request_pending:
+            return False
         if feed_tail:
             self._feed_runout_tail(gcmd)
         return False

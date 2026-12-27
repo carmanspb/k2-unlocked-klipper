@@ -33,7 +33,6 @@ class PrintWarmup:
             "active_chamber_heat_threshold", 40., minval=0.)
         config.getfloat("idle_chamber_exhaust_target", 35., minval=0.)
         config.getfloat("chamber_exhaust_headroom", 2., minval=0.)
-        self.cancelled = False
         self.gcode = self.printer.lookup_object("gcode")
         self.gcode.register_command(
             "PRINT_WARMUP", self.cmd_PRINT_WARMUP,
@@ -41,11 +40,17 @@ class PrintWarmup:
         self.gcode.register_command(
             "WAIT_FOR_CHAMBER", self.cmd_WAIT_FOR_CHAMBER,
             desc="Wait for the active chamber target with the model timeout")
-        self.printer.register_event_handler(
-            "pause_resume:cancel_requested", self._cancel)
+    def _cancel_requested(self):
+        pause = self.printer.lookup_object("pause_resume", None)
+        sd = self.printer.lookup_object("virtual_sdcard", None)
+        # Only interrupt the actual SD-driven print warmup. A user-defined
+        # CANCEL_PRINT macro may itself use these commands for cleanup.
+        return (pause is not None and pause.cancel_request_pending
+                and sd is not None and sd.is_dispatching_print_warmup())
 
-    def _cancel(self):
-        self.cancelled = True
+    def _check_cancel(self):
+        if self._cancel_requested():
+            raise PrintCancelled("Print warmup cancelled")
 
     def _wait(self, gcmd, timeout, ready, error):
         now = self.reactor.monotonic()
@@ -53,8 +58,7 @@ class PrintWarmup:
         while True:
             if self.printer.is_shutdown():
                 raise gcmd.error("Printer shut down during warmup")
-            if self.cancelled:
-                raise PrintCancelled("Print warmup cancelled")
+            self._check_cancel()
             if ready(now):
                 return
             if now >= deadline:
@@ -79,7 +83,7 @@ class PrintWarmup:
         assist = self.printer.lookup_object("k2_print_warmup chamber_assist")
         chamber = self.printer.lookup_object("heaters").lookup_heater(
             "chamber_heater")
-        self.cancelled = False
+        self._check_cancel()
 
         def ready(now):
             temperature, setpoint = chamber.get_temp(now)
@@ -122,8 +126,8 @@ class PrintWarmup:
                     self.reactor.monotonic())["homed_axes"]
                 if "z" not in homed:
                     raise gcmd.error("Home Z before parking the bed for warmup")
-        self.cancelled = False
         try:
+            self._check_cancel()
             self.gcode.run_script_from_command("M141 S%.3f" % chamber_target)
             if chamber_assist is not None and self._heat_chamber(
                     gcmd, bed, bed_target, chamber_target, chamber_assist,
@@ -252,7 +256,7 @@ class PrintWarmup:
 
         def sample(now):
             nonlocal setpoint_changed
-            if self.cancelled or self.printer.is_shutdown():
+            if self._cancel_requested() or self.printer.is_shutdown():
                 return self.reactor.NEVER
             if bed.get_temp(now)[1] != target:
                 setpoint_changed = True

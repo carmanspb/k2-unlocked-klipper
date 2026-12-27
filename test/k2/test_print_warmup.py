@@ -32,6 +32,10 @@ class PrintWarmupTest(unittest.TestCase):
     def setUp(self):
         self.printer = printer = EventPrinter()
         printer.command_error = RuntimeError
+        printer.objects["pause_resume"].cancel_request_pending = False
+        self.sd = printer.objects["virtual_sdcard"] = mock.Mock()
+        self.sd.is_dispatching_print_warmup.return_value = True
+        self.sd.get_status.return_value = {"progress": 0.}
         printer.is_shutdown = lambda: False
         printer.objects["gcode"] = mock.Mock()
         self.reactor = mock.Mock()
@@ -296,11 +300,14 @@ class PrintWarmupTest(unittest.TestCase):
                         sample = self.reactor.register_timer.call_args.args[0]
                         sample(0.)
                     self.advance(400.)
-                    self.warmup._cancel()
+                    self.printer.objects[
+                        "pause_resume"].cancel_request_pending = True
                     finish()
 
                 with self.assertRaises(PrintCancelled):
                     self.warmup.warmup(mock.Mock(), 70., chamber, True, prepare)
+                self.printer.objects[
+                    "pause_resume"].cancel_request_pending = False
                 self.advance(0.)
 
     def test_chamber_wait_is_only_visible_when_preparation_waits_for_it(self):
@@ -428,9 +435,27 @@ class PrintWarmupTest(unittest.TestCase):
         self.heaters.turn_off_all_heaters.assert_called_once()
         self.auxiliary.fan.set_speed_from_command.assert_any_call(0.)
 
+    def test_cancel_before_warmup_is_not_lost(self):
+        self.printer.command_error = CommandError
+        self.printer.objects["pause_resume"].cancel_request_pending = True
+        with self.assertRaises(PrintCancelled):
+            self.run_warmup(65.)
+        self.bed.set_temp.assert_not_called()
+        self.heaters.turn_off_all_heaters.assert_called_once()
+        # The next manual command can run once cancellation has returned.
+        self.printer.objects["pause_resume"].cancel_request_pending = False
+        self.run_warmup(65.)
+        self.bed.set_temp.assert_called_once_with(65.)
+
+    def test_manual_warmup_does_not_abort_cancel_cleanup(self):
+        self.printer.objects["pause_resume"].cancel_request_pending = True
+        self.sd.is_dispatching_print_warmup.return_value = False
+        self.run_warmup(0.)
+        self.heaters.turn_off_all_heaters.assert_not_called()
+
     def test_cancel_interrupts_soak_and_turns_off_heaters(self):
         def cancel(now):
-            self.printer.send_event("pause_resume:cancel_requested")
+            self.printer.objects["pause_resume"].cancel_request_pending = True
             return self.advance(now)
 
         self.reactor.pause.side_effect = cancel

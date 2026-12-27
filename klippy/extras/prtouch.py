@@ -19,7 +19,6 @@ from .k2_homing_sequence import (
     require_z_homing_allowed,
 )
 
-_POST_HOME_LIFT = 3.0
 _SCRUB_ROUND_TRIPS = 3
 _PRE_TOUCH_SLOW_START = 15.0
 
@@ -1206,23 +1205,28 @@ class PRTouchEndstopWrapper:
                     % clean_temp)
             self.gcode.run_script_from_command("M109 S%g" % clean_temp)
             self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=0")
-            if clean_temp > touch_temp:
+            cooled = clean_temp > touch_temp
+            if cooled:
                 self.gcode.respond_info(
                     "Cooling the nozzle to %g C before probing." % touch_temp)
                 with activity(self.printer, 'cooling_nozzle_to_probe'):
                     self.gcode.run_script_from_command(
                         "M109 S%g" % touch_temp)
-                # Remove anything deposited while cooling.
-                self.gcode.run_script_from_command(
-                    "NOZZLE_CLEAN RETURN=0 SCRUB=0")
+                if wait_at_wastebin is None:
+                    self.gcode.run_script_from_command(
+                        "NOZZLE_CLEAN RETURN=0 SCRUB=0")
             # Let the nozzle relax at the waste area after cleaning.
             toolhead.dwell(2.0)
             toolhead.wait_moves()
+            # Clear cooldown and warmup residue together before contact.
             if wait_at_wastebin is not None:
+                started = self.reactor.monotonic()
                 wait_at_wastebin()
-                # Clear residue from the time spent waiting over the bin.
-                self.gcode.run_script_from_command(
-                    "NOZZLE_CLEAN RETURN=0 SCRUB=0")
+                # One warmup poll distinguishes a wait from command overhead.
+                waited = self.reactor.monotonic() - started >= .25
+                if cooled or waited:
+                    self.gcode.run_script_from_command(
+                        "NOZZLE_CLEAN RETURN=0 SCRUB=0")
             # Finish all cleaning before tilt or precise contact. Scrub
             # directly from the waste area; return only to the probe target.
             self._auto_scrub(gcmd, return_to_start=False)
@@ -1429,7 +1433,10 @@ class PRTouchEndstopWrapper:
             if sequence is not None:
                 hop_speed = self.lift_speed
                 if not z_was_unhomed and gcmd.get("Z_HOP", None) is None:
-                    hop_z = min(hop_z, sequence.travel_clearance)
+                    if not current_xy and sequence.has_trusted_z():
+                        hop_z = sequence.clearance
+                    else:
+                        hop_z = min(hop_z, sequence.travel_clearance)
             if hop_z > pos[2]:
                 toolhead.manual_move([None, None, hop_z], hop_speed)
             self._check_operation()
@@ -1452,10 +1459,11 @@ class PRTouchEndstopWrapper:
 
         self._check_operation()
         toolhead.set_position(pos, homing_axes="z")
-        pos = toolhead.get_position()
-        pos[2] = _POST_HOME_LIFT
+        clearance = (sequence.clearance if sequence is not None
+                     else DEFAULT_CLEARANCE)
         self._check_operation()
-        toolhead.manual_move([None, None, pos[2]], self.lift_speed)
+        toolhead.manual_move([None, None, clearance], self.lift_speed)
+        pos = toolhead.get_position()
         toolhead.wait_moves()
         gcode_move = self.printer.lookup_object("gcode_move", None)
         if gcode_move is not None:
@@ -1482,6 +1490,8 @@ class PRTouchEndstopWrapper:
                     self.thermal_expansion,
                 )
             )
+        if sequence is not None:
+            sequence.contact_completed()
         gcmd.respond_info(msg)
 
     def _retract_home_sample(self, gcmd):
@@ -1554,12 +1564,12 @@ class PRTouchEndstopWrapper:
             if not return_to_start:
                 sequence = self.printer.lookup_object("k2_homing_sequence")
                 align = self.printer.lookup_object("z_align", None)
-                if align is not None and travel_z > sequence.travel_clearance:
+                if align is not None and travel_z > sequence.center_height:
                     # Finish routed XY travel before arming the nozzle probe.
                     toolhead.wait_moves()
                     self._check_pad_contact(gcmd, toolhead, max_temperature)
                     align.perform_known_z_rise(
-                        sequence.travel_clearance, blow_off=False)
+                        sequence.center_height, blow_off=False)
                     self._check_pad_contact(gcmd, toolhead, max_temperature)
             self._zone_manual_move(
                 [None, None, clearance], self.lift_speed)

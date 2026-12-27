@@ -22,6 +22,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
 from extras import box_protocol
+from extras.box_protocol import BoxError
 from extras.box_addr import (
     ADDRESS_WEDGE_WARNING,
     MAX_ADDRESSES,
@@ -88,6 +89,8 @@ PATH_CONFLICT_TITLE = "Filament in more than one hub lane"
 # A CFS reply the poll could not use, though the box answered.
 _DRAINING = object()
 STATE_TIMEOUT = 5.0
+# Read attempts when a newer snapshot supersedes the sampled state.
+STATE_READ_ATTEMPTS = 3
 STATE_POLL = 0.1
 STATE_EVENT_DRAIN = 4
 LOAD_TIMEOUT = 45.0
@@ -156,6 +159,9 @@ CLEAN_MINIMUM_CRUISE_RATIO = 0.5
 CLEAN_LIMIT_SCV = 5
 CLEAN_SERPENTINE_Y_STEP = 2.0
 CLEAN_SCRAPER_PASSES = 3
+CLEAN_SHAKE_ROUND_TRIPS = 5
+CLEAN_SHAKE_WIDTH = 7.0
+CLEAN_SHAKE_VELOCITY = 400.0
 # Toolhead moves between the wastebin visits of a filament retry.
 DEFAULT_FILAMENT_RETRY_MOVES = "Y350, X300, Y50, X50"
 
@@ -266,8 +272,12 @@ def _join_and(items):
     return "%s and %s" % (", ".join(items[:-1]), items[-1])
 
 
-class BoxError(RuntimeError):
+class StaleBoxRead(BoxError):
     pass
+
+
+class NewerBoxState(StaleBoxRead):
+    """Only a newer snapshot superseded this read; read again."""
 
 
 @dataclass(frozen=True)
@@ -434,8 +444,15 @@ class BoxStore:
         key = str(name).strip().upper()
         if not key:
             raise ValueError("material is required")
-        self.data["materials"][key] = {"target_temp": int(target)}
-        self.save()
+        previous = self.data["materials"]
+        updated = dict(previous)
+        updated[key] = {"target_temp": int(target)}
+        self.data["materials"] = updated
+        try:
+            self.save()
+        except OSError:
+            self.data["materials"] = previous
+            raise
         return key
 
     def profile(self, key):
@@ -587,14 +604,39 @@ class BoxStore:
         if not normalized:
             raise ValueError("RFID code is required")
         clean = self._rfid_mappings({normalized: value})
-        self.data["rfid_mappings"][normalized] = clean[normalized]
-        self.save()
+        previous = self.data["rfid_mappings"]
+        updated = dict(previous)
+        updated[normalized] = clean[normalized]
+        self.data["rfid_mappings"] = updated
+        previous_materials = self.data["materials"]
+        material = clean[normalized]["material"]
+        target = clean[normalized]["target_temp"]
+        if target is not None and material not in previous_materials:
+            materials = dict(previous_materials)
+            materials[material] = {"target_temp": target}
+            self.data["materials"] = materials
+        try:
+            self.save()
+        except OSError:
+            self.data["rfid_mappings"] = previous
+            self.data["materials"] = previous_materials
+            raise
         return normalized
 
     def delete_rfid_mapping(self, code):
         normalized = self.catalog.normalize_code(code)
-        if self.data["rfid_mappings"].pop(normalized, None) is not None:
-            self.save()
+        if not normalized:
+            raise ValueError("RFID code is required")
+        previous = self.data["rfid_mappings"]
+        if normalized in previous:
+            updated = dict(previous)
+            del updated[normalized]
+            self.data["rfid_mappings"] = updated
+            try:
+                self.save()
+            except OSError:
+                self.data["rfid_mappings"] = previous
+                raise
         return normalized
 
     @property
@@ -676,6 +718,7 @@ class Box:
             "clean_chute_left_x", self.wastebin_x,
             minval=self.wastebin_x, below=self.clean_chute_right_x,
         )
+        self.clean_shake = config.getboolean("clean_shake", False)
         self.service_park_lift = config.getfloat(
             "service_park_lift", 5., above=0.)
         self.service_park_z_speed = config.getfloat(
@@ -751,6 +794,10 @@ class Box:
         self.drivers = {}
         self.box_ids = {}  # address -> UniID of each box online at enumeration
         self.address_errors = ()
+        self._discovering = set()
+        self._startup_pending = False
+        self._startup_error = None
+        self._stable_since = None
         self.drivers_ready = False
         self.snapshot = BoxSnapshot(loaded_slot=None)
         self.operation_depth = 0
@@ -877,6 +924,9 @@ class Box:
             self.printer.register_event_handler(
                 event, self._reset_runout_defer
             )
+        self.printer.register_event_handler(
+            "virtual_sdcard:before_start", self.require_cfs_ready
+        )
         # After reset_print_recovery, which clears the previous job's map.
         self.printer.register_event_handler(
             "virtual_sdcard:load_file", self._apply_next_print_map
@@ -1057,6 +1107,8 @@ class Box:
 
     def cmd_runout(self, gcmd):
         self.cancel_runout_defer()
+        if self.pause_resume.cancel_request_pending:
+            return False
         return self.change_engine.runout(gcmd)
 
     def _serial_ready(self, *args):
@@ -1089,8 +1141,12 @@ class Box:
         client = box_protocol.AutoAddressClient(self.serial)
         reactor = self.reactor
         self.address_manager.set_known_addresses(self.store.known_addresses)
+        # Show verified addresses as they arrive. Never expose a replacement
+        # identity before checking a retained print's topology.
+        self._discovering = set()
         result = self.address_manager.enumerate(
             client,
+            on_verified=None if preserve_topology else self._discovering.add,
             pause=lambda delay: reactor.pause(reactor.monotonic() + delay),
         )
         if (generation != self._connection_generation
@@ -1126,12 +1182,17 @@ class Box:
             )
             for address in sorted(self.box_ids)
         }
+        self._discovering.clear()
+        for address in result.online:
+            self.box_misses.pop(address, None)
         self.drivers_ready = False
+        self.box_last.clear()
+        self.rfid_presence.clear()
         self._initialize_rfid()
         if (generation != self._connection_generation
                 or self.printer.is_shutdown()):
-            self.drivers_ready = False
             return
+        self._begin_startup()
         self.drivers_ready = True
         self._register_t_commands()
         self.printer.send_event("box:ready")
@@ -1172,13 +1233,20 @@ class Box:
         original_handler = getattr(helper, "_runout_event_handler", None)
         if original_handler is not None:
 
-            def handler(eventtime):
+            def handler(eventtime, print_started=None):
                 # Toolhead inspection still updates the sensor, but only a
                 # running job needs an automatic runout action. Resume checks
                 # the filament path after a pause; idle_timeout also reports
                 # Printing during service motion after cancellation.
+                stats = self.printer.lookup_object("print_stats", None)
+                if (stats is not None
+                        and stats.print_start_time is not None
+                        and stats.print_start_time != print_started):
+                    # The replacement print may have its own runout armed.
+                    return
                 if (not self.change_engine._is_print_active()
-                        or self.change_engine._is_print_paused()):
+                        or self.change_engine._is_print_paused()
+                        or self.pause_resume.cancel_request_pending):
                     self.cancel_runout_defer()
                     return
                 if self._sensor_runout_taken:
@@ -1193,11 +1261,12 @@ class Box:
                         _klog("runout distance unavailable; using immediate "
                               "recovery", level=logging.exception)
                     else:
-                        self._deferred_runout_handler = original_handler
+                        self._deferred_runout_handler = (
+                            lambda now: original_handler(now, print_started))
                         self.reactor.update_timer(
                             self.runout_defer_timer, self.reactor.NOW)
                         return
-                return original_handler(eventtime)
+                return original_handler(eventtime, print_started)
 
             helper._runout_event_handler = handler
         original_note = getattr(helper, "note_filament_present", None)
@@ -1254,9 +1323,9 @@ class Box:
         marker = line.lstrip()
         if marker.upper().startswith(";TYPE:"):
             self.runout_feature = marker.split(":", 1)[1].strip().lower()
-        if self.runout_defer_active and "infill" in (
-            self.runout_feature or ""
-        ):
+        if (self.runout_defer_active
+                and not self.pause_resume.cancel_request_pending
+                and "infill" in (self.runout_feature or "")):
             _klog(
                 "runout defer dispatching BOX_RUNOUT_CHECK at feature=%s",
                 self.runout_feature,
@@ -1356,6 +1425,8 @@ class Box:
         self.drivers_ready = False
         self.snapshot = BoxSnapshot(loaded_slot=None)
         self.box_replies = {}
+        self._discovering = set()
+        self._startup_error = None
         self.box_last.clear()
         self.box_misses = {address: OFFLINE_POLLS for address in self.drivers}
         self.snapped = None
@@ -1400,6 +1471,7 @@ class Box:
             self._log_contained("status", exc, repeat=False)
             if self.last_status is not None:
                 return dict(self.last_status, data_ready=False,
+                            **self._unavailable_status(),
                             slots=[dict(slot, rfid_reading=False)
                                    for slot in self.last_status["slots"]],
                             print_locked_slots=None)
@@ -1437,12 +1509,19 @@ class Box:
         inventory["same_material"] = list(materials.values())
         return inventory
 
+    def _unavailable_status(self):
+        if not self.drivers_ready:
+            return self._startup_status()
+        return dict(cfs_ready=False, startup_phase="error",
+                    startup_error="Unable to read CFS status")
+
     def _empty_status(self):
         """Every field clients read unconditionally, nothing to show.
 
         Fluidd reads slots and load_path even when data_ready is false.
         """
         return {
+            **self._unavailable_status(),
             "api_version": API_VERSION,
             "api_revision": API_REVISION,
             "print_mapping_version": 1,
@@ -1497,6 +1576,7 @@ class Box:
         physical = self._slot_statuses(snap)
         slots = physical + [self._external_status(snap)]
         return {
+            **self._startup_status(),
             "api_version": API_VERSION,
             "api_revision": API_REVISION,
             # Legacy, frozen at 1: print mapping follows
@@ -1535,12 +1615,9 @@ class Box:
 
     def _boxes_status(self):
         """Per-CFS readings from the last poll, keyed by RS-485 address."""
-        if (self.box_replies is None
-                and not (self.rfid_forced or self.rfid_busy)):
-            return []
         boxes = []
-        for address in sorted(self.drivers):
-            online = self._box_online(address)
+        for address in sorted(self._discovering or self.drivers):
+            online = address in self._discovering or self._box_online(address)
             reply = self.box_last.get(address) if online else None
             status_code = reply.status if reply else None
             state_code = reply.box_state if reply else None
@@ -2107,9 +2184,92 @@ class Box:
                 % ", ".join("T%d" % tool for tool in sorted(used))
             )
 
-    def _check_print_targets(self, error, mapping):
+    def _begin_startup(self):
+        self._startup_pending = bool(self.drivers)
+        self._unsettled_since = None
+        self._stable_since = None
+        self._startup_error = None
+        if self.address_errors:
+            self._startup_error = (
+                "CFS discovery failed: %s. Check connections and restart "
+                "Klipper." % self.address_errors[0]
+            )
+
+    def _startup_observation(self, snap):
+        """Return a stable path signature, or a reason to keep polling."""
+        signature = []
+        for address in sorted(self.drivers):
+            reply = self.box_replies.get(address)
+            if not self._box_online(address):
+                return None, "CFS unit %d is offline" % address
+            if reply is None or reply.box_state is None:
+                return None, None
+            if reply.status != box_protocol.STATUS_OK or (
+                    reply.box_state == box_protocol.BOX_STATE_ERROR):
+                return None, "CFS unit %d: %s" % (
+                    address, box_protocol.status_name(reply.status))
+            if reply.box_state not in (box_protocol.BOX_STATE_IDLE,
+                                       box_protocol.BOX_STATE_PRINT):
+                return None, None
+            signature.append((address, reply.box_state, reply.downstream_mask))
+        if not snap.data_ready or snap.conflict:
+            return None, snap.filament_sensor_error
+        return (snap.slot_mask, tuple(signature)), None
+
+    def _observe_startup(self, snap):
+        if not self._startup_pending or self.address_errors:
+            return
+        signature, self._startup_error = self._startup_observation(snap)
+        now = self.reactor.monotonic()
+        if signature is None:
+            self._stable_since = None
+            # Concurrent startup preloads can light several hub sensors.
+            # Block admission immediately, but don't tell the user to pull
+            # filament during a transient conflict.
+            if self._unsettled_since is None:
+                self._unsettled_since = now
+            if (not self._startup_error
+                    and now - self._unsettled_since >= TOPOLOGY_POLL):
+                self._startup_error = snap.conflict or (
+                    "CFS is still busy. Check the units and filament paths.")
+            return
+        self._unsettled_since = None
+        # A six-byte IDLE reply may precede automatic spool preload by
+        # one idle poll. Confirm the same paths over two full intervals.
+        previous = self._stable_since
+        if (previous is None or previous[0] != signature
+                or now - previous[2] >= 2 * IDLE_POLL):
+            # Never count a stalled poll as confirmation.
+            self._stable_since = (signature, now, now)
+        elif now - previous[1] >= 2 * IDLE_POLL:
+            self._startup_pending = False
+        else:
+            self._stable_since = (signature, previous[1], now)
+
+    def _startup_status(self):
         if not self.drivers_ready:
-            raise error("[CFS]: Filament slots are not ready")
+            phase = "discovering"
+        elif self._startup_error:
+            phase = "error"
+        elif self._startup_pending:
+            phase = "initializing"
+        else:
+            phase = "ready"
+        return dict(cfs_ready=phase == "ready", startup_phase=phase,
+                    startup_error=self._startup_error)
+
+    def startup_blocker(self):
+        if not self._startup_status()["cfs_ready"]:
+            return self._startup_error or "CFS is initializing. Please wait."
+        return None
+
+    def require_cfs_ready(self):
+        reason = self.startup_blocker()
+        if reason:
+            raise self.gcode.error("[CFS]: " + reason)
+
+    def _check_print_targets(self, error, mapping):
+        self.require_cfs_ready()
         try:
             live = self.read_live_state()
         except Exception as exc:
@@ -2128,16 +2288,21 @@ class Box:
                 )
 
     def cmd_print_start(self, gcmd):
-        # A map from BOX_PRINT_MAP that no print used yet is replaced, not
-        # merged.
-        self.discard_next_print_map("cleared by BOX_PRINT_START")
+        if self.pause_resume.cancel_request_pending:
+            raise gcmd.error("Wait for print cancellation to finish")
+        self.require_cfs_ready()
         sd = self._print_idle(gcmd)
+        # A map from BOX_PRINT_MAP that no print used yet is replaced, not
+        # merged. Reject a busy printer before changing the staged map.
+        self.discard_next_print_map("cleared by BOX_PRINT_START")
         calibrate = sd.requested_calibration(gcmd)
         info = self._inspect_print(gcmd, sd)
         used = self._used_tools(gcmd.error, info["tools"])
         mapping = self._parse_print_map(gcmd)
         self._check_map_tools(gcmd.error, used, mapping)
         self._check_print_targets(gcmd.error, mapping)
+        if self.pause_resume.cancel_request_pending:
+            raise gcmd.error("Wait for print cancellation to finish")
         try:
             self._register_tools(used)
         except Exception as exc:
@@ -2294,7 +2459,10 @@ class Box:
     def cmd_confirm_external(self, gcmd):
         if self.change_engine._is_print_active():
             raise gcmd.error("Confirm the external spool while idle")
-        live = self.read_live_state()
+        try:
+            live = self.read_live_state()
+        except BoxError as exc:
+            raise gcmd.error("[CFS]: Unable to read CFS state: %s" % exc)
         if (live.loaded_slot != self.external_slot
                 or live.filament_detected is not True):
             raise gcmd.error("No external filament is loaded at the nozzle")
@@ -2379,7 +2547,9 @@ class Box:
             live = self.read_live_state()
             if (self.unload_after_print_enabled and stats.state == "printing"
                     and self.is_physical_slot(live.loaded_slot)):
-                self.finish_unload_job = stats.filename
+                self.finish_unload_job = (
+                    stats.filename, stats.print_start_time
+                )
                 return
         except Exception as exc:
             self._warn(
@@ -2390,21 +2560,36 @@ class Box:
         if self.finish_unload_job is None:
             return
         self.finish_unload_ready = True
-        self.reactor.register_callback(
-            lambda eventtime: self.gcode.run_script("CFS_FINISH_PRINT_UNLOAD")
-        )
+        job = self.finish_unload_job
+
+        def unload(eventtime):
+            with self.gcode.get_mutex():
+                if self.finish_unload_job is not job:
+                    return
+                try:
+                    self.gcode.run_script_from_command(
+                        "CFS_FINISH_PRINT_UNLOAD")
+                except self.gcode.error:
+                    # The command reports the failure and cools the nozzle.
+                    _klog("unload after print failed", level=logging.exception)
+
+        self.reactor.register_callback(unload)
 
     def _cancel_finish_unload(self, *args):
-        self.finish_unload_job = None
+        job, self.finish_unload_job = self.finish_unload_job, None
         self.finish_unload_ready = False
+        if job is not None and not self.printer.is_shutdown():
+            # Reset can select another file before the queued unload runs.
+            # Release the previous job's hot-nozzle handoff now.
+            self.gcode.run_script_from_command("M104 S0")
 
     def cmd_cfs_finish_print_unload(self, gcmd):
         if not self.finish_unload_ready:
             return
         stats = self.printer.lookup_object("print_stats")
-        job = self.finish_unload_job
-        self._cancel_finish_unload()
-        if stats.state != "complete" or stats.filename != job:
+        job, self.finish_unload_job = self.finish_unload_job, None
+        self.finish_unload_ready = False
+        if job is None or stats.state != "complete" or stats.filename != job[0]:
             return
         try:
             if self.unload_after_print_enabled:
@@ -2445,9 +2630,15 @@ class Box:
         # from, as a probe's nozzle_scrubber_gcode must.
         come_back = gcmd.get_int("RETURN", 0, minval=0, maxval=1)
         scrub_pad = bool(gcmd.get_int("SCRUB", 1, minval=0, maxval=1))
+        # Standalone cleaning never shakes unless explicitly requested.
+        shake = gcmd.get_int("SHAKE", None, minval=0, maxval=1)
+        options = {} if shake is None else {"shake": bool(shake)}
         toolhead = self.printer.lookup_object("toolhead")
+        if shake and toolhead.get_status(self.reactor.monotonic()).get(
+                "homed_axes") != "xyz":
+            raise gcmd.error("Home XYZ before shaking the nozzle")
         start = self._prepare_nozzle_clean(gcmd, come_back)
-        self.nozzle_clean(scrub_pad=scrub_pad)
+        self.nozzle_clean(scrub_pad=scrub_pad, **options)
         if come_back:
             # Cross the plate at clearance height, then restore contact Z.
             self._zone().manual_move(start[:2] + [None],
@@ -2702,28 +2893,33 @@ class Box:
                 raise gcmd.error("[CFS]: TARGET_TEMP must be 170..350")
         else:
             target = None
-        normalized = self.store.set_rfid_mapping(
-            code,
-            {
-                "material": material,
-                "brand": brand,
-                "name": name,
-                "target_temp": target,
-            },
-        )
-        if (
-            target is not None
-            and str(material).strip().upper() not in self.store.materials
-        ):
-            self.store.set_material(material, target)
-        self._apply_new_mapping(normalized)
+        try:
+            normalized = self.store.set_rfid_mapping(
+                code,
+                {
+                    "material": material,
+                    "brand": brand,
+                    "name": name,
+                    "target_temp": target,
+                },
+            )
+        except (BoxError, ValueError, OSError) as exc:
+            raise gcmd.error("[CFS]: RFID mapping failed: %s" % exc)
+        try:
+            self._apply_new_mapping(normalized)
+        except (BoxError, OSError) as exc:
+            raise gcmd.error(
+                "[CFS]: Mapping saved; slot update failed: %s" % exc)
         self._info(gcmd, "Saved RFID mapping %s" % normalized)
 
     def cmd_rfid_map_delete(self, gcmd):
         code = self._param(gcmd, "CODE")
         if not code:
             raise gcmd.error("[CFS]: CODE is required")
-        normalized = self.store.delete_rfid_mapping(code)
+        try:
+            normalized = self.store.delete_rfid_mapping(code)
+        except (ValueError, OSError) as exc:
+            raise gcmd.error("[CFS]: RFID mapping failed: %s" % exc)
         self._info(gcmd, "Deleted RFID mapping %s" % normalized)
 
     @staticmethod
@@ -2773,6 +2969,7 @@ class Box:
         each other, so it could hit what another box or the External spool
         has loaded.
         """
+        generation = self._connection_generation
         self.rfid_identified.clear()
         self.rfid_percent.clear()
         reading = self.rfid_startup_reading_enabled
@@ -2781,6 +2978,8 @@ class Box:
         for address, driver in sorted(self.drivers.items()):
             try:
                 local_mask = self._initialize_box_rfid(address, driver)
+                if generation != self._connection_generation:
+                    return
                 if reading:
                     hub = self._require_reply(
                         driver.query_hub_mask(timeout=0.5),
@@ -2792,10 +2991,14 @@ class Box:
                             address, driver, local_mask
                         )
             except Exception as exc:
+                if generation != self._connection_generation:
+                    return
                 clear = False
                 self._warn(
                     "RFID initialization failed on box %d: %s" % (address, exc)
                 )
+        if generation != self._connection_generation:
+            return
         startup_masks = {
             address: mask for address, mask in startup_masks.items() if mask
         }
@@ -2812,6 +3015,8 @@ class Box:
                 )
                 startup_masks = {}
         for address, mask in sorted(startup_masks.items()):
+            if generation != self._connection_generation:
+                return
             try:
                 self._force_rfid_results(
                     address, self.drivers[address], mask, "startup"
@@ -2820,20 +3025,30 @@ class Box:
                 self._warn(
                     "RFID initialization failed on box %d: %s" % (address, exc)
                 )
-        self.snapshot = replace(self.snapshot, slot_mask=self._presence_mask())
+        if generation == self._connection_generation:
+            self.snapshot = replace(
+                self.snapshot, slot_mask=self._presence_mask())
 
     def _initialize_box_rfid(self, address, driver):
         """Send the reader policy and take the presence baseline.
 
         At startup and when a box reconnects. Returns the inlet mask.
         """
+        generation = self._connection_generation
         self._set_rfid_policy(address, driver, self.rfid_insert_reading_enabled)
+        if generation != self._connection_generation:
+            raise BoxError("CFS connection changed during RFID initialization")
         slots = self._require_reply(
             driver.query_slot_mask(timeout=0.5),
             "box %d RFID presence baseline" % address,
         )
+        if generation != self._connection_generation:
+            raise BoxError("CFS connection changed during RFID initialization")
         local_mask = slots.value & 0x0F
         self.rfid_presence[address] = local_mask
+        if not self.drivers_ready:
+            self.snapshot = replace(
+                self.snapshot, slot_mask=self._presence_mask())
         self._restore_rfid_percentages(address, local_mask)
         return local_mask
 
@@ -2942,7 +3157,10 @@ class Box:
                 self._rfid_removed(slot)
 
     def _query_presence(self, address, driver):
+        generation = self._connection_generation
         reply = driver.query_slot_mask(timeout=0.5)
+        if generation != self._connection_generation:
+            return None
         if reply is not None and reply.status == box_protocol.STATUS_OK:
             self._reconcile_presence(address, reply.value)
         return reply
@@ -3053,6 +3271,7 @@ class Box:
         Presence and RFID work is contained: its failure never discards a
         reply the box sent, which would count the box as missed.
         """
+        generation = self._connection_generation
         if include_topology:
             self._contained(
                 "box %d presence" % address,
@@ -3061,13 +3280,19 @@ class Box:
                 driver,
             )
         for _attempt in range(STATE_EVENT_DRAIN):
+            if generation != self._connection_generation:
+                return None
             self._contained(
                 "box %d rfid watch" % address,
                 self._watch_pending_rfid,
                 address,
                 driver,
             )
+            if generation != self._connection_generation:
+                return None
             reply = driver.query_box_state(timeout=0.5)
+            if generation != self._connection_generation:
+                return None
             if reply is None:
                 return None
             if reply.slot_events is None:
@@ -3084,6 +3309,8 @@ class Box:
                 address,
                 driver,
             )
+            if generation != self._connection_generation:
+                return None
             self._contained(
                 "box %d slot events" % address,
                 self._handle_slot_events,
@@ -3210,8 +3437,8 @@ class Box:
                 return None
             profile["rfid_identified"] = True
         self._ensure_material(profile["material"], target)
-        self.unknown_rfid.pop(self._runtime_slot_key(slot), None)
         self.set_profile(slot, profile)
+        self.unknown_rfid.pop(self._runtime_slot_key(slot), None)
         return profile
 
     def _invalidate_spoolman(self, slot):
@@ -3269,6 +3496,9 @@ class Box:
             fields = unknown.get("fields")
             if not isinstance(fields, dict):
                 continue
+            display_slot = self._runtime_slot(slot)
+            if self.slot_print_edit_blocker(display_slot):
+                continue
             self._invalidate_spoolman(slot)
             self._apply_rfid_profile(slot, fields)
 
@@ -3288,7 +3518,13 @@ class Box:
 
     def _read_rfid_result(self, slot):
         self.rfid_busy.discard(slot)
+        generation = self.spoolman_generation
+        token = self.spoolman_tokens.get(self._runtime_slot_key(slot))
         sample = self._query_rfid_sample(slot)
+        if (generation != self.spoolman_generation
+                or token != self.spoolman_tokens.get(
+                    self._runtime_slot_key(slot))):
+            return "stale"
         if sample is None:
             return "error"
         record, fields = sample
@@ -3332,22 +3568,24 @@ class Box:
             ),
         )
         # A startup command can select several slots before the first poll.
+        generation = self._connection_generation
         self.rfid_forced = tools
         try:
-            self._require_reply(
-                driver.force_rfid_read(mask),
-                "box %d forced RFID read" % address,
-            )
+            reply = driver.force_rfid_read(mask)
         finally:
-            self.rfid_forced = ()
+            if self.rfid_forced is tools:
+                self.rfid_forced = ()
+        if generation != self._connection_generation:
+            raise BoxError("CFS connection changed during RFID read")
         if validate is not None:
             validate()
-        after = self._require_reply(
-            driver.query_rfid_records(mask, timeout=0.5),
-            "box %d post-RFID query" % address,
-        )
+        self._require_reply(reply, "box %d forced RFID read" % address)
+        after = driver.query_rfid_records(mask, timeout=0.5)
+        if generation != self._connection_generation:
+            raise BoxError("CFS connection changed during RFID read")
         if validate is not None:
             validate()
+        after = self._require_reply(after, "box %d post-RFID query" % address)
         applied = set()
         for local, slot in zip(selected, tools):
             name = box_protocol.RFID_SLOT_NAMES[local]
@@ -3413,13 +3651,23 @@ class Box:
         names = box_protocol.RFID_SLOT_NAMES
         if not present:
             return
+        generation = self.spoolman_generation
+        tokens = dict(self.spoolman_tokens)
+
+        def current(local):
+            slot = self._global_slot(address, local)
+            key = self._runtime_slot_key(slot)
+            return (generation == self.spoolman_generation
+                    and tokens.get(key) == self.spoolman_tokens.get(key))
+
         records = driver.query_rfid_records(present, timeout=0.5)
         if records is None or records.status != box_protocol.STATUS_OK:
             return
         held = 0
         for local in range(SLOTS_PER_BOX):
             bit = 1 << local
-            if not present & bit or names[local] not in records.records:
+            if (not present & bit or names[local] not in records.records
+                    or not current(local)):
                 continue
             record = records.records[names[local]].strip("\x00")
             if len(record) == 40:
@@ -3434,7 +3682,7 @@ class Box:
         if reply is None or reply.status != box_protocol.STATUS_OK:
             return
         for local in range(SLOTS_PER_BOX):
-            if not held & (1 << local):
+            if not held & (1 << local) or not current(local):
                 continue
             slot = self._global_slot(address, local)
             value = reply.values.get(names[local])
@@ -3487,8 +3735,8 @@ class Box:
                     )
                     return "stale"
 
-                if (slot_key == EXTERNAL_PROFILE_KEY
-                        and self.slot_print_edit_blocker(display_slot)):
+                if (not self.is_valid_slot(display_slot)
+                        or self.slot_print_edit_blocker(display_slot)):
                     return "stale"
 
                 try:
@@ -3540,8 +3788,8 @@ class Box:
                 if slot_key == EXTERNAL_PROFILE_KEY:
                     profile["rfid_identified"] = True
                 self._ensure_material(material)
-                self.unknown_rfid.pop(slot_key, None)
                 self.set_profile(slot_key, profile)
+                self.unknown_rfid.pop(slot_key, None)
                 raw_code = self._clean_rfid(fields.get("mat_id")).upper()
                 code, resolved = self._resolve_rfid(raw_code)
                 summary = self._profile_summary(profile)
@@ -3564,6 +3812,9 @@ class Box:
                 outcome = "failed"
                 try:
                     outcome = resolve(eventtime)
+                except (BoxError, OSError) as exc:
+                    self._warn("RFID metadata could not be saved: %s" % exc)
+                    _klog("RFID metadata failed", level=logging.exception)
                 finally:
                     if on_resolved is not None:
                         on_resolved(outcome)
@@ -3772,14 +4023,23 @@ class Box:
         spots of the pad every clean."""
         return random.uniform(0.0, 2.0 * math.pi)
 
-    def nozzle_clean(self, scrub_pad=True):
+    def nozzle_clean(self, scrub_pad=True, *, exit_chute=False, shake=False):
         toolhead = self.printer.lookup_object("toolhead")
         zone = self._zone()
         with self._clean_motion("_box_clean_limits"):
             self.move_to_wastebin()
             self.gcode.respond_info("Cleaning the nozzle.")
             if self.clean_brush_y is not None:
-                self._wipe_chute_and_brush(zone, scrub_pad)
+                self._wipe_chute_and_brush(zone, scrub_pad, shake)
+                if exit_chute:
+                    # Reverse the approach so the scraper releases the strand
+                    # before any forward travel toward the print.
+                    zone.service_move(
+                        x=self.wastebin_approach_x, velocity=self.clean_velocity
+                    )
+                    zone.service_move(
+                        y=self.wastebin_approach_y, velocity=self.clean_velocity
+                    )
                 toolhead.wait_moves()
                 return
             left = self.clean_pad_left_x
@@ -3794,10 +4054,12 @@ class Box:
             segments = y_steps * 8
             zone.service_move(y=back, velocity=self.travel_velocity)
             zone.service_move(x=left, velocity=self.clean_velocity)
-            for _index in range(CLEAN_SCRAPER_PASSES):
+            for index in range(CLEAN_SCRAPER_PASSES):
                 zone.service_move(
                     x=self.wastebin_x, velocity=self.clean_velocity
                 )
+                if shake and index == 0:
+                    self._shake_over_chute(zone)
                 zone.service_move(x=left, velocity=self.clean_velocity)
             if not scrub_pad:
                 self.move_to_wastebin(announce=False)
@@ -3824,11 +4086,45 @@ class Box:
             self.move_to_wastebin(announce=False)
             toolhead.wait_moves()
 
-    def _wipe_chute_and_brush(self, zone, scrub_pad):
+    def _shake_over_chute(self, zone):
+        """Drop a loose strand with hard reversals at the purge position.
+
+        This stays on the wastebin row, inside the stroke every scraper pass
+        makes. It moves in X only because the flapper must not be pushed in Y.
+        The raised limits end with the shake. The velocity limit also stops
+        M220 from speeding it up. The caller wipes across the scraper
+        afterwards."""
+        limits = self.printer.lookup_object("configfile").get_status(
+            self.reactor.monotonic())["settings"]["printer"]
+        velocity = min(CLEAN_SHAKE_VELOCITY, limits["max_velocity"])
+        # The legacy serpentine wipe uses the pad's left edge for its stroke.
+        right = min(self.wastebin_x + CLEAN_SHAKE_WIDTH,
+                    self.clean_chute_right_x)
+        if self.clean_brush_y is None:
+            right = min(right, self.clean_pad_left_x)
+        if right <= self.wastebin_x:
+            raise BoxError("No room to shake within the scraper stroke")
+        # Start every shake from the purge position at the cleaning speed.
+        zone.service_move(x=self.wastebin_x, velocity=self.clean_velocity)
+        with saved_motion(self.printer, self.gcode, "_box_shake_limits"):
+            set_service_motion(
+                self.gcode, velocity, limits["max_accel"], 0.0,
+                CLEAN_LIMIT_SCV,
+            )
+            for _index in range(CLEAN_SHAKE_ROUND_TRIPS):
+                zone.service_move(
+                    x=right, velocity=velocity * 60.0)
+                zone.service_move(x=self.wastebin_x, velocity=velocity * 60.0)
+
+    def _wipe_chute_and_brush(self, zone, scrub_pad, shake=False):
         right = self.clean_chute_right_x
         velocity = self.clean_velocity
         zone.service_move(x=right, y=self.wastebin_y, velocity=velocity)
         zone.service_move(x=self.clean_chute_left_x, velocity=velocity)
+        if shake:
+            # The first scraper pass has parted the strand from the purged
+            # blob. Drop it before it can be dragged onto the pad.
+            self._shake_over_chute(zone)
         if scrub_pad:
             # Creality Print uses two 4 mm radius circles in opposite
             # directions. Segment them through service_move so they use
@@ -3876,10 +4172,13 @@ class Box:
                     % (SNAP_RETRACT_MM, self.retract_velocity)
                 )
                 toolhead.wait_moves()
+                # Automatic shaking belongs only to the final purge chunk.
                 self.nozzle_clean(
                     scrub_pad=final_chunk or (
                         scrub_intermediate and self.scrub_between_purge_chunks
-                    )
+                    ),
+                    exit_chute=final_chunk,
+                    shake=final_chunk and self.clean_shake,
                 )
                 toolhead.wait_moves()
         finally:
@@ -4064,6 +4363,8 @@ class Box:
         release_extruder=False,
         after_pause=None,
     ):
+        if self.pause_resume.cancel_request_pending:
+            return False
         if synchronous:
             if not self.pause_resume.is_paused:
                 command = (
@@ -4075,9 +4376,6 @@ class Box:
             if self.pause_resume.is_paused and after_pause is not None:
                 after_pause()
             return self.pause_resume.is_paused
-        if self.pause_resume.is_paused or self.pause_resume.pause_command_sent:
-            return False
-        self.pause_resume.send_pause_command()
         script = "PAUSE"
         if release_extruder:
             # The nozzle is empty and the user pulls the filament out by
@@ -4086,13 +4384,7 @@ class Box:
                 "PAUSE SKIP_RETRACT_WIPE=1\n"
                 "SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0"
             )
-        def pause_and_notify(_eventtime):
-            self.gcode.run_script(script)
-            if after_pause is not None:
-                after_pause()
-
-        self.reactor.register_async_callback(pause_and_notify)
-        return True
+        return self.pause_resume.request_fault_pause(script, after_pause)
 
     def _clear_runout_state(self):
         self.runout_active = False
@@ -4357,7 +4649,11 @@ class Box:
             if self.path_owner is None
             else self._address_slot(self.path_owner)[0]
         )
+        snapshot = self.snapshot
         for address, reply in sorted((self.box_replies or {}).items()):
+            if (self.operation_depth or not self.drivers_ready
+                    or self.snapshot is not snapshot):
+                return
             if address != path_address and reply.box_state in (
                 box_protocol.BOX_STATE_PRINT,
                 box_protocol.BOX_STATE_ERROR,
@@ -4411,9 +4707,11 @@ class Box:
             self._clear_runout_state()
 
     def _set_tracking(self, driver, address, local, context):
-        reply = self._require_reply(
-            driver.set_tracking(local, timeout=1.0), context
-        )
+        generation = self._connection_generation
+        reply = driver.set_tracking(local, timeout=1.0)
+        if generation != self._connection_generation:
+            raise BoxError("CFS connection changed while setting tracking")
+        reply = self._require_reply(reply, context)
         # The CFS cleared its error, so a detailed message is stale now.
         self.fault_messages.pop(address, None)
         if local is None:
@@ -4603,13 +4901,69 @@ class Box:
     def _address_slot(global_slot):
         return global_slot // SLOTS_PER_BOX + 1, global_slot % SLOTS_PER_BOX
 
-    def read_live_state(self, include_topology=True, strict=True):
+    def read_live_state(self, include_topology=True, strict=True, retry=True):
         """Read one coherent safety snapshot; callers never mix cache epochs.
 
         The snapshot is always published. With filament at more than one hub
         lane the loaded slot is unknown: strict callers, the operations, then
         get a BoxError; the poll passes strict=False and carries on.
+
+        A superseded snapshot can be sampled again from the beginning,
+        but only while the original connection, fault and operation context
+        are unchanged. The poll passes retry=False and runs again soon.
         """
+        attempts = STATE_READ_ATTEMPTS if retry else 1
+        connection = self._connection_generation
+        fault = self.fault_generation
+        depth = self.operation_depth
+
+        def current():
+            return (self.drivers_ready
+                    and self._connection_generation == connection
+                    and self.fault_generation == fault
+                    and self.operation_depth == depth)
+
+        for attempt in range(1, attempts + 1):
+            if attempt > 1 and not current():
+                raise StaleBoxRead("CFS state changed during read; try again")
+            try:
+                snap = self._read_live_state(include_topology, strict)
+            except NewerBoxState as exc:
+                if not current():
+                    # A newer snapshot alone is retryable; a real change
+                    # to the read's original context is not.
+                    raise StaleBoxRead(str(exc)) from exc
+                if attempt == attempts:
+                    raise
+                _klog("%s (read %d of %d)", exc, attempt, attempts)
+            else:
+                # A retry may itself observe and publish a real CFS fault.
+                # Keep that information, but do not let the command carry on.
+                if attempt > 1 and not current():
+                    raise StaleBoxRead(
+                        "CFS state changed during read; try again")
+                return snap
+
+    def _read_live_state(self, include_topology, strict):
+        generation = self._connection_generation
+        fault_generation = self.fault_generation
+        previous_snapshot = self.snapshot
+        depth = self.operation_depth
+
+        def validate(check_fault=True):
+            # RS-485 waits yield to the reactor. A newer state read, an
+            # operation, or a disconnect can invalidate the sampled path.
+            message = "CFS state changed during read; try again"
+            if (generation != self._connection_generation
+                    or not self.drivers_ready
+                    or self.operation_depth != depth
+                    or (check_fault and self.fault_generation
+                        != fault_generation)):
+                raise StaleBoxRead(message)
+            if self.snapshot is not previous_snapshot:
+                raise NewerBoxState(message)
+
+        validate()
         detected, sensor_error = self.get_filament_sensor_state()
         if detected is False:
             # The external spool can be pulled and replaced while idle.
@@ -4631,7 +4985,9 @@ class Box:
                     exc,
                     level=logging.warning,
                 )
+                validate()
                 continue
+            validate()
             if reply is None:
                 continue
             responded.add(address)
@@ -4697,6 +5053,8 @@ class Box:
             if loaded < 0 and detected is True:
                 loaded = self.external_slot
 
+        validate(check_fault=False)
+        fault_generation = self.fault_generation
         topology = self._presence_mask()
 
         path_address = None
@@ -4726,6 +5084,7 @@ class Box:
                     exc,
                     level=logging.warning,
                 )
+            validate()
         if (
             state_reply is not None
             and state_reply.box_state == box_protocol.BOX_STATE_PRINT
@@ -4743,7 +5102,9 @@ class Box:
                     exc,
                     level=logging.warning,
                 )
+            validate()
 
+        validate()
         status_code = state_reply.status if state_reply else None
         state_code = state_reply.box_state if state_reply else None
         owner = self.tracking_owner
@@ -4777,6 +5138,7 @@ class Box:
             conflict=None if conflict is None else conflict[1],
         )
         self.snapshot = snap
+        self._observe_startup(snap)
         if strict and sensor_error:
             raise BoxError(
                 "Unable to verify printhead sensor: %s" % sensor_error)
@@ -4886,33 +5248,54 @@ class Box:
         )
         try:
             snap = self.read_live_state(
-                include_topology=include_topology, strict=False
+                include_topology=include_topology, strict=False, retry=False
             )
+        except StaleBoxRead:
+            self.next_idle_snapshot = 0.0
+            return eventtime + 0.25
         except Exception as exc:
+            if self._startup_pending and not self.address_errors:
+                self._stable_since = None
+                self._startup_error = "Unable to read CFS startup status"
             self._log_contained("status poll", exc)
             return eventtime + ERROR_BACKOFF
         self._clear_contained("status poll")
+        if self.operation_depth or self.snapshot is not snap:
+            self.next_idle_snapshot = 0.0
+            return eventtime + 0.25
         self.printer.send_event("box:poll_sample", self, snap)
         if include_topology:
             self.last_topology_refresh = eventtime
+        # Recheck ownership after any poll step that can yield.
+        def current():
+            return (not self.operation_depth and self.drivers_ready
+                    and self.snapshot is snap)
+
         # Each step on its own: one failing never starves the rest.
         if snap.conflict is not None:
             self._contained("conflict watch", self.pause_for_path_conflict)
         else:
             # These infer from the loaded slot, unknown during a conflict.
             self._contained("release", self._release_unused_boxes)
-            self._contained(
-                "offline watch", self._watch_loaded_box_offline, snap
-            )
-            self._contained("snapped watch", self._watch_snapped, snap)
-            if snap.filament_detected and self.tail_slot is not None:
+            if current():
+                self._contained(
+                    "offline watch", self._watch_loaded_box_offline, snap
+                )
+            if current():
+                self._contained("snapped watch", self._watch_snapped, snap)
+            if (current() and snap.filament_detected
+                    and self.tail_slot is not None):
                 self._contained("tail budget", self.tail_budget)
-        self._contained("clog check", self._poll_clog, eventtime, snap)
-        if eventtime - self.last_rfid_refresh >= RFID_REFRESH:
+        if current():
+            self._contained("clog check", self._poll_clog, eventtime, snap)
+        if current() and eventtime - self.last_rfid_refresh >= RFID_REFRESH:
             self.last_rfid_refresh = eventtime
             self._contained("rfid refresh", self._refresh_rfid_remaining)
-        if eventtime - self.last_reconnect >= RECONNECT_INTERVAL:
+        if current() and eventtime - self.last_reconnect >= RECONNECT_INTERVAL:
             self._contained("reconnect", self._reconnect_lost_boxes, eventtime)
+        if not current():
+            self.next_idle_snapshot = 0.0
+            return eventtime + 0.25
         if self.snapshot.tracking:
             self.next_idle_snapshot = 0.0
             return eventtime + ACTIVE_POLL
@@ -5036,15 +5419,21 @@ class Box:
             for address in self.drivers
             if address in self.box_ids and not self._box_online(address)
         }
-        if not lost or self.serial is None or self._homing():
+        if (not self.drivers_ready or self.operation_depth or not lost
+                or self.serial is None or self._homing()):
             return
         self.last_reconnect = eventtime
+        generation = self._connection_generation
         reactor = self.reactor
         address, errors = self.address_manager.reclaim(
             box_protocol.AutoAddressClient(self.serial),
             lost,
             pause=lambda delay: reactor.pause(reactor.monotonic() + delay),
         )
+        if (generation != self._connection_generation
+                or not self.drivers_ready
+                or (self.operation_depth and address is None)):
+            return
         for error in errors:
             if error in self.reconnect_noted:
                 continue
@@ -5053,10 +5442,22 @@ class Box:
             if error == ADDRESS_WEDGE_WARNING:
                 self._warn(error)
         if address is not None:
+            # Reclaim may have yielded to a new operation, but the unit
+            # already changed on the wire. Invalidate that operation too.
             self._box_reconnected(address)
 
     def _box_reconnected(self, address):
         """A power-cycled CFS answers again: forget what it had before."""
+        if not self.drivers_ready or self.printer.is_shutdown():
+            return
+        # The unit was re-addressed after a restart; earlier replies and
+        # operations no longer belong to the same connection.
+        self._connection_generation += 1
+        self.fault_generation += 1
+        self.last_fatal_reason = "CFS unit %d reconnected" % address
+        self._begin_startup()
+        generation = self._connection_generation
+        self.snapshot = replace(self.snapshot, data_ready=False)
         self.box_misses[address] = 0
         self.offline_handled.discard(address)
         self.fault_episodes.pop(address, None)
@@ -5075,15 +5476,28 @@ class Box:
             self._forget_rfid_identity(slot)
             self._invalidate_spoolman(slot)
         self.rfid_presence.pop(address, None)
+        # Reuse the actual initialization readiness gate. A newly started
+        # read cannot report a verified path until the reset unit is ready.
+        self.drivers_ready = False
         try:
             self._initialize_box_rfid(address, self.drivers[address])
         except Exception as exc:
             self._warn(
                 "RFID initialization failed on box %d: %s" % (address, exc)
             )
+        finally:
+            if (generation == self._connection_generation
+                    and not self.printer.is_shutdown()):
+                # A contained RFID error still permits later status reads,
+                # as before; the snapshot itself remains unverified.
+                self.drivers_ready = True
+        if (generation != self._connection_generation
+                or self.printer.is_shutdown()):
+            return
         self.snapshot = replace(self.snapshot, slot_mask=self._presence_mask())
         self._refresh_rfid_remaining((address,))
-        self._info(self.gcode, "CFS unit %d reconnected." % address)
+        if generation == self._connection_generation:
+            self._info(self.gcode, "CFS unit %d reconnected." % address)
 
     def _observe_fault(self, address, reply):
         status = reply.status

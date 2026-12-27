@@ -1,6 +1,7 @@
 # Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -8,6 +9,8 @@ from unittest import mock
 
 import test_managed_homing  # Initializes the Klipper test path.
 from extras.box import Box
+from extras.pause_resume import PauseResume
+from gcode import CommandError
 from extras.box_change import (
     BoxChangeEngine, ChangeRequest, UserStep, FILAMENT_AREA)
 
@@ -16,6 +19,7 @@ class ExternalColorChangeTest(unittest.TestCase):
     def setUp(self):
         self.engine = BoxChangeEngine.__new__(BoxChangeEngine)
         self.engine.box = mock.Mock(external_slot=0)
+        self.engine.pause_resume = SimpleNamespace(cancel_request_pending=False)
         self.engine._check_abort = mock.Mock()
         self.engine._capture_service_origin = mock.Mock()
         self.engine._release_external = mock.Mock()
@@ -83,17 +87,70 @@ class ExternalColorChangeTest(unittest.TestCase):
         after_pause()
         engine.gcode.respond_raw.assert_not_called()
 
+    def test_pending_cancel_does_not_start_a_new_filament_prompt(self):
+        engine = self.engine
+        engine.pending = self.request
+        engine.gcode = mock.Mock()
+        engine.block_resume = mock.Mock()
+        engine._op_stop = mock.Mock()
+        engine._is_print_paused = lambda: True
+        engine.pause_resume.cancel_request_pending = True
+        self.request.runout_recovery = True
+        with self.assertRaises(UserStep) as step:
+            engine._execute(None, self.request, self.live, 0, False)
+        self.assertFalse(engine._stop_for_user(None, self.request,
+                                              step.exception))
+        engine.block_resume.assert_not_called()
+        engine.box.pause_print.assert_not_called()
+        engine.gcode.run_script_from_command.assert_not_called()
+        engine._show_filament_prompt(self.request, 'Stale prompt')
+        engine.gcode.respond_raw.assert_not_called()
+
+    def test_cancel_arriving_before_fault_pause_suppresses_release(self):
+        engine = self.engine
+        engine.pending = self.request
+        engine.gcode = mock.Mock()
+        engine.block_resume = mock.Mock()
+        engine._op_stop = mock.Mock()
+        engine._is_print_paused = lambda: False
+
+        def cancel(**kwargs):
+            engine.pause_resume.cancel_request_pending = True
+            return False
+
+        engine.box.pause_print.side_effect = cancel
+        with self.assertRaises(UserStep) as step:
+            engine._execute(None, self.request, self.live, 0, False)
+        self.assertFalse(engine._stop_for_user(None, self.request,
+                                              step.exception))
+        engine.gcode.run_script_from_command.assert_not_called()
+        engine.gcode.respond_raw.assert_not_called()
+
     def test_pause_completes_service_moves_before_showing_dialog(self):
         box = Box.__new__(Box)
-        box.pause_resume = SimpleNamespace(
-            is_paused=False, pause_command_sent=False,
-            send_pause_command=mock.Mock(),
-        )
-        box.gcode = mock.Mock()
+        pause = box.pause_resume = PauseResume.__new__(PauseResume)
+        pause.is_paused = pause.pause_command_sent = False
+        pause.cancel_request_pending = False
+        pause.send_pause_command = mock.Mock(side_effect=lambda:
+                                            setattr(pause,
+                                                    "pause_command_sent", True))
+        box.gcode = pause.gcode = mock.Mock(error=CommandError)
+        box.gcode.get_mutex.return_value = nullcontext()
         box.reactor = mock.Mock()
+        stats = SimpleNamespace(state="printing", print_start_time=1.)
+        pause.printer = mock.Mock()
+        pause.printer.lookup_object.return_value = stats
+        pause.printer.is_shutdown.return_value = False
+        pause.printer.get_reactor.return_value = box.reactor
+
+        def dispatch(_script):
+            pause.is_paused = True
+            stats.state = "paused"
+
+        box.gcode.run_script_from_command.side_effect = dispatch
         after_pause = mock.Mock()
         calls = mock.Mock()
-        calls.attach_mock(box.gcode.run_script, "run_script")
+        calls.attach_mock(box.gcode.run_script_from_command, "run_script")
         calls.attach_mock(after_pause, "after_pause")
         self.assertTrue(box.pause_print(
             release_extruder=True, after_pause=after_pause

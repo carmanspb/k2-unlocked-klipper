@@ -14,6 +14,7 @@ from extras import chamber_heater_circulation_fan as circulation
 from extras import temperature_fan_manual_floor as manual_floor
 from extras import temperature_fan
 from test_managed_homing import EventPrinter
+from test_motor_control import prepare_fault_pause
 
 
 def config_for(printer, name, options=None):
@@ -113,14 +114,39 @@ class FanFeedbackTests(unittest.TestCase):
         stats = self.printer.objects['print_stats']
         stats.get_status.return_value = {'state': 'standby'}
         feedback.pause_resume.pause_command_sent = False
-        self.printer.reactor.register_async_callback = mock.Mock()
         feedback._poll(100.)
         feedback._poll(120.)
-        feedback.pause_resume.send_pause_command.assert_not_called()
+        feedback.pause_resume.request_fault_pause.assert_not_called()
         stats.get_status.return_value['state'] = 'printing'
         feedback._poll(121.)
-        feedback.pause_resume.send_pause_command.assert_called_once()
-        self.printer.reactor.register_async_callback.assert_called_once()
+        feedback.pause_resume.request_fault_pause.assert_called_once()
+
+    def test_fault_pause_does_not_outlive_print(self):
+        for transition in ("same_print", "cancel", "replacement"):
+            with self.subTest(transition=transition):
+                self.setUp()
+                feedback = self.feedback
+                feedback.shutdown_fans.clear()
+                feedback.pause_fans.add('heater_fan chamber_heater_fan')
+                pause, stats = prepare_fault_pause(self.printer)
+                feedback.pause_resume = pause
+                feedback.print_stats = stats
+                feedback._poll(100.)
+                feedback._poll(120.)
+                pause.v_sd.do_pause.assert_called_once()
+                callback, = self.printer.reactor.callbacks
+                if transition != "same_print":
+                    stats.state = "cancelled"
+                    stats.print_start_time = None
+                    pause.cmd_CANCEL_PRINT(mock.Mock())
+                    if transition == "replacement":
+                        stats.state = "printing"
+                        stats.print_start_time = 200.
+                callback(0.)
+                self.assertEqual(pause.is_paused, transition == "same_print")
+                self.assertEqual(pause.pause_command_sent,
+                                 transition == "same_print")
+                self.assertIsNone(self.printer.shutdown)
 
     def test_overlapping_policies_are_rejected(self):
         self.options['pause_fans'] = 'heater_fan chamber_heater_fan'

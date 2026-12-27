@@ -264,7 +264,7 @@ class K2HomingTest(unittest.TestCase):
 
     def test_idle_xy_waits_for_clearance_and_leaves_z_unhomed(self):
         self.z_align.prepare_xy_clearance.side_effect = (
-            lambda gap: self.moves.append(("CLEARANCE", gap)))
+            lambda gap, reuse: self.moves.append(("CLEARANCE", gap)))
         self.home("XY")
         self.assertEqual(self.moves[:2], [("CLEARANCE", 30.), "Y"])
         self.z_align.start_prepare.assert_not_called()
@@ -275,7 +275,8 @@ class K2HomingTest(unittest.TestCase):
         self.sequence.rise_center_z = 35.
         self.sequence.service_clearance = 12.
         self.home("XY")
-        self.z_align.prepare_xy_clearance.assert_called_once_with(35.)
+        self.z_align.prepare_xy_clearance.assert_called_once_with(
+            35., reuse=True)
 
     def test_idle_bottom_failure_prevents_head_motion(self):
         self.z_align.prepare_xy_clearance.side_effect = RuntimeError("fault")
@@ -299,6 +300,34 @@ class K2HomingTest(unittest.TestCase):
         self.z_align.start_prepare.assert_not_called()
         self.home("Z")
         self.z_align.perform_blocking_rise.assert_called_once()
+
+    def test_tilt_enables_absolute_clearance_only_while_applied(self):
+        self.homed = "xyz"
+        status = SimpleNamespace(applied=True)
+        self.printer.objects["z_tilt"] = SimpleNamespace(z_status=status)
+        self.sequence.ensure_service_clearance()
+        self.sequence.ensure_service_clearance()
+        self.assertEqual(self.moves, [(None, None, 5.)])
+        self.home("XY")
+        self.assertNotIn((None, None, 30.), self.moves)
+        status.applied = False
+        self.sequence.ensure_service_clearance()
+        self.assertEqual(self.moves[-1], (None, None, 10.))
+
+    def test_single_z_requires_contact_and_loses_trust_on_release(self):
+        self.home()
+        self.moves.clear()
+        self.sequence.ensure_service_clearance()
+        self.assertEqual(self.moves, [])
+        self.sequence._z_enable_changed(1., False)
+        self.sequence.ensure_service_clearance()
+        self.assertEqual(self.moves, [(None, None, 10.)])
+
+    def test_dual_z_contact_alone_does_not_allow_low_travel(self):
+        self.sequence.single_z = False
+        self.home()
+        self.sequence.ensure_service_clearance()
+        self.assertEqual(self.moves[-1], (None, None, 10.))
 
     def test_service_preserves_existing_gap(self):
         self.homed = "xyz"
