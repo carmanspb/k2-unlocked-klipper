@@ -2429,13 +2429,8 @@ class BoxChangeEngine:
                 return self.purge_loaded, "loaded CFS print start"
             if self.external_confirmed:
                 return self.purge_loaded, "confirmed external print start"
-            return self.purge_unknown, "unconfirmed external print start"
         previous = self.box.hotend_filament()
         material, color = self.box.filament_identity(target)
-        if (previous is not None
-                and previous["slot"] == self.box.external_slot
-                and not self.external_confirmed):
-            return self.purge_unknown, "unconfirmed external hotend filament"
         if (previous is None or not material or not color
                 or not previous["material"] or not previous["color"]):
             return self.purge_unknown, "unknown hotend filament"
