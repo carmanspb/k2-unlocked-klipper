@@ -50,8 +50,17 @@ SERVICE_STATE = "box_change_recovery"
 RETRY_ACTION = "Resume to try again."
 LOAD_FILAMENT_ACTION = "Load filament, then resume."
 LOAD_SLOT_ACTION = "Load a slot, then resume."
-PULL_EXTERNAL_ACTION = "Pull the External filament out, then resume."
-INSERT_EXTERNAL_ACTION = "Insert the External filament, then resume."
+PULL_EXTERNAL_ACTION = "Pull the filament out of the extruder."
+INSERT_EXTERNAL_ACTION = (
+    "Insert filament from the spool holder until the sensor detects it.")
+CHANGE_EXTERNAL_ACTION = (
+    "Pull out the old filament. Insert the new filament until the sensor"
+    " detects it.")
+FILAMENT_PROMPTS = {
+    "insert": ("Insert filament", INSERT_EXTERNAL_ACTION),
+    "pull": ("Pull out filament", PULL_EXTERNAL_ACTION),
+    "change": ("Change filament", CHANGE_EXTERNAL_ACTION),
+}
 
 
 class UserStep(Exception):
@@ -64,14 +73,14 @@ class UserStep(Exception):
 
     def __init__(
         self, reason, action, idle_message=None, release_extruder=False,
-        show_filament_prompt=False,
+        prompt_kind=None,
     ):
         Exception.__init__(self, reason)
         self.reason = reason
         self.action = action
         self.idle_message = idle_message
         self.release_extruder = release_extruder
-        self.show_filament_prompt = show_filament_prompt
+        self.prompt_kind = prompt_kind
 
 
 @dataclass
@@ -353,7 +362,7 @@ class BoxChangeEngine:
         self.pause_retract = None
         self.pause_prime_completed = False
         self.resume_recovery = None
-        self.filament_prompt_open = False
+        self.filament_prompt_open = None
         self.resume_prepared = False
         self.pause_thermal = None
         self.reset_print_mapping()
@@ -364,6 +373,8 @@ class BoxChangeEngine:
 
     def reset_print_mapping(self):
         self.purge_retract_pending = False
+        self.external_start_pending = False
+        self.print_tools = {}
         self.tool_map = {}
         self.mapping_filename = None
         self.active_tool = None
@@ -1082,6 +1093,7 @@ class BoxChangeEngine:
         for warning in metadata["metadata_warnings"]:
             self._info(gcmd, "Slicer metadata: " + warning)
 
+        self.print_tools = {t["tool"]: t for t in metadata["tools"]}
         self.matrix = metadata["matrix"]
         self.purge_in_prime_tower = metadata["purge_in_prime_tower"]
         self.temp_print = metadata["temp_print"]
@@ -1236,7 +1248,7 @@ class BoxChangeEngine:
         # At print start avoid an extra feed for a path present on reboot.
         return (
             request.target == self.box.external_slot
-            and not self.box.drivers
+            and (not self.box.drivers or self.external_start_pending)
             and live.loaded_slot == request.target
             and live.filament_detected
             and request.flush
@@ -1347,7 +1359,7 @@ class BoxChangeEngine:
     def clear_resume_recovery(self):
         self.resume_recovery = None
         if self.filament_prompt_open:
-            self.filament_prompt_open = False
+            self.filament_prompt_open = None
             self.gcode.respond_raw("// action:prompt_end")
         if self.operation is not None and self.operation.state != "running":
             self.operation = None
@@ -1551,6 +1563,9 @@ class BoxChangeEngine:
         recovery = self.resume_recovery
         if recovery is None:
             return True
+        if self.filament_prompt_open and not self.prompt_status(
+                self.box.filament_detected())["ready"]:
+            raise gcmd.error(self.filament_prompt_open["detail"])
         if not retry or not recovery.automatic or recovery.target is None:
             raise gcmd.error("[CFS]: " + self.recovery_instruction())
         if not self._is_print_paused():
@@ -1647,18 +1662,16 @@ class BoxChangeEngine:
                 self._op_step("insert")
                 raise UserStep(
                     "Change the spool for T%d" % request.target_tool,
-                    "Remove the old filament, insert the new filament,"
-                    " then resume.",
+                    CHANGE_EXTERNAL_ACTION,
                     release_extruder=True,
-                    show_filament_prompt=True,
+                    prompt_kind="change",
                 )
             if self.external_released or not live.filament_detected:
                 raise UserStep(
                     "The external spool change is incomplete",
-                    "Remove the old filament, insert the new filament,"
-                    " then resume.",
+                    CHANGE_EXTERNAL_ACTION,
                     release_extruder=True,
-                    show_filament_prompt=True,
+                    prompt_kind="change",
                 )
         ready = self._target_ready(target, live)
         # Sensed External filament still has to be fed in: just inserted
@@ -1748,6 +1761,7 @@ class BoxChangeEngine:
                     "Pull the External filament out, then load %s."
                     % self._slot_label(target),
                     release_extruder=True,
+                    prompt_kind="pull",
                 )
 
             live = self.box.read_live_state()
@@ -1783,6 +1797,7 @@ class BoxChangeEngine:
                             else "The External spool is next"
                         ),
                         INSERT_EXTERNAL_ACTION,
+                        prompt_kind="insert",
                     )
                 prepared_temperature = self._load_external(
                     gcmd, source, fault_generation, request
@@ -2442,6 +2457,7 @@ class BoxChangeEngine:
         self.box.set_hotend_filament(target, self._effective_temp(target))
         if target == self.box.external_slot:
             self.external_confirmed = True
+            self.external_start_pending = False
         return True
 
     def _purge_plan(self, source, target, allow_purge):
@@ -2961,8 +2977,8 @@ class BoxChangeEngine:
             self.block_resume(step.reason, action=step.action)
             self._op_stop("waiting")
             after_pause = (
-                (lambda: self._show_filament_prompt(request, step.action))
-                if step.show_filament_prompt else None
+                (lambda: self._show_filament_prompt(request, step.prompt_kind))
+                if step.prompt_kind else None
             )
             paused = self._is_print_paused()
             if paused:
@@ -2981,7 +2997,7 @@ class BoxChangeEngine:
                     after_pause()
             if raise_error:
                 raise gcmd.error("[CFS]: " + self.recovery_instruction())
-            if not step.show_filament_prompt:
+            if not step.prompt_kind:
                 self._warn(self.recovery_notice())
             return False
         # Nothing to resume outside a print: the change ends here, and
@@ -2995,16 +3011,72 @@ class BoxChangeEngine:
         self._info(gcmd, step.idle_message)
         return False
 
-    def _show_filament_prompt(self, request, instruction):
+    def _show_filament_prompt(self, request, kind):
         if (request is not self.pending or not self._is_print_paused()
                 or self.pause_resume.cancel_request_pending):
             return
-        self.filament_prompt_open = True
+        self._open_prompt(kind, request.target_tool)
+
+    def wait_for_filament(self, sd):
+        # No PAUSE before homing. Keep the file selected and recheck on M24.
+        if self.filament_prompt_open:
+            if not self.filament_prompt_open.get("start"):
+                return False
+            if not self.box.filament_detected():
+                return True
+            self.clear_resume_recovery()
+            return False
+        if sd.file_position:
+            return False
+        external = self.box.external_slot
+        if self.tool_map and external not in self.tool_map.values():
+            return False
+        metadata = read_metadata(sd.file_path())
+        tool = metadata["first_tool"]
+        if tool is None and len(metadata["tools"]) == 1:
+            tool = metadata["tools"][0]["tool"]
+        if not metadata["has_start"] and tool is None:
+            return False
+        if metadata["source"] == "CFS" or metadata["stock_cfs_commands"]:
+            return False
+        if metadata["source"] != "EXTERNAL":
+            if self.tool_map:
+                if self.tool_map.get(tool) != external and set(
+                        self.tool_map.values()) != {external}:
+                    return False
+            elif self.box.drivers:
+                return False
+        if self.box.filament_detected():
+            return False
+        self.print_tools = {t["tool"]: t for t in metadata["tools"]}
+        self.external_start_pending = True
+        self.external_seen_empty = True
+        self.external_confirmed = False
+        self._open_prompt("insert", tool, start=True)
+        return True
+
+    def prompt_status(self, detected):
+        prompt = self.filament_prompt_open
+        if not prompt:
+            return {}
+        ready = (detected is False if prompt["kind"] == "pull" else
+                 detected is True and (prompt["kind"] != "change"
+                                       or not self.external_released))
+        return dict(prompt, ready=ready)
+
+    def _open_prompt(self, kind, tool, start=False):
+        title, detail = FILAMENT_PROMPTS[kind]
+        profile = getattr(self, "print_tools", {}).get(tool, {})
+        self.filament_prompt_open = dict(
+            kind=kind, start=start, title=title, detail=detail,
+            material=profile.get("material"), color=profile.get("color"))
         for action in (
-            "prompt_begin Change filament",
-            "prompt_text " + instruction,
-            "prompt_button Resume print|RESUME|primary",
-            "prompt_button Cancel print|CANCEL_PRINT|error",
+            "prompt_begin " + title,
+            "prompt_text " + detail,
+            "prompt_button Continue print|%s|primary" % (
+                "M24" if start else "RESUME"),
+            "prompt_button Cancel print|%s|error" % (
+                "SDCARD_RESET_FILE" if start else "CANCEL_PRINT"),
             "prompt_show",
         ):
             self.gcode.respond_raw("// action:" + action)
@@ -3125,7 +3197,9 @@ class BoxChangeEngine:
             automatic=automatic,
             action=action,
         )
-        self._warn(self.recovery_notice())
+        external = automatic and target == self.box.external_slot
+        if not external:
+            self._warn(self.recovery_notice())
         if not self.box.pause_print(
             synchronous=True, skip_retract_wipe=skip_retract_wipe
         ):
@@ -3136,6 +3210,8 @@ class BoxChangeEngine:
             return False
         if feed_tail:
             self._feed_runout_tail(gcmd)
+        if external and not self.pause_resume.cancel_request_pending:
+            self._open_prompt("insert", self.active_tool)
         return False
 
     def _check_abort(self, fault_generation, clog_epoch=None):

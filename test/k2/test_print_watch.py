@@ -368,6 +368,32 @@ class PrintWatchTests(unittest.TestCase):
                 expected = end if ready else None
                 self.assertEqual(self.inspection.no_extrusion_park_z, expected)
 
+    def test_external_pause_requires_completed_lift_and_idle_path(self):
+        objects = self.printer.objects
+        objects["pause_resume"].is_paused = True
+        objects["print_stats"].state = "paused"
+        box = objects["box"] = mock.Mock(
+            drivers_ready=True, drivers={}, operation_depth=0)
+        box.change_engine.pending = box.change_engine.resume_recovery = None
+        move = objects["gcode_move"] = mock.Mock()
+        move.saved_states = {"PAUSE_STATE": {"last_position": [1, 2, 20]}}
+        move.last_position = [1, 2, 30]
+        head = objects["toolhead"]
+        head.get_status.return_value = {"homed_axes": "xyz"}
+        head.check_busy.return_value = (11., 10., True)
+        ready = self.inspection._external_pause_ready
+        self.assertFalse(ready(0))
+        head.check_busy.return_value = (11., 12., True)
+        self.assertTrue(ready(0))
+        move.last_position[2] = 29
+        self.assertFalse(ready(0))
+        move.last_position[2] = 30
+        box.change_engine.pending = object()
+        self.assertFalse(ready(0))
+        box.change_engine.pending = None
+        box.drivers = {0: object()}
+        self.assertFalse(ready(0))
+
     def test_service_move_changes_one_xy_axis_without_mesh_z_motion(self):
         self.inspection.no_extrusion_prompt_active = True
         self.inspection.no_extrusion_park_z = 100.

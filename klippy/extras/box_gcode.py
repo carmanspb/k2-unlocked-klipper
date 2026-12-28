@@ -69,6 +69,11 @@ def read_metadata(path):
     if offset:
         # Ignore a partial line at the beginning of the read.
         footer = footer.partition(b"\n")[2]
+    beginning = header if offset else footer
+    start = re.search(rb"^[ \t]*START_PRINT\b[^;\r\n]*", beginning, re.I | re.M)
+    first = re.search(rb"^[ \t]*T(\d{1,2})\b", beginning, re.I | re.M)
+    source = start and re.search(
+        rb"\bFILAMENT_SOURCE=(CFS|EXTERNAL)\b", start.group(), re.I)
     sampled = header + b"\n" + footer
     # OrcaSlicer can emit a second Creality Print generator in machine start
     # G-code. The first recognized generator owns the export.
@@ -205,6 +210,9 @@ def read_metadata(path):
             ))
         ),
         "metadata_warnings": warnings,
+        "has_start": bool(start),
+        "first_tool": int(first.group(1)) if first else None,
+        "source": source.group(1).decode().upper() if source else "AUTO",
         "tools": tools,
         "matrix": matrix,
         "temp_print": numbers("nozzle_temperature"),
