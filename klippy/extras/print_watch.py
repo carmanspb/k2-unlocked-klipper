@@ -214,10 +214,47 @@ class PrintWatch:
                  >= self.no_extrusion_park_z)
         )
 
-    def _service_toolhead(self, gcmd):
+    def _external_pause_ready(self, eventtime):
+        pause = self.printer.lookup_object("pause_resume", None)
+        if (not pause or not pause.is_paused or pause.cancel_request_pending
+                or self.blocked or self.failed_prompt_active
+                or self.no_extrusion_prompt_active
+                or self.no_extrusion_parking):
+            return False
+        box = self.printer.lookup_object("box", None)
+        if (not box or not box.drivers_ready or box.drivers
+                or box.operation_depth
+                or self.printer.lookup_object("print_stats").state != "paused"):
+            return False
+        engine = box.change_engine
+        if engine.resume_recovery or engine.pending:
+            # Only a parked change waiting for the operator may be jogged.
+            # A failed change, preflight or active service still owns motion.
+            prompt = engine.filament_prompt_open
+            if not (engine.pending and engine.resume_recovery
+                    and engine.pending.last_step == "attendance"
+                    and engine.pending.target == box.external_slot
+                    and engine.resume_recovery.automatic
+                    and prompt and not prompt["start"]
+                    and prompt["kind"] in ("insert", "change")
+                    and engine.operation
+                    and engine.operation.state == "waiting"):
+                return False
+        move = self.printer.lookup_object("gcode_move")
+        saved = move.saved_states.get("PAUSE_STATE")
+        toolhead = self.printer.lookup_object("toolhead")
+        end, now, empty = toolhead.check_busy(eventtime)
+        return bool(saved and empty and end <= now
+                    and toolhead.get_status(eventtime)["homed_axes"] == "xyz"
+                    and move.last_position[2] - saved["last_position"][2]
+                    >= MIN_SERVICE_CLEARANCE - POSITION_EPSILON)
+
+    def _service_toolhead(self, gcmd, xy=False):
         pause = self.printer.lookup_object("pause_resume")
         toolhead = self.printer.lookup_object("toolhead")
         state = toolhead.get_status(self.reactor.monotonic())
+        if xy and self._external_pause_ready(self.reactor.monotonic()):
+            return toolhead, state
         if (not self.no_extrusion_prompt_active or not pause.is_paused
                 or not self._has_service_clearance(state) or self.blocked):
             raise gcmd.error("No-extrusion service motion is unavailable")
@@ -227,7 +264,7 @@ class PrintWatch:
         return toolhead, state
 
     def cmd_PRINT_WATCH_SERVICE_MOVE(self, gcmd):
-        toolhead, state = self._service_toolhead(gcmd)
+        toolhead, state = self._service_toolhead(gcmd, xy=True)
         axis = gcmd.get("AXIS", "").upper()
         if axis not in ("X", "Y"):
             raise gcmd.error(
@@ -251,7 +288,7 @@ class PrintWatch:
         toolhead.wait_moves()
 
     def cmd_PRINT_WATCH_SERVICE_EXTRUDE(self, gcmd):
-        toolhead, state = self._service_toolhead(gcmd)
+        toolhead, state = self._service_toolhead(gcmd, xy=True)
         length = gcmd.get_float("LENGTH", minval=-100., maxval=100.)
         speed = gcmd.get_float("SPEED", above=0., maxval=5.)
         if not length or not math.isfinite(length) or not math.isfinite(speed):
@@ -402,6 +439,7 @@ class PrintWatch:
             "pause_requested": self.pause_requested,
             "failed_prompt_active": self.failed_prompt_active,
             "no_extrusion_prompt_active": self.no_extrusion_prompt_active,
+            "external_pause_ready": self._external_pause_ready(eventtime),
             "no_extrusion_service_ready": service_ready,
             "no_extrusion_parking": self.no_extrusion_parking,
         }

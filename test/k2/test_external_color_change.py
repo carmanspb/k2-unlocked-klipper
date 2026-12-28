@@ -30,6 +30,134 @@ class ExternalColorChangeTest(unittest.TestCase):
             0, 0, True, True, source_tool=0, target_tool=1)
         self.live = SimpleNamespace(filament_detected=True)
 
+    def test_first_tool_gates_only_external_and_rechecks_sensor(self):
+        engine = self.engine
+        engine.filament_prompt_open = False
+        engine.operation = None
+        engine.gcode = mock.Mock()
+        engine.box.filament_detected.return_value = False
+        engine.tool_map = {0: 0, 1: 1}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "colors.gcode"
+            sd = SimpleNamespace(file_position=0, file_path=lambda: path)
+            path.write_text("; T0\nSTART_PRINT\nT1\nT0\n")
+            self.assertFalse(engine.wait_for_filament(sd))
+            engine.tool_map = {0: 1, 1: 2}
+            path.write_text("START_PRINT FILAMENT_SOURCE=EXTERNAL\nT1\n")
+            self.assertTrue(engine.wait_for_filament(sd))
+            engine.clear_resume_recovery()
+            path.write_text("START_PRINT\nT1\n")
+            engine.tool_map = {0: 1, 1: 0}
+            self.assertTrue(engine.wait_for_filament(sd))
+            self.assertFalse(engine.prompt_status(False)["ready"])
+            self.assertTrue(engine.wait_for_filament(sd))
+            engine.box.filament_detected.return_value = True
+            self.assertFalse(engine.wait_for_filament(sd))
+            self.assertFalse(engine.prompt_status(True))
+            engine.gcode.respond_raw.assert_called_with("// action:prompt_end")
+
+    def test_start_source_precedence_with_physical_map(self):
+        engine = self.engine
+        engine.filament_prompt_open = False
+        engine.operation = None
+        engine.gcode = mock.Mock()
+        engine.box.drivers = {1: object()}
+        engine.box.filament_detected.return_value = False
+        engine.tool_map = {0: 1, 1: 2}
+        large = "; thumbnail data " + "x" * (1024 * 1024) + "\n"
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "colors.gcode"
+            sd = SimpleNamespace(file_position=0, file_path=lambda: path)
+            for prefix, args, expected in (
+                ("", 'FILAMENT_SOURCE="EXTERNAL"', True),
+                ("", "filament_source='external'", True),
+                (large, "FILAMENT_SOURCE=EXTERNAL", True),
+                (large, "FILAMENT_SOURCE=AUTO", False),
+                ("", "FILAMENT_SOURCE=CFS", False),
+                ("", "# FILAMENT_SOURCE=EXTERNAL", False),
+                ("", 'NOTE="use FILAMENT_SOURCE=EXTERNAL"', False),
+                ("", "FILAMENT_SOURCE=EXTERNAL FILAMENT_SOURCE=CFS", False),
+            ):
+                with self.subTest(args=args):
+                    path.write_text(prefix + "START_PRINT " + args + "\nT1\n")
+                    self.assertEqual(engine.wait_for_filament(sd), expected)
+                    engine.clear_resume_recovery()
+
+    def test_no_cfs_preflight_before_heat_and_cancel(self):
+        engine = self.engine
+        engine.filament_prompt_open = None
+        engine.operation = None
+        engine.gcode = mock.Mock()
+        engine.box.drivers = {}
+        engine.box.filament_detected.return_value = False
+        engine.tool_map = {}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "external.gcode"
+            path.write_text("START_PRINT BED_TEMP=50\nT0\n")
+            sd = SimpleNamespace(file_position=0, file_path=lambda: path)
+            self.assertTrue(engine.wait_for_filament(sd))
+            self.assertTrue(engine.prompt_status(False)["start"])
+            engine.gcode.run_script_from_command.assert_not_called()
+            engine.reset_print_recovery()
+            self.assertFalse(engine.prompt_status(False))
+            sd.file_position = 100
+            self.assertFalse(engine.wait_for_filament(sd))
+
+    def test_mixed_change_stops_only_after_unload_or_release(self):
+        engine = self.engine
+        engine.box.is_physical_slot.side_effect = lambda slot: slot == 1
+        engine._target_ready = mock.Mock(return_value=False)
+        engine._unload_physical = mock.Mock()
+        engine.box.read_live_state.return_value = SimpleNamespace(
+            loaded_slot=-1, filament_detected=False)
+        for source, target, kind in ((1, 0, "insert"), (0, 1, "pull")):
+            request = ChangeRequest(target, source, False, True)
+            self.live.loaded_slot = source
+            with self.assertRaises(UserStep) as stop:
+                engine._execute(None, request, self.live, 0, False)
+            self.assertEqual(stop.exception.prompt_kind, kind)
+            self.assertEqual(request.last_step, "attendance")
+            engine.box.physical_load.assert_not_called()
+        engine._unload_physical.assert_called_once()
+        engine._release_external.assert_called_once()
+
+    def test_change_requires_sensor_clear_and_pull_requires_absence(self):
+        self.engine.gcode = mock.Mock()
+        self.engine.external_released = True
+        self.engine._open_prompt("change", 1)
+        self.assertFalse(self.engine.prompt_status(True)["ready"])
+        self.engine.external_released = False
+        self.assertTrue(self.engine.prompt_status(True)["ready"])
+        self.engine._open_prompt("pull", 1)
+        self.assertFalse(self.engine.prompt_status(None)["ready"])
+        self.assertTrue(self.engine.prompt_status(False)["ready"])
+
+    def test_completed_pull_does_not_block_retry_after_cfs_purge_failure(self):
+        engine = self.engine
+        engine.gcode = mock.Mock()
+        engine._open_prompt("pull", 1)
+        engine.resume_recovery = SimpleNamespace(automatic=True, target=1)
+        engine.pending = ChangeRequest(1, 0, True, True, last_step="attendance")
+        engine.active_slot = 0
+        engine._is_print_paused = mock.Mock(return_value=True)
+        engine._info = mock.Mock()
+        engine._slot_label = mock.Mock(return_value="CFS")
+        engine.box.pause_standby_temperature = 150
+        engine.change = mock.Mock(side_effect=[CommandError("purge"), True])
+        gcmd = SimpleNamespace(error=CommandError)
+
+        engine.box.filament_detected.return_value = True
+        with self.assertRaises(CommandError):
+            engine.resume_check(gcmd, retry=True)
+        engine.change.assert_not_called()
+        engine.box.filament_detected.return_value = False
+        with self.assertRaisesRegex(CommandError, "purge"):
+            engine.resume_check(gcmd, retry=True)
+        engine.pending.last_step = "flush"
+        engine.box.filament_detected.return_value = True
+        self.assertTrue(engine.resume_check(gcmd, retry=True))
+        engine.gcode.respond_raw.assert_called_with("// action:prompt_end")
+
     def test_tool_change_pauses_and_requires_removal_before_preparation(self):
         self.engine.box.filament_detected.return_value = True
         with self.assertRaisesRegex(UserStep, "Change the spool for T1"):
@@ -72,9 +200,9 @@ class ExternalColorChangeTest(unittest.TestCase):
         after_pause()
         self.assertEqual(engine.gcode.respond_raw.call_args_list, [
             mock.call("// action:prompt_begin Change filament"),
-            mock.call("// action:prompt_text Remove the old filament, insert "
-                      "the new filament, then resume."),
-            mock.call("// action:prompt_button Resume print|RESUME|primary"),
+            mock.call("// action:prompt_text Pull out the old filament. Insert "
+                      "the new filament until the sensor detects it."),
+            mock.call("// action:prompt_button Continue print|RESUME|primary"),
             mock.call(
                 "// action:prompt_button Cancel print|CANCEL_PRINT|error"
             ),

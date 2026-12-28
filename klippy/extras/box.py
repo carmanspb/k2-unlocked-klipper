@@ -927,6 +927,9 @@ class Box:
         self.printer.register_event_handler(
             "virtual_sdcard:before_start", self.require_cfs_ready
         )
+        self.printer.register_event_handler(
+            "virtual_sdcard:preflight", self.change_engine.wait_for_filament
+        )
         # After reset_print_recovery, which clears the previous job's map.
         self.printer.register_event_handler(
             "virtual_sdcard:load_file", self._apply_next_print_map
@@ -1586,6 +1589,8 @@ class Box:
             "print_mapping_version": 1,
             "print_info": self.print_info,
             "print_mapping": self.change_engine.mapping_status(),
+            "filament_prompt": self.change_engine.prompt_status(
+                snap.filament_detected),
             "print_locked_slots": self._print_locked_slots(),
             "data_ready": snap.data_ready,
             # Legacy, see docs/K2-adaptation/cfs.md: per-box data is in boxes.

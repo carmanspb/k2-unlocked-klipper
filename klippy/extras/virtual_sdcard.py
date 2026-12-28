@@ -236,6 +236,12 @@ class VirtualSD:
         if self.work_timer is not None:
             raise self.gcode.error("SD busy")
         self.printer.send_event("virtual_sdcard:before_start")
+        try:
+            if any(self.printer.send_event(
+                    "virtual_sdcard:preflight", self) or ()):
+                return
+        except Exception as exc:
+            raise self.gcode.error("Unable to check print startup: %s" % exc)
         # An admitted load/start command may have yielded during AIO.
         # Finish handing over to the SD worker, but dispatch no G-code if
         # cancellation arrived. The queued CANCEL_PRINT owns final cleanup.
