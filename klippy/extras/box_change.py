@@ -948,7 +948,7 @@ class BoxChangeEngine:
                 message = box_protocol.format_failed("Unload", exc)
                 if heater_used and cool_nozzle:
                     self.gcode.run_script_from_command("M104 S0")
-                    message = "%s. Nozzle heater turned off." % message.rstrip(".")
+                    message = "%s. Nozzle heater off." % message.rstrip(".")
                 raise gcmd.error(message)
 
     def runout(self, gcmd):
@@ -1924,7 +1924,7 @@ class BoxChangeEngine:
             )
         except Exception:
             self._warn("Could not restore the nozzle temperature from "
-                       "before the CFS operation.")
+                       "before the filament operation.")
 
     def _unload_physical(self, gcmd, request, live, fault_generation,
                          *, direct_cut=False):
@@ -3008,7 +3008,7 @@ class BoxChangeEngine:
         # Nothing will come back for a hot nozzle outside a print.
         self._op_end()
         self.gcode.run_script_from_command("M104 S0")
-        raise gcmd.error("%s. Nozzle heater turned off." % message.rstrip("."))
+        raise gcmd.error("%s. Nozzle heater off." % message.rstrip("."))
 
     def _wait_for_sensor(
         self, gcmd, detected, timeout, fault_generation, action=None

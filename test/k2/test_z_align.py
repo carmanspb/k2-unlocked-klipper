@@ -236,6 +236,28 @@ class ZHomingIntegrationTests(unittest.TestCase):
         self.printer.objects['z_align'] = self.align
         self.align.needs_prep.return_value = True
 
+    def test_cancelled_print_does_not_reuse_a_prepared_reference(self):
+        fixture = ZAlignTests()
+        fixture.setUp()
+        a = fixture.setup_clearance([(1, 1), (1, 1)])
+        self.printer.objects["z_align"] = a
+        self.phoming._start_managed_homing_session("XYZ")
+        a._state = "prepared"
+        a._prepared_zmax = 350.
+        result = self.phoming.request_homing_abort(
+            "print cancelled", cancelled_print=True)
+        self.assertFalse(result["cleanup_pending"])
+        self.assertTrue(result["z_align_aborted"])
+        self.assertEqual(a._state, "idle")
+        self.assertFalse(a.bottom_prepared())
+        a._z_protection_active.return_value = True
+        with self.assertRaisesRegex(Exception, "Cannot verify bed"):
+            a.prepare_xy_clearance(10.)
+        a._bottom_guard.read.assert_not_called()
+        a._z_protection_active.return_value = False
+        a.prepare_xy_clearance(10.)
+        self.assertEqual(a._bottom_guard.read.call_count, 2)
+
     def test_g28_prepares_and_rises_before_final_z_home(self):
         calls = []
         self.align.start_prepare.side_effect = lambda: calls.append('prepare')

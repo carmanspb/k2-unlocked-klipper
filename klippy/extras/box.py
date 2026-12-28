@@ -2117,7 +2117,7 @@ class Box:
             raise gcmd.error("Finish or cancel the current print first")
         if self.operation_depth:
             raise gcmd.error(
-                "Wait for the CFS to finish its current operation."
+                "Wait for the filament operation to finish."
             )
         return self.printer.lookup_object("virtual_sdcard")
 
