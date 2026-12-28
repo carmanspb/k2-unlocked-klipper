@@ -517,8 +517,9 @@ class CFSPipelineTests(unittest.TestCase):
         command.error = RuntimeError
         engine = self.box.change_engine
         self.controller.stage6_status = protocol.STATUS_BUFFER_NOT_FULL
-        with self.assertRaisesRegex(RuntimeError, 'Heater off'):
+        with self.assertRaisesRegex(RuntimeError, 'Nozzle heater off') as err:
             engine.change(command, 0, flush=False)
+        self.assertNotIn('[CFS]', str(err.exception))
         pending = engine.pending
         self.assertEqual(pending.target, 0)
         self.assertEqual(pending.last_step, 'load')

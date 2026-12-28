@@ -13,7 +13,7 @@ import re
 
 
 STOCK_CFS_ERROR = (
-    "[CFS]: This file uses stock Creality M8200 tool changes. "
+    "This file uses stock Creality M8200 tool changes. "
     "Reslice with a profile that uses T commands for filament changes."
 )
 _STOCK_CFS = re.compile(rb"^[ \t]*(?:N\d+[ \t]*)?M8200(?=[ \tA-Z;*\r\n]|$)",

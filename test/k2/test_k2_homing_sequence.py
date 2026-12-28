@@ -101,6 +101,18 @@ class K2HomingTest(unittest.TestCase):
         else:
             self.sequence.cmd_G28(command)
 
+    def test_only_print_cancellation_marks_prepared_abort_recoverable(self):
+        self.printer.objects["motor_control"] = mock.Mock()
+        self.native._session_active = True
+        for error, expected in ((gcode.PrintCancelled("cancel"), True),
+                                (RuntimeError("cancel"), False)):
+            self.z_align.wait_prepare_complete.side_effect = error
+            with self.assertRaises(type(error)):
+                self.home(print_start=True)
+            call = self.native.request_homing_abort.call_args
+            self.assertEqual(call.kwargs.get("cancelled_print", False),
+                             expected)
+
     def test_contact_homing_rejects_invalid_temperature_before_motion(self):
         for temperature, target in ((float('nan'), 0.),
                                     (25., float('inf'))):
