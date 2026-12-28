@@ -219,7 +219,7 @@ class ManualFloorTests(unittest.TestCase):
         self.printer = printer = EventPrinter()
         self.fan = fan = mock.Mock()
         fan.control = temperature_fan.ControlBangBang(
-            fan, config_for(printer, 'temperature_fan chamber'))
+            fan, config_for(printer, 'temperature_fan chamber_fan'))
         fan.get_max_speed.return_value = 1.
         fan.min_speed = .1
         fan.target_temp = 35.
@@ -228,18 +228,31 @@ class ManualFloorTests(unittest.TestCase):
         fan.last_speed_value = 0.
         fan.get_temp.return_value = (38., 35.)
         fan.fan.get_mcu().estimated_print_time.side_effect = lambda t: t
-        printer.objects['temperature_fan chamber'] = fan
+        printer.objects['temperature_fan chamber_fan'] = fan
         self.floor = manual_floor.TemperatureFanManualFloor(config_for(
-            printer, 'temperature_fan_manual_floor chamber',
-            {'manual_fan': 'chamber_exhaust_manual'}))
+            printer, 'temperature_fan_manual_floor chamber_fan',
+            {'manual_fan': 'chamber_exhaust_fan'}))
         self.floor._handle_ready()
 
+    def test_native_command_uses_canonical_chamber_fan(self):
+        calls = self.printer.gcode.register_mux_command.call_args_list
+        command = next(c.args[3] for c in calls if c.args[:3] ==
+                       ('SET_TEMPERATURE_FAN_MANUAL_SPEED',
+                        'TEMPERATURE_FAN', 'chamber_fan'))
+        gcmd = mock.Mock()
+        gcmd.get_float.return_value = .4
+        command(gcmd)
+        self.assertEqual(self.floor.manual_speed, .4)
+        self.assertEqual(self.printer.objects[
+            'fan_generic chamber_exhaust_fan'].get_status(100.),
+            {'speed': .4})
+
     def test_dashboard_slider_sets_manual_floor(self):
-        alias = self.printer.objects['fan_generic chamber_exhaust_manual']
+        alias = self.printer.objects['fan_generic chamber_exhaust_fan']
         self.assertEqual(alias.get_status(100.), {'speed': 0.})
         calls = self.printer.gcode.register_mux_command.call_args_list
         command = next(c.args[3] for c in calls if c.args[:3] ==
-                       ('SET_FAN_SPEED', 'FAN', 'chamber_exhaust_manual'))
+                       ('SET_FAN_SPEED', 'FAN', 'chamber_exhaust_fan'))
         gcmd = mock.Mock()
         gcmd.get_float.return_value = .25
         command(gcmd)
