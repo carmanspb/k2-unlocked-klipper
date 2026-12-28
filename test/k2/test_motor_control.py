@@ -1247,8 +1247,9 @@ class MotorRestartLifecycleTests(unittest.TestCase):
             return reply
 
         control.axes.prepare_serial_bus = prepare_bus
-        control._startup_steps = lambda: (("serial_target_discovery",
-                                           control._startup_discover_serial_targets),)
+        discover = control._startup_discover_serial_targets
+        control._startup_steps = lambda: (
+            ("serial_target_discovery", discover),)
         if phase == "success":
             printer.gcode.respond_info.side_effect = lambda msg: (
                 reactor.end() if "startup succeeded" in msg else None)
