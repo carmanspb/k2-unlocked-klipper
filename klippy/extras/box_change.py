@@ -1576,7 +1576,8 @@ class BoxChangeEngine:
                 "Pause the print before running filament recovery.")
 
         # The sensor must be clear for the pull, then occupied after CFS load.
-        if self.filament_prompt_open and self.filament_prompt_open["kind"] == "pull":
+        if (self.filament_prompt_open
+                and self.filament_prompt_open["kind"] == "pull"):
             self._close_filament_prompt()
         self.resume_prepared = False
         request = self.pending
