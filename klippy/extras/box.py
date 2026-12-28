@@ -4032,6 +4032,23 @@ class Box:
         spots of the pad every clean."""
         return random.uniform(0.0, 2.0 * math.pi)
 
+    def _exit_chute(self, zone):
+        # Reverse the approach to clear the scraper before moving forward.
+        zone.service_move(x=self.wastebin_approach_x,
+                          velocity=self.clean_velocity)
+        zone.service_move(y=self.wastebin_approach_y,
+                          velocity=self.clean_velocity)
+
+    def center_for_external_pull(self):
+        toolhead = self.printer.lookup_object("toolhead")
+        center = self.printer.lookup_object("prtouch").home_xy
+        zone = self._zone()
+        with self._clean_motion("_box_external_pull_limits"):
+            self._exit_chute(zone)
+            zone.service_move(x=center[0], y=center[1],
+                              velocity=self.travel_velocity)
+            toolhead.wait_moves()
+
     def nozzle_clean(self, scrub_pad=True, *, exit_chute=False, shake=False):
         toolhead = self.printer.lookup_object("toolhead")
         zone = self._zone()
@@ -4041,14 +4058,7 @@ class Box:
             if self.clean_brush_y is not None:
                 self._wipe_chute_and_brush(zone, scrub_pad, shake)
                 if exit_chute:
-                    # Reverse the approach so the scraper releases the strand
-                    # before any forward travel toward the print.
-                    zone.service_move(
-                        x=self.wastebin_approach_x, velocity=self.clean_velocity
-                    )
-                    zone.service_move(
-                        y=self.wastebin_approach_y, velocity=self.clean_velocity
-                    )
+                    self._exit_chute(zone)
                 toolhead.wait_moves()
                 return
             left = self.clean_pad_left_x

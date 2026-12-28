@@ -99,6 +99,7 @@ class ChangeRequest:
     settled_temperature: object = None
     chute_flush_volume: object = None
     purge_in_prime_tower: bool = False
+    manual_load: bool = False
 
 
 class Operation:
@@ -466,6 +467,7 @@ class BoxChangeEngine:
         """Load a physical slot, whatever the print's map says."""
         return self.change(
             gcmd, slot, flush, logical_tool=self._slot_tool(slot),
+            manual_load=True,
             chute_flush_volume=chute_flush_volume,
         )
 
@@ -568,6 +570,7 @@ class BoxChangeEngine:
     def change(
         self, gcmd, target, flush=True, within_resume=False, logical_tool=None,
         chute_flush_volume=None, purge_in_prime_tower=False,
+        manual_load=False,
     ):
         if not self.box.is_valid_slot(target):
             raise gcmd.error(
@@ -663,6 +666,7 @@ class BoxChangeEngine:
                 flush=bool(flush),
                 chute_flush_volume=chute_flush_volume,
                 purge_in_prime_tower=purge_in_prime_tower,
+                manual_load=manual_load and fresh_change,
                 print_context=(
                     inherited_recovery.print_context
                     if inherited_recovery
@@ -2084,7 +2088,17 @@ class BoxChangeEngine:
                     )
             self.box.finish_tail(source)
 
-    def _free_filament(self, gcmd, request, fault_generation, source):
+    def _idle_external_service(self):
+        return (
+            not self.box.drivers
+            and not self._is_print_active()
+            and not self._is_print_file_command()
+            and not self._is_print_paused()
+            and self.resume_recovery is None
+        )
+
+    def _free_filament(self, gcmd, request, fault_generation, source,
+                       park_at_chute=False):
         """Retract, cut, and back the filament out of the extruder gears."""
         self._remember_hotend_filament(source)
         can_cut = self._cutter_ready()
@@ -2095,6 +2109,7 @@ class BoxChangeEngine:
             self._purge_temperature(source, None),
             fault_generation,
             request,
+            park_at_chute=park_at_chute,
         )
         self._op_step("cut")
         if request is None or request.retracted_source != source:
@@ -2147,7 +2162,14 @@ class BoxChangeEngine:
         else:
             source = self.box.external_slot
         with self.box.printhead_sensor_off():
-            self._free_filament(gcmd, None, fault_generation, source)
+            manual = (not tail and self.pending is None
+                      and self._idle_external_service())
+            self._free_filament(gcmd, None, fault_generation, source,
+                                park_at_chute=manual)
+            if manual and self._idle_external_service():
+                self._check_abort(fault_generation)
+                self.box.center_for_external_pull()
+                self._check_abort(fault_generation)
             self._op_step("pull")
             self.gcode.run_script_from_command(
                 "SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0"
@@ -2174,11 +2196,16 @@ class BoxChangeEngine:
 
     def _load_external(self, gcmd, source, fault_generation, request):
         temperature = self._purge_temperature(source, self.box.external_slot)
+        early_park = (request.manual_load and not request.print_context
+                      and not request.runout_recovery
+                      and self._idle_external_service())
         self._start_heat_home_and_wait(
-            gcmd, temperature, fault_generation, request
+            gcmd, temperature, fault_generation, request,
+            park_at_chute=early_park,
         )
         self._check_abort(fault_generation)
-        self._move_to_wastebin(request)
+        if not early_park:
+            self._move_to_wastebin(request)
         self.box.enable_filament_sensor()
         self._op_step("insert")
         self._wait_for_sensor(

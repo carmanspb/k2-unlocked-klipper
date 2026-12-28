@@ -30,6 +30,13 @@ After a restart, filament still at the switch is unconfirmed. Print start
 keeps the existing purge policy for that case. A new insertion after an
 empty sensor also receives the external feed step.
 
+With no CFS fitted, manual Load and Unload start heating, establish
+clearance and home XY if needed, then park at the purge chute while the
+nozzle heats. Load finishes at the rear. On Unload, after retraction,
+the head clears the scraper and moves to the configured center
+(`prtouch.home_xy`) before asking you to pull out the filament.
+Print changes, pauses and recovery keep their own positioning.
+
 ## Side-panel RFID reader
 
 The K2 Plus and K2 Pro profiles enable the side-panel reader. Both use the
