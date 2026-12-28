@@ -3029,8 +3029,6 @@ class BoxChangeEngine:
         if sd.file_position:
             return False
         external = self.box.external_slot
-        if self.tool_map and external not in self.tool_map.values():
-            return False
         metadata = read_metadata(sd.file_path())
         tool = metadata["first_tool"]
         if tool is None and len(metadata["tools"]) == 1:

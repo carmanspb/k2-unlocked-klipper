@@ -42,6 +42,11 @@ class ExternalColorChangeTest(unittest.TestCase):
             sd = SimpleNamespace(file_position=0, file_path=lambda: path)
             path.write_text("; T0\nSTART_PRINT\nT1\nT0\n")
             self.assertFalse(engine.wait_for_filament(sd))
+            engine.tool_map = {0: 1, 1: 2}
+            path.write_text("START_PRINT FILAMENT_SOURCE=EXTERNAL\nT1\n")
+            self.assertTrue(engine.wait_for_filament(sd))
+            engine.clear_resume_recovery()
+            path.write_text("START_PRINT\nT1\n")
             engine.tool_map = {0: 1, 1: 0}
             self.assertTrue(engine.wait_for_filament(sd))
             self.assertFalse(engine.prompt_status(False)["ready"])
