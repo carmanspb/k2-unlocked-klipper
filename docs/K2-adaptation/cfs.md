@@ -119,6 +119,12 @@ reports an error and can recover when the path stabilizes. Print admission
 and manual filament operations share this check. Homing, heating and
 cancellation remain independent.
 
+During a settled pause, the `paused_profile_editable_slots` status lists present
+untagged CFS slots whose assigned metadata can be edited. The ordinary
+`print_locked_slots` assignment list is unchanged, and clearing an assigned
+slot remains blocked. A stale or unavailable snapshot returns an empty
+editable list. This is not permission to remap tools or move filament.
+
 Disconnect invalidates operations, stops polling and cancels deferred runout. A new
 connection refreshes identity reservations from the persisted store. Results
 from an earlier connection cannot restore readiness after disconnect.

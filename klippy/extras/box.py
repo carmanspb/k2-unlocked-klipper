@@ -1478,7 +1478,8 @@ class Box:
                             **self._unavailable_status(),
                             slots=[dict(slot, rfid_reading=False)
                                    for slot in self.last_status["slots"]],
-                            print_locked_slots=None)
+                            print_locked_slots=None,
+                            paused_profile_editable_slots=[])
             return self._empty_status()
         self._clear_contained("status")
         self.last_status = status
@@ -1537,6 +1538,7 @@ class Box:
                 "active_slot": None,
             },
             "print_locked_slots": None,
+            "paused_profile_editable_slots": [],
             "data_ready": False,
             "temp_c": None,
             "humidity_pct": None,
@@ -1592,6 +1594,8 @@ class Box:
             "filament_prompt": self.change_engine.prompt_status(
                 snap.filament_detected),
             "print_locked_slots": self._print_locked_slots(),
+            "paused_profile_editable_slots": (
+                self._paused_profile_editable_slots()),
             "data_ready": snap.data_ready,
             # Legacy, see docs/K2-adaptation/cfs.md: per-box data is in boxes.
             "temp_c": snap.temp_c,
@@ -2728,11 +2732,40 @@ class Box:
             return "This slot is assigned to the current print"
         return None
 
-    def _check_slot_edit(self, gcmd, slot):
+    def _paused_profile_editable_slots(self):
+        # Profile metadata can be restored during a settled pause without
+        # altering print assignments or authorizing a filament operation.
+        stats = self.printer.lookup_object("print_stats", None)
+        pause = self.pause_resume
+        if (stats is None or stats.state != "paused" or not pause.is_paused
+                or pause.cancel_request_pending or not self.snapshot.data_ready
+                or self.startup_blocker() or self.operation_depth
+                or self.change_engine.running_operation()):
+            return []
+        locked = self._print_locked_slots()
+        if locked is None:
+            return []
+        toolhead = self.printer.lookup_object("toolhead")
+        end, now, empty = toolhead.check_busy(self.reactor.monotonic())
+        if not empty or end > now:
+            return []
+        return [
+            slot for slot in locked if self.is_physical_slot(slot)
+            and self._box_online(self._address_slot(slot)[0])
+            and self.snapshot.slot_mask & (1 << slot)
+            and slot not in self.rfid_identified
+            and self.rfid_percent.get(slot) is None
+            and slot not in self.rfid_pending
+            and slot not in self.rfid_busy
+            and slot not in self.rfid_forced
+        ]
+
+    def _check_slot_edit(self, gcmd, slot, allow_paused_save=False):
         if not gcmd.get_int("GUARD_PRINT", 0, minval=0, maxval=1):
             return
         blocker = self.slot_print_edit_blocker(slot)
-        if blocker:
+        if blocker and not (allow_paused_save
+                            and slot in self._paused_profile_editable_slots()):
             raise gcmd.error(blocker)
         if self.operation_depth or self.change_engine.running_operation():
             raise gcmd.error("Wait for the filament operation to finish")
@@ -2759,7 +2792,7 @@ class Box:
             raise gcmd.error("SLOT is required")
         if not self.is_valid_slot(slot):
             raise gcmd.error("%s is not online" % self.slot_label(slot))
-        self._check_slot_edit(gcmd, slot)
+        self._check_slot_edit(gcmd, slot, allow_paused_save=True)
         material = self._param(gcmd, "MATERIAL")
         if not material:
             raise gcmd.error("MATERIAL is required")

@@ -361,6 +361,7 @@ class BoxChangeEngine:
         self.purge_retract_pending = False
         self.pause_retract = None
         self.pause_prime_completed = False
+        self.pause_service_needs_clean = False
         self.resume_recovery = None
         self.filament_prompt_open = None
         self.resume_prepared = False
@@ -1372,6 +1373,7 @@ class BoxChangeEngine:
         self.operation = None
         self.pending = None
         self.resume_prepared = False
+        self.pause_service_needs_clean = False
         self.clear_resume_recovery()
         self.pause_thermal = None
 
@@ -1407,6 +1409,7 @@ class BoxChangeEngine:
     def capture_pause(self, _gcmd=None):
         self.pause_retract = None
         self.pause_prime_completed = False
+        self.pause_service_needs_clean = False
         self._begin_pause_thermal(None)
         # Only filament prepared during this pause may skip the resume prime.
         self.resume_prepared = False
@@ -1455,16 +1458,22 @@ class BoxChangeEngine:
             not full_prime and not self.resume_prepared
             and detected is not False and self.pause_retract is not None
         )
+        clean_only = False
+        if not full_prime and not short_prime:
+            x, y = self.box._zone().service_position()[:2]
+            at_wastebin = (abs(x - self.box.wastebin_x) < 0.01
+                           and abs(y - self.box.wastebin_y) < 0.01)
+            clean_only = self.pause_service_needs_clean or not at_wastebin
         self._op_start(
             "resume",
             None,
             slot,
-            ["temperature", "purge"] if full_prime or short_prime
+            ["temperature", "purge"] if full_prime or short_prime or clean_only
             else ["temperature"],
             target_tool=self.active_tool if slot == self.active_slot else None,
         )
         try:
-            if full_prime or short_prime:
+            if full_prime or short_prime or clean_only:
                 move = self.printer.lookup_object("gcode_move")
                 saved = move.saved_states[
                     "PAUSE_STATE"
@@ -1490,6 +1499,11 @@ class BoxChangeEngine:
                 )
             elif short_prime:
                 self._prime_after_pause(gcmd, generation)
+            elif clean_only:
+                self._op_step("purge")
+                self._check_abort(generation)
+                self.box.nozzle_clean()
+                self._check_abort(generation)
             else:
                 x, y = self.box._zone().service_position()[:2]
                 if (abs(x - self.box.wastebin_x) < 0.01
@@ -1500,6 +1514,7 @@ class BoxChangeEngine:
             if conflict is not None:
                 # Came back while heating: cool down like any failure here.
                 raise RuntimeError(conflict[1])
+            self.pause_service_needs_clean = False
         except Exception as exc:
             message = "RESUME preparation failed: %s" % exc
             # The print stays paused: keep the steps up with what failed.
@@ -2462,6 +2477,7 @@ class BoxChangeEngine:
                 )
         self.purge_retract_pending = purge > 0.0 or prime > 0.0
         self.box.set_hotend_filament(target, self._effective_temp(target))
+        self.pause_service_needs_clean = False
         if target == self.box.external_slot:
             self.external_confirmed = True
             self.external_start_pending = False

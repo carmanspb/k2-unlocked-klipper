@@ -126,6 +126,61 @@ class CFSAPITests(unittest.TestCase):
         self.box.cmd_slot_set(gcmd)
         self.assertEqual(self.box.profile(13)["material"], "PLA")
 
+    def test_settled_pause_allows_assigned_physical_profile_save_only(self):
+        self.printer.objects["print_stats"].state = "paused"
+        pause = self.box.pause_resume
+        pause.is_paused = True
+        self.engine.mapping_filename = "mapped.gcode"
+        self.engine.tool_map = {0: 0}
+        self.box.snapshot = lifecycle.box.BoxSnapshot(
+            data_ready=True, loaded_slot=0, slot_mask=1)
+        self.printer.objects["toolhead"] = mock.Mock()
+        busy = self.printer.objects["toolhead"].check_busy
+        busy.return_value = (0., 0., True)
+        command = GCodeCommand(self.printer.gcode, "", "", {
+            "SLOT": "0", "GUARD_PRINT": "1",
+            "MATERIAL": "PLA", "COLOR": "112233",
+        }, False)
+        self.assertEqual(self.box.get_status(0.)[
+            "paused_profile_editable_slots"], [0])
+        self.box.cmd_slot_set(command)
+        self.assertEqual(self.box.profile(0)["material"], "PLA")
+        self.assertEqual(self.engine.tool_map, {0: 0})
+        self.assertEqual(self.box.get_status(0.)["print_locked_slots"], [0])
+        with self.assertRaisesRegex(CommandError, "assigned"):
+            self.box.cmd_slot_clear(command)
+
+        current = self.api.profile(dict(api_version=1, slot=0))
+        edit = dict(api_version=1, slot=0, topology=current["topology"],
+                    if_revision=current["revision"],
+                    changes={"color": "#654321"})
+        self.assertEqual(self.api.profile(edit)["profile"]["color"], "#654321")
+        for label, target, attr, invalid in (
+            ("pause pending", pause, "is_paused", False),
+            ("cancel pending", pause, "cancel_request_pending", True),
+            ("unassigned", self.engine, "mapping_filename", None),
+            ("offline", self.box, "drivers_ready", False),
+            ("operation", self.box, "operation_depth", 1),
+            ("RFID", self.box, "rfid_identified", {0}),
+            ("RFID pending", self.box, "rfid_pending", {0}),
+            ("empty", self.box, "snapshot",
+             lifecycle.box.BoxSnapshot(data_ready=True)),
+            ("parking", busy, "return_value", (1., 0., False)),
+        ):
+            with self.subTest(label=label), mock.patch.object(
+                    target, attr, invalid):
+                self.assertEqual(self.box._paused_profile_editable_slots(), [])
+                with self.assertRaises(CommandError):
+                    self.box.cmd_slot_set(command)
+                current = self.api.profile(dict(api_version=1, slot=0))
+                edit["if_revision"] = current["revision"]
+                if label == "operation":
+                    self.assert_error("busy", self.api.profile, edit)
+                else:
+                    self.assert_error("print_slot_locked",
+                                      self.api.profile, edit)
+        self.assertEqual(self.box.profile(0)["color"], "#654321")
+
     def test_paused_runout_reserves_the_recovery_slot_on_another_unit(self):
         self.box.drivers[4] = mock.Mock()
         self.box.box_ids[4] = bytes(range(12, 24))
@@ -418,6 +473,29 @@ class CFSAPITests(unittest.TestCase):
         self.box.cmd_unload(unload)
         self.engine.unload.assert_called_once_with(
             unload, manual=False, cfs_only=False)
+
+    def test_paused_api_source_selection_keeps_existing_operation_guards(self):
+        self.printer.objects["print_stats"].state = "paused"
+        self.box.pause_resume.is_paused = True
+        for slot in (0, "external"):
+            with self.subTest(slot=slot):
+                expected = (self.box.external_slot
+                            if slot == "external" else slot)
+                self.run_request(self.request("load", slot))
+                self.assertEqual(
+                    self.engine.select_slot.call_args.args[1], expected)
+                self.run_request(self.request("unload", slot))
+                self.assertEqual(
+                    self.engine.unload.call_args.kwargs["expected_slot"],
+                    expected)
+                self.box.operation_depth = 1
+                self.assert_error("busy", self.api.submit,
+                                  self.request("load", slot))
+                self.box.operation_depth = 0
+                self.printer.objects["print_stats"].state = "printing"
+                self.assert_error("printing", self.api.submit,
+                                  self.request("load", slot))
+                self.printer.objects["print_stats"].state = "paused"
 
     def test_gcode_manual_controls_do_not_overtake_queued_api_request(self):
         self.api.submit(self.request())

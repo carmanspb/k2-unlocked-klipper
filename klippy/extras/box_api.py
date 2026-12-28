@@ -235,9 +235,12 @@ class CFSAPI:
                     raise APIError("invalid_profile", "Use an RGB hex color")
             normalized[key] = value.upper() if key == "material" else value
         with self.gcode.get_mutex():
-            if slot == self.box.external_slot:
+            stats = self.printer.lookup_object("print_stats", None)
+            if (slot == self.box.external_slot
+                    or (stats is not None and stats.state == "paused")):
                 blocker = self.box.slot_print_edit_blocker(slot)
-                if blocker:
+                if (blocker and slot not in
+                        self.box._paused_profile_editable_slots()):
                     raise APIError("print_slot_locked", blocker)
             if request.get("if_revision") != self._profile(slot)["revision"]:
                 raise APIError("profile_conflict", "Stored profile changed")
