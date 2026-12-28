@@ -3,15 +3,19 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import configparser
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'klippy'))
 from configfile import ConfigWrapper
-from gcode import GCodeCommand
+from gcode import Coord, GCodeCommand
 from pins import PrinterPins
-from extras import prtouch, homing, z_tilt
+from extras import prtouch, homing, z_tilt, z_thermal_adjust, gcode_move
+from extras import temperature_combined, extended_zone_transform
+from extras.bed_mesh import BedMesh, MoveSplitter
+from kinematics.corexy import CoreXYKinematics
 from test_managed_homing import EventPrinter
 
 
@@ -53,6 +57,16 @@ class PRTouchTests(unittest.TestCase):
         self.box.get_filament_sensor_state.return_value = (None, None)
         self.box.travel_velocity = 1800.
         self.wrapper = prtouch.load_config(self.config)
+        # Route precision contact through the real CoreXY/native rail
+        # homing implementation; only the physical rail is simulated.
+        kin = printer.objects['toolhead'].get_kinematics()
+        zrail = kin.rails[2]
+        zrail.get_range.return_value = (-2., 350.)
+        zrail.get_homing_info.return_value = SimpleNamespace(
+            position_endstop=self.wrapper.position_endstop,
+            positive_dir=False, speed=5., retract_dist=0.)
+        zrail.get_endstops.return_value = [(self.wrapper, 'probe')]
+        kin.home.side_effect = lambda hs: CoreXYKinematics.home(kin, hs)
 
     def test_upstream_ack_subscriptions_and_configuration(self):
         wrapper = self.wrapper
@@ -74,6 +88,357 @@ class PRTouchTests(unittest.TestCase):
         self.assertIn('PREPARE_Z', names)
         self.assertNotIn('PRTOUCH_HOME', names)
         self.assertNotIn('PRTOUCH_HOME_Z', names)
+
+    def test_legacy_print_temp_rejected_before_homing_or_cleaning(self):
+        command = GCodeCommand(
+            self.printer.gcode, 'HOME_Z_PRECISE',
+            'HOME_Z_PRECISE PRINT_TEMP=200', {'PRINT_TEMP': '200'}, False)
+        toolhead = self.printer.objects['toolhead']
+        with self.assertRaisesRegex(command.error,
+                                    'no longer accepts PRINT_TEMP'):
+            self.wrapper.cmd_HOME_Z_PRECISE(command)
+        self.printer.gcode.run_script_from_command.assert_not_called()
+        toolhead.manual_move.assert_not_called()
+        toolhead.set_position.assert_not_called()
+
+    def test_precise_home_keeps_configured_contact_coordinate(self):
+        self.build(z_offset='1.25')
+        wrapper = self.wrapper
+        wrapper._check_operation = mock.Mock()
+        wrapper._multi_sample_probe_z = mock.Mock(
+            return_value=(.3, [.29, .3, .31], [.29, .3, .31]))
+        toolhead = self.printer.objects['toolhead']
+        toolhead.get_status.return_value = {'homed_axes': 'xyz'}
+        toolhead.get_position.side_effect = lambda: [120., 130., 5., 0.]
+        command = GCodeCommand(
+            self.printer.gcode, 'HOME_Z_PRECISE', 'HOME_Z_PRECISE', {}, False)
+        wrapper._cmd_HOME_Z_PRECISE(command)
+        rewritten = toolhead.set_position.call_args.args[0]
+        self.assertAlmostEqual(rewritten[2], 5.95)
+        wrapper._multi_sample_probe_z.assert_called_once_with(
+            command, expected_z=1.25)
+
+    def _native_thermal_fixture(self, primary=True, mesh=False,
+                                model='k2-plus', cutoff=None):
+        model_cfg = configparser.RawConfigParser(strict=False)
+        model_cfg.read(Path(__file__).resolve().parents[2] /
+                       'config' / 'k2' / (model + '.cfg'))
+        self.build(primary=primary, z_offset='1.25',
+                   home_xy=model_cfg['prtouch']['home_xy'])
+        home_xy = [float(v) for v in
+                   model_cfg['prtouch']['home_xy'].split(',')]
+        printer = self.printer
+        toolhead = printer.objects['toolhead']
+        position = [*home_xy, 5., 0.]
+        kin = toolhead.get_kinematics()
+        kin.rails[2].get_range.return_value = (
+            model_cfg.getfloat('stepper_z', 'position_min'),
+            model_cfg.getfloat('stepper_z', 'position_max'))
+        if not primary:
+            # Secondary PRTouch can establish direct contact even if the
+            # Z rail has a conventional endstop instead of a virtual probe.
+            kin.rails[2].get_endstops.return_value = [
+                (object(), 'stepper_z')]
+        toolhead.get_status.return_value = {'homed_axes': 'xyz'}
+        toolhead.get_position.side_effect = lambda: list(position)
+
+        def set_position(pos, homing_axes=""):
+            position[:] = pos
+            printer.send_event('toolhead:set_position')
+
+        def manual_move(pos, speed):
+            for i, value in enumerate(pos):
+                if value is not None:
+                    position[i] = value
+            printer.send_event('toolhead:manual_move')
+
+        def move(pos, speed):
+            position[:] = pos
+
+        toolhead.set_position.side_effect = set_position
+        toolhead.manual_move.side_effect = manual_move
+        toolhead.move.side_effect = move
+        printer.gcode.Coord = Coord
+        gmove = printer.objects['gcode_move'] = gcode_move.GCodeMove(
+            self.config)
+        bed = BedMesh.__new__(BedMesh)
+        bed.toolhead = toolhead
+        bed.last_position = list(position)
+        bed.fade_start, bed.fade_end, bed.fade_dist = 5., 50., 45.
+        bed.fade_target = bed.tool_offset = 0.
+        bed.log_fade_complete = False
+        bed.z_mesh = (SimpleNamespace(calc_z=lambda x, y: .03)
+                      if mesh else None)
+        config = SimpleNamespace(getfloat=lambda name, default, **kw: default)
+        bed.splitter = MoveSplitter(config, printer.gcode)
+        bed.splitter.initialize(bed.z_mesh, bed.fade_target)
+        gmove.set_move_transform(bed)
+
+        parser = configparser.RawConfigParser()
+        parser.read_dict({'z_thermal_adjust': {
+            'temp_coeff': '-.001', 'min_temp': '-30', 'max_temp': '350',
+            'max_z_adjustment': '.2', 'smooth_time': '2'}})
+        thermal = printer.objects['z_thermal_adjust'] = (
+            z_thermal_adjust.ZThermalAdjuster(ConfigWrapper(
+                printer, parser, {}, 'z_thermal_adjust')))
+        printer.steppers['z'].get_step_dist.return_value = .001
+        thermal.handle_connect()
+        # Use the same virtual single-source sensor as the model profiles.
+        printer.objects['extruder'] = mock.Mock()
+        printer.objects['extruder'].get_status.return_value = {
+            'temperature': 140.}
+        self.main.estimated_print_time.side_effect = lambda t: t
+        parser.read_dict({'temperature_combined': {
+            'sensor_list': 'extruder', 'combination_method': 'mean',
+            'maximum_deviation': '1.0'}})
+        sensor = temperature_combined.PrinterSensorCombined(ConfigWrapper(
+            printer, parser, {}, 'temperature_combined'))
+        sensor.setup_minmax(-30., 350.)
+        sensor.setup_callback(thermal.temperature_callback)
+        sensor._handle_connect()
+        sensor._temperature_update_event(100.)
+        self.thermal_sensor = sensor
+        thermal.ref_temperature = 40.
+        gmove._handle_ready()
+        # The K2 service-zone transform wraps the thermal and mesh
+        # transforms at klippy:ready, just as in the real model profiles.
+        printer.gcode.ready_gcode_handlers = {}
+        printer.gcode.gcode_handlers = {}
+        toolhead.Coord = Coord
+        toolhead.kin = SimpleNamespace(
+            rails=[SimpleNamespace(position_min=0., position_max=350.),
+                   SimpleNamespace(position_min=0., position_max=352.)],
+            axes_min=(0., 0., 0.), axes_max=(350., 352., 350.),
+            limits=[(0., 350.), (0., 352.), (0., 350.)],
+            get_status=lambda t: {'homed_axes': 'xyz'})
+        parser.read_dict({'extended_zone_transform': {},
+                          'printer': {'kinematics': 'corexy'}})
+        zone = extended_zone_transform.ExtendedZoneTransform(
+            ConfigWrapper(printer, parser, {}, 'extended_zone_transform'))
+        zone._handle_ready()
+        self.assertIs(zone.next_transform, thermal)
+        self.assertIs(thermal.next_transform, bed)
+        # A previously applied native correction, not a G-code offset.
+        self.assertAlmostEqual(thermal.z_adjust_mm, .1)
+        if cutoff is not None:
+            # This correction was already applied below the cutoff during
+            # the previous print and then retained at clearance.
+            thermal.off_above_z = cutoff
+
+        def sample(gcmd, expected_z):
+            toolhead.set_position([position[0], position[1], .3,
+                                   position[3]])
+            return .3, [.29, .3, .31], [.29, .3, .31]
+
+        self.wrapper._multi_sample_probe_z = mock.Mock(side_effect=sample)
+        return thermal, gmove, position
+
+    def test_native_thermal_reference_with_existing_precise_home_moves(self):
+        for model, primary, current_xy, mesh, cutoff in (
+                ('k2-plus', True, False, False, None),
+                ('k2-pro', True, True, True, None),
+                ('k2-plus', False, True, False, None),
+                ('k2-pro', True, False, True, 1.),
+                ('k2-plus', True, False, False, 1.)):
+            with self.subTest(model=model, primary=primary,
+                              current_xy=current_xy, mesh=mesh,
+                              cutoff=cutoff):
+                thermal, gmove, position = self._native_thermal_fixture(
+                    primary=primary, mesh=mesh, model=model, cutoff=cutoff)
+                command = GCodeCommand(
+                    self.printer.gcode, 'HOME_Z_PRECISE', '',
+                    {'CURRENT_XY': str(int(current_xy)), 'CLEAN': '0'},
+                    False)
+                phoming = homing.PrinterHoming(self.config)
+                self.printer.objects['homing'] = phoming
+                phoming.begin_homing_session('Z')
+                # Preserve live offsets and X/Y/E coordinates. Native
+                # homing discards only a transient G92 Z coordinate.
+                gmove.homing_position = [.01, .02, .04, 0.]
+                gmove.base_position = [.1, .2, .7, .8]
+                completed = []
+                self.printer.register_event_handler(
+                    'homing:home_axes', lambda state: completed.append(
+                        (state, list(state.get_axes()))))
+                self.wrapper.cmd_HOME_Z_PRECISE(command)
+                self.printer.gcode.run_script_from_command.assert_not_called()
+                self.assertEqual(len(completed), 1)
+                self.assertIsInstance(completed[0][0], homing.Homing)
+                self.assertEqual(completed[0][1], [2])
+                self.assertEqual(thermal.ref_temperature, 140.)
+                self.assertFalse(thermal.ref_temp_override)
+                self.assertEqual(thermal.z_adjust_mm, 0.)
+                self.assertEqual(thermal.last_z_adjust_mm, 0.)
+                self.assertAlmostEqual(gmove.last_position[2],
+                                       position[2] - (.03 if mesh else 0.))
+                self.assertEqual(gmove.homing_position,
+                                 [.01, .02, .04, 0.])
+                self.assertEqual(gmove.base_position, [.1, .2, .04, .8])
+                contact = self.printer.objects['toolhead'].set_position
+                self.assertAlmostEqual(contact.call_args.args[0][2],
+                                       0. if current_xy else 1.25)
+
+                # First pure Z at the contact temperature after clearing
+                # the old adjustment must not retain that old correction.
+                gmove.cmd_G1(GCodeCommand(
+                    self.printer.gcode, 'G1', '', {'Z': '.25'}, False))
+                self.assertAlmostEqual(
+                    position[2], .29 + (.03 if mesh else 0.))
+                # Native Klipper updates on XY motion and retains the
+                # applied adjustment for subsequent Z-only/E-only moves.
+                self.printer.reactor.now = 102.
+                self.printer.objects['extruder'].get_status.return_value = {
+                    'temperature': 240.}
+                self.thermal_sensor._temperature_update_event(102.)
+                for params in ({'Z': '.65'}, {'X': '125', 'Y': '135'},
+                               {'Z': '.25'}, {'E': '1'}):
+                    gmove.cmd_G1(GCodeCommand(
+                        self.printer.gcode, 'G1', '', params, False))
+                    if 'X' in params:
+                        self.assertAlmostEqual(thermal.z_adjust_mm, .1)
+                    elif params.get('Z') == '.65':
+                        self.assertEqual(thermal.z_adjust_mm, 0.)
+                    elif params.get('Z') == '.25' or 'E' in params:
+                        self.assertAlmostEqual(
+                            position[2], .39 + (.03 if mesh else 0.))
+                # Pause/resume saves logical coordinates, not the
+                # temperature-corrected physical nozzle position.
+                gmove.cmd_SAVE_GCODE_STATE(GCodeCommand(
+                    self.printer.gcode, 'SAVE_GCODE_STATE', '',
+                    {'NAME': 'PAUSE_STATE'}, False))
+                gmove.cmd_G1(GCodeCommand(
+                    self.printer.gcode, 'G1', '',
+                    {'X': '140', 'Y': '150', 'Z': '7'}, False))
+                self.printer.reactor.now = 104.
+                self.printer.objects['extruder'].get_status.return_value = {
+                    'temperature': 220.}
+                self.thermal_sensor._temperature_update_event(104.)
+                gmove.cmd_RESTORE_GCODE_STATE(GCodeCommand(
+                    self.printer.gcode, 'RESTORE_GCODE_STATE', '',
+                    {'NAME': 'PAUSE_STATE', 'MOVE': '1'}, False))
+                self.assertEqual(thermal.ref_temperature, 140.)
+                self.assertAlmostEqual(thermal.z_adjust_mm, .08)
+                self.assertAlmostEqual(
+                    position[2], .37 + (.03 if mesh else 0.))
+                phoming.end_homing_session()
+
+    def test_standard_g28_and_precise_home_clear_native_cutoff_cache(self):
+        for model in ('k2-plus', 'k2-pro'):
+            with self.subTest(model=model):
+                thermal, gmove, position = self._native_thermal_fixture(
+                    model=model, cutoff=1.)
+                printer = self.printer
+                toolhead = printer.objects['toolhead']
+                session = mock.Mock()
+
+                def probe(gcmd):
+                    toolhead.set_position([position[0], position[1], .3,
+                                           position[3]])
+
+                session.run_probe.side_effect = probe
+                session.pull_probed_results.return_value = [
+                    SimpleNamespace(bed_z=.3 - 1.25)]
+                printer.objects['probe'].start_probe_session = mock.Mock(
+                    return_value=session)
+                printer.gcode.create_gcode_command.side_effect = (
+                    lambda name, line, params: GCodeCommand(
+                        printer.gcode, name, line, params, False))
+                phoming = homing.PrinterHoming(self.config)
+                printer.objects['homing'] = phoming
+                phoming.cmd_G28(GCodeCommand(
+                    printer.gcode, 'G28', 'G28 Z', {'Z': ''}, False))
+                self.assertEqual(thermal.ref_temperature, 140.)
+                self.assertEqual(thermal.z_adjust_mm, 0.)
+                # Existing post-home clearance/reset synchronizes the
+                # native remaining cache, exactly as precise home does.
+                toolhead.manual_move([None, None, 5.], 5.)
+                gmove.reset_last_position()
+                self.assertEqual(thermal.last_z_adjust_mm, 0.)
+                self.assertAlmostEqual(gmove.last_position[2], 5.)
+
+    def test_precise_native_home_releases_temporary_z_before_accepting(self):
+        for succeeds in (True, False):
+            with self.subTest(succeeds=succeeds):
+                self.build(primary=True)
+                wrapper = self.wrapper
+                toolhead = self.printer.objects['toolhead']
+                toolhead.get_status.return_value = {'homed_axes': 'xy'}
+                toolhead.get_position.side_effect = lambda: [120., 130.,
+                                                               5., 0.]
+                wrapper._seed_z_homed_if_needed = mock.Mock()
+                wrapper._check_operation = mock.Mock()
+                events = []
+                kin = toolhead.get_kinematics()
+                kin.clear_homing_state.side_effect = (
+                    lambda axes: events.append(('clear', axes)))
+                toolhead.set_position.side_effect = (
+                    lambda pos, homing_axes: events.append(
+                        ('set', homing_axes)))
+                self.printer.register_event_handler(
+                    'homing:home_axes', lambda state: events.append(
+                        ('complete', state.get_axes())))
+                if succeeds:
+                    wrapper._multi_sample_probe_z = mock.Mock(
+                        return_value=(.3, [.29, .3, .31],
+                                      [.29, .3, .31]))
+                else:
+                    wrapper._multi_sample_probe_z = mock.Mock(
+                        side_effect=RuntimeError('no accepted contact'))
+                command = GCodeCommand(
+                    self.printer.gcode, 'HOME_Z_PRECISE', '', {}, False)
+                if succeeds:
+                    wrapper._cmd_HOME_Z_PRECISE(command)
+                    self.assertEqual(events, [('clear', 'z'), ('set', 'z'),
+                                              ('complete', [2])])
+                else:
+                    with self.assertRaisesRegex(RuntimeError,
+                                                'no accepted contact'):
+                        wrapper._cmd_HOME_Z_PRECISE(command)
+                    self.assertEqual(events, [('clear', 'z')])
+
+    def test_native_thermal_reference_unchanged_when_contact_fails(self):
+        thermal, _, _ = self._native_thermal_fixture()
+        self.wrapper._multi_sample_probe_z.side_effect = RuntimeError(
+            'contact failed')
+        command = GCodeCommand(self.printer.gcode, 'HOME_Z_PRECISE', '',
+                               {'CLEAN': '0'}, False)
+        with self.assertRaisesRegex(RuntimeError, 'contact failed'):
+            self.wrapper._cmd_HOME_Z_PRECISE(command)
+        self.assertEqual(thermal.ref_temperature, 40.)
+        self.printer.gcode.run_script_from_command.assert_not_called()
+
+    def test_native_thermal_reference_unchanged_when_cancelled(self):
+        thermal, _, _ = self._native_thermal_fixture()
+        phoming = homing.PrinterHoming(self.config)
+        self.printer.objects['homing'] = phoming
+        phoming.begin_homing_session('Z')
+
+        def sample(gcmd, expected_z):
+            phoming.request_homing_abort('cancelled after sampling')
+            return .3, [.29, .3, .31], [.29, .3, .31]
+
+        self.wrapper._multi_sample_probe_z.side_effect = sample
+        completed = []
+        self.printer.register_event_handler(
+            'homing:home_axes', lambda state: completed.append(state))
+        command = GCodeCommand(self.printer.gcode, 'HOME_Z_PRECISE', '',
+                               {'CLEAN': '0'}, False)
+        with self.assertRaisesRegex(RuntimeError, 'cancelled after sampling'):
+            self.wrapper.cmd_HOME_Z_PRECISE(command)
+        self.assertEqual(thermal.ref_temperature, 40.)
+        self.printer.gcode.run_script_from_command.assert_not_called()
+        self.printer.objects['toolhead'].set_position.assert_not_called()
+        self.assertEqual(completed, [])
+
+    def test_native_thermal_reference_unchanged_when_paused(self):
+        thermal, _, _ = self._native_thermal_fixture()
+        self.printer.objects['pause_resume'].is_paused = True
+        command = GCodeCommand(self.printer.gcode, 'HOME_Z_PRECISE', '',
+                               {'CLEAN': '0'}, False)
+        with self.assertRaisesRegex(command.error, 'Cannot home Z'):
+            self.wrapper.cmd_HOME_Z_PRECISE(command)
+        self.assertEqual(thermal.ref_temperature, 40.)
+        self.printer.gcode.run_script_from_command.assert_not_called()
 
     def test_primary_probe_uses_upstream_session_interface(self):
         self.build(primary=True)
@@ -342,6 +707,7 @@ class PRTouchTests(unittest.TestCase):
         toolhead = self.printer.objects['toolhead']
         toolhead.get_status.return_value = {'homed_axes': 'xyz'}
         gcmd = mock.Mock()
+        gcmd.get_command_parameters.return_value = {}
         gcmd.get_int.side_effect = lambda key, default=0, **kw: default
         gcmd.get_float.side_effect = lambda key, default=None, **kw: default
 
@@ -356,6 +722,7 @@ class PRTouchTests(unittest.TestCase):
 
     def test_home_selects_center_or_current_xy_with_one_command(self):
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         self.printer.objects['toolhead'].get_status.return_value = {
             'homed_axes': 'xyz'}
         command.get_int.side_effect = (
@@ -378,6 +745,7 @@ class PRTouchTests(unittest.TestCase):
         self.printer.objects['toolhead'].get_position.return_value = [
             1., 2., 0., 0.]
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         command.get_float.side_effect = lambda key, default=None, **kw: default
         command.get_int.side_effect = lambda key, default=0, **kw: default
         self.wrapper._managed_home = mock.Mock()
@@ -400,6 +768,7 @@ class PRTouchTests(unittest.TestCase):
         self.printer.objects['toolhead'].get_status.return_value = {
             'homed_axes': 'xy'}
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         command.get_float.side_effect = lambda key, default=None, **kw: default
         command.get_int.side_effect = lambda key, default=0, **kw: default
         self.wrapper._managed_home = mock.Mock()
@@ -415,6 +784,7 @@ class PRTouchTests(unittest.TestCase):
         toolhead.get_status.return_value = {'homed_axes': 'xyz'}
         toolhead.get_position.return_value = [14., 25., 0., 0.]
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         command.get_float.side_effect = lambda key, default=None, **kw: default
         command.get_int.side_effect = lambda key, default=0, **kw: default
         self.wrapper._managed_home = mock.Mock()
@@ -433,6 +803,7 @@ class PRTouchTests(unittest.TestCase):
         toolhead.get_status.return_value = {'homed_axes': 'xyz'}
         toolhead.get_position.return_value = [14., 25., 0., 0.]
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         command.get_float.side_effect = lambda key, default=None, **kw: default
         command.get_int.side_effect = (
             lambda key, default=0, **kw: 1 if key == 'CURRENT_XY'
@@ -452,6 +823,7 @@ class PRTouchTests(unittest.TestCase):
         self.printer.objects['toolhead'].get_status.return_value = {
             'homed_axes': 'xyz'}
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         command.get_float.side_effect = lambda key, default=None, **kw: default
         command.get_int.side_effect = lambda key, default=0, **kw: default
         self.wrapper._managed_home = mock.Mock()
@@ -467,6 +839,7 @@ class PRTouchTests(unittest.TestCase):
         self.printer.objects['toolhead'].get_status.return_value = {
             'homed_axes': 'xyz'}
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         command.get_int.side_effect = lambda key, default=0, **kw: default
         command.get_float.side_effect = lambda key, default=None, **kw: default
         self.wrapper._managed_home = mock.Mock()
@@ -484,6 +857,7 @@ class PRTouchTests(unittest.TestCase):
         self.printer.objects['toolhead'].get_status.return_value = {
             'homed_axes': 'xyz'}
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         command.get_int.side_effect = lambda key, default=0, **kw: default
         command.get_float.side_effect = (
             lambda key, default=None, **kw: 175.
@@ -524,6 +898,7 @@ class PRTouchTests(unittest.TestCase):
         self.heater.lookup_heater.return_value.get_temp.return_value = (
             25., 75.)
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         command.get_int.side_effect = lambda key, default=0, **kw: default
         command.get_float.side_effect = lambda key, default=None, **kw: default
         self.printer.gcode.run_script_from_command.side_effect = (
@@ -674,6 +1049,7 @@ class PRTouchTests(unittest.TestCase):
         self.printer.objects['toolhead'].get_status.return_value = {
             'homed_axes': 'xy'}
         command = mock.Mock(error=RuntimeError)
+        command.get_command_parameters.return_value = {}
         command.get_int.side_effect = (
             lambda key, default=0, **kw: 1 if key == 'CURRENT_XY'
             else default)
@@ -684,6 +1060,7 @@ class PRTouchTests(unittest.TestCase):
     def test_precise_home_refuses_pause_before_cleaning(self):
         self.printer.objects["pause_resume"].is_paused = True
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         command.error.side_effect = lambda message: RuntimeError(message)
         with self.assertRaisesRegex(RuntimeError, "paused"):
             self.wrapper.cmd_HOME_Z_PRECISE(command)
@@ -696,6 +1073,7 @@ class PRTouchTests(unittest.TestCase):
         heaters = self.printer.objects['heaters'] = mock.Mock()
         heaters.lookup_heater.return_value.get_temp.return_value = (160., 0.)
         command = mock.Mock(error=RuntimeError)
+        command.get_command_parameters.return_value = {}
         command.get_int.side_effect = lambda key, default=0, **kw: default
         with self.assertRaisesRegex(RuntimeError, 'Cool the nozzle'):
             self.wrapper.cmd_HOME_Z_PRECISE(command)
