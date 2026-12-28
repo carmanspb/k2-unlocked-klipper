@@ -26,6 +26,9 @@ class Completion:
         self.reactor = reactor
         self.result = None
 
+    def complete(self, result):
+        self.result = result
+
     def wait(self, deadline=None):
         if self.result is None and deadline is not None:
             self.reactor.pause(deadline)
@@ -180,6 +183,7 @@ class Printer:
         self.events = {}
         self.objects = {}
         self.shutdown = None
+        self.state = "ready"
         self.gcode = mock.Mock()
         self.objects["gcode"] = self.gcode
         self.objects["homing"] = object()
@@ -247,6 +251,9 @@ class Printer:
 
     def register_event_handler(self, name, callback):
         self.events.setdefault(name, []).append(callback)
+
+    def get_state_message(self):
+        return self.state, self.state
 
     def is_shutdown(self):
         return self.shutdown is not None
@@ -1118,6 +1125,227 @@ class HostTests(unittest.TestCase):
         self.control.cmd_MOTOR_RETRY_STARTUP(gcmd)
         kin.clear_homing_state.assert_called_once_with("xyz")
         self.assertFalse(self.control.is_ready)
+
+
+class MotorRestartLifecycleTests(unittest.TestCase):
+    def run_lifecycle(self, model, phase, result):
+        # Actual profile pin assignments from the shipped Plus/Pro model cfgs.
+        # No physical GPIO or serial I/O is performed by the test.
+        from reactor import Reactor as NativeReactor
+        printer = Printer()
+        reactor = printer.reactor = NativeReactor()
+        axes = "x,y,z,z1" if model == "plus" else "x,y"
+        cfg = make_config(printer, motor_axes=axes)
+        for axis, (step, direction) in {
+            "x": ("PB8", "!PB7"), "y": ("PB10", "PB9"),
+            "z": ("PB6", "PB5" if model == "plus" else "!PB5"),
+            "z1": ("PB15", "PA1"),
+        }.items():
+            cfg.fileconfig.set("stepper_" + axis, "step_pin", step)
+            cfg.fileconfig.set("stepper_" + axis, "dir_pin", direction)
+        if model == "pro":
+            cfg.fileconfig.remove_section("stepper_z1")
+        control = motor.MotorControl(cfg)
+        for callback in printer.nozzle.callbacks:
+            callback()
+        manager = control.pin_manager
+        self.assertEqual(len(manager.outputs), 8 if model == "plus" else 4)
+        original = {option: index % 2 for index, (option, _) in
+                    enumerate(manager.dir_sequence)}
+        levels = dict(original)
+        connected = True
+        writes = []
+        events = []
+        errors = []
+        late_io = []
+        requested = False
+        reads = 0
+
+        def send_event(name, *args):
+            events.append(name)
+            for callback in printer.events.get(name, []):
+                callback(*args)
+
+        printer.send_event = send_event
+
+        def request_exit(reason):
+            self.assertEqual(reason, result)
+            events.append(reason)
+            reactor.end()
+
+        printer.request_exit = request_exit
+        printer.objects["toolhead"].get_last_move_time.return_value = 0.
+
+        def trigger(eventtime):
+            nonlocal connected, requested
+            requested = True
+            try:
+                if result in ("disconnect", "shutdown"):
+                    if result == "shutdown":
+                        printer.invoke_shutdown("test MCU shutdown")
+                    # Model the real post-run disconnect before finalizing
+                    # the sleeping discovery callback.
+                    reactor.end()
+                else:
+                    GCodeDispatch.request_restart(SimpleNamespace(
+                        is_printer_ready=True, printer=printer), result)
+            except Exception as exc:
+                errors.append(exc)
+                reactor.end()
+
+        def schedule_trigger():
+            if not requested:
+                reactor.register_callback(trigger)
+
+        for option, pin in manager.outputs.items():
+            def write(when, value, option=option):
+                if not connected:
+                    late_io.append("write")
+                    raise RuntimeError("GPIO write after disconnect")
+                levels[option] = value ^ manager._inverted[option]
+                writes.append((option, levels[option]))
+            pin.set_digital.side_effect = write
+
+        def read_levels(options=None):
+            nonlocal reads
+            if not connected:
+                late_io.append("read")
+                raise RuntimeError("GPIO read after disconnect")
+            reads += 1
+            if phase == "restore_readback" and reads == 2:
+                schedule_trigger()
+                reactor.pause(reactor.monotonic() + .01)
+            return tuple((option, levels[option]) for option, _ in
+                         manager.dir_sequence if options is None or
+                         option in options)
+
+        manager._read_pin_levels = read_levels
+        strap = manager.set_motor_pin_dir
+
+        def set_motor_pin_dir():
+            if phase == "strap_settle":
+                schedule_trigger()
+            strap()
+            if phase == "address_wait":
+                schedule_trigger()
+
+        manager.set_motor_pin_dir = set_motor_pin_dir
+        prepare = control.axes.prepare_serial_bus
+
+        def prepare_bus():
+            reply = prepare()
+            if phase == "pending_rs485":
+                # A submitted transaction has a pending completion, like the
+                # production RS485 worker; restart must not race that reply.
+                pending = reactor.completion()
+                schedule_trigger()
+                reactor.register_callback(lambda _: pending.complete(reply),
+                                          reactor.monotonic() + .01)
+                reply = pending.wait(reactor.monotonic() + 1.)
+            if phase == "wake_wait":
+                schedule_trigger()
+            return reply
+
+        control.axes.prepare_serial_bus = prepare_bus
+        control._startup_steps = lambda: (("serial_target_discovery",
+                                           control._startup_discover_serial_targets),)
+        if phase == "success":
+            printer.gcode.respond_info.side_effect = lambda msg: (
+                reactor.end() if "startup succeeded" in msg else None)
+
+        def watchdog(eventtime):
+            errors.append(RuntimeError("lifecycle test timed out"))
+            reactor.end()
+
+        reactor.register_callback(watchdog, reactor.monotonic() + 15.)
+        control._handle_serial485_ready()
+        try:
+            reactor.run()
+            was_ready = control.is_ready
+            # Same order as Printer.run()/main(): disconnect, then finalize.
+            connected = False
+            printer.send_event("klippy:disconnect")
+            reactor.finalize()
+        finally:
+            reactor.end()
+        self.assertEqual(errors, [])
+        self.assertEqual(late_io, [])
+        self.assertTrue(writes)
+        if result in ("disconnect", "shutdown"):
+            self.assertNotIn("gcode:request_restart", events)
+            self.assertTrue(manager._strapped)
+            self.assertFalse(control.is_ready)
+        else:
+            self.assertEqual(levels, original)
+            self.assertFalse(manager._strapped)
+            self.assertGreaterEqual(reads, 2)
+            if phase == "success":
+                self.assertTrue(was_ready)
+            else:
+                self.assertFalse(was_ready)
+                self.assertIn("gcode:request_restart", events)
+                self.assertIn(result, events)
+                self.assertLess(events.index(result),
+                                events.index("klippy:disconnect"))
+                self.assertEqual(control._startup_auto_retry_count, 0)
+                self.assertFalse(control.is_ready)
+
+    def test_restart_quiesces_motor_discovery(self):
+        for model in ("plus", "pro"):
+            for phase, result in (
+                ("strap_settle", "restart"),
+                ("address_wait", "firmware_restart"),
+                ("pending_rs485", "restart"),
+                ("wake_wait", "firmware_restart"),
+                ("restore_readback", "restart"),
+            ):
+                with self.subTest(model=model, phase=phase, result=result):
+                    self.run_lifecycle(model, phase, result)
+
+    def test_disconnect_does_not_restore_over_closed_mcu(self):
+        for model in ("plus", "pro"):
+            for result in ("disconnect", "shutdown"):
+                with self.subTest(model=model, result=result):
+                    self.run_lifecycle(model, "address_wait", result)
+
+    def test_discovery_waits_for_native_ready(self):
+        printer = Printer()
+        printer.state = "startup"
+        control = motor.MotorControl(make_config(printer))
+        control._handle_serial485_ready()
+        self.assertFalse(control._startup_started)
+        self.assertEqual(printer.reactor.timers[control._startup_timer],
+                         printer.reactor.NEVER)
+        printer.state = "ready"
+        for callback in printer.events["klippy:ready"]:
+            callback()
+        self.assertTrue(control._startup_started)
+        self.assertEqual(printer.reactor.timers[control._startup_timer],
+                         printer.reactor.monotonic())
+        control._handle_serial485_ready()
+        self.assertTrue(control._startup_started)
+
+    def test_restart_refuses_incomplete_or_failed_restore(self):
+        printer = Printer()
+        control = motor.MotorControl(make_config(printer))
+        pending = printer.reactor.completion()
+        control._startup_step_completion = pending
+        before = printer.reactor.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "has not safely stopped"):
+            control._handle_request_restart(0.)
+        self.assertEqual(printer.reactor.monotonic() - before,
+                         motor.STARTUP_DISCOVERY_WINDOW)
+        self.assertFalse(control.is_ready)
+        pending.complete(False)
+        control._startup_error = "GPIO readback failed"
+        with self.assertRaisesRegex(RuntimeError, "GPIO readback failed"):
+            control._handle_request_restart(0.)
+        self.assertFalse(control.is_ready)
+
+    def test_normal_discovery_still_restores_and_completes(self):
+        for model in ("plus", "pro"):
+            with self.subTest(model=model):
+                self.run_lifecycle(model, "success", "normal")
 
 
 class StepperDirectionResetTests(unittest.TestCase):
