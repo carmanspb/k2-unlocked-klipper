@@ -829,7 +829,7 @@ class Serial_485_Wrapper:
                 self._wait_for_bus_idle()
                 self._clear_pending_frames()
                 try:
-                    self._write_frame(request["wire"])
+                    tx_end = self._write_frame(request["wire"])
                 except Exception:
                     self._stats["send_errors"] += 1
                     _klog(
@@ -839,8 +839,12 @@ class Serial_485_Wrapper:
                     self._disconnect("send_error")
                     raise
 
+                # write() queues bytes; the response timeout must cover
+                # time after transmission, not the remaining wire time.
+                response_timeout = pending.timeout + max(
+                    0., tx_end - time.monotonic())
                 response = self._wait_for_response(
-                    request["addr"], request["func"], pending.timeout)
+                    request["addr"], request["func"], response_timeout)
                 if response is not None:
                     if (request["addr"] == CFS_ASSIGN_ADDR
                             and request["func"] == CFS_ASSIGN_FUNC):
@@ -926,10 +930,11 @@ class Serial_485_Wrapper:
             raise RuntimeError("serial485 transport is not connected")
         if serial_dev.write(wire_frame) != len(wire_frame):
             raise RuntimeError("serial485 incomplete frame write")
-        self._mark_bus_activity(
-            time.monotonic() + self._wire_time(len(wire_frame)))
+        tx_end = time.monotonic() + self._wire_time(len(wire_frame))
+        self._mark_bus_activity(tx_end)
         self._stats["tx_frames"] += 1
         self._stats["tx_bytes"] += len(wire_frame)
+        return tx_end
 
     def _send_data_with_response(
             self, data, timeout=1.0, attempts=1, session=None):

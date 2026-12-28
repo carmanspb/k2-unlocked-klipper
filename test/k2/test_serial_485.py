@@ -270,6 +270,45 @@ class FramingTests(unittest.TestCase):
                     self.bus._wait_tx_empty()
         ioctl.assert_called_once()
 
+    def test_response_timeout_starts_after_estimated_wire_end(self):
+        # With the UART queued, a 258-byte request takes ~11.2 ms at
+        # 230400 baud. A reply one ms after transmission is valid even
+        # when the caller only grants a five-ms response timeout.
+        maximum = transport.build_485_body(
+            1, 0x0a, bytes(transport.PACK_LEN_MAX - transport.PACK_LEN_MIN))
+        request = self.bus._prepare_request(maximum)
+        wire_time = self.bus._wire_time(len(request["wire"]))
+        self.assertEqual(len(request["wire"]), 258)
+        serial = self.bus._serial = mock.Mock()
+        serial.write.return_value = 258
+        self.bus._ensure_connected = mock.Mock()
+        self.bus._wait_for_bus_idle = mock.Mock()
+        response = transport.build_485_frame(1, 0x0a)
+        clock = [1.]
+
+        def wait_response(addr, func, timeout):
+            self.assertEqual((addr, func), (1, 0x0a))
+            # A real write is asynchronous; simulate the receiver's arrival
+            # independently of the host's response deadline.
+            arrival = 1. + wire_time + .001
+            deadline = clock[0] + timeout
+            clock[0] = min(arrival, deadline)
+            return response if arrival <= deadline else None
+
+        pending = transport._Serial485Request(
+            1, request, .005, 1, Completion())
+        with mock.patch.object(transport.time, "monotonic",
+                               side_effect=lambda: clock[0]):
+            with mock.patch.object(self.bus, "_wait_for_response",
+                                   side_effect=wait_response) as wait:
+                with mock.patch.object(self.bus, "_wait_tx_empty") as drain:
+                    self.bus._process_request(pending)
+        self.assertEqual(pending.response, response)
+        wait.assert_called_once()
+        self.assertAlmostEqual(wait.call_args.args[2], wire_time + .005)
+        drain.assert_not_called()
+        serial.write.assert_called_once()
+
     def test_captured_motor_frames(self):
         for mode, captured in (
                 (1, "f781040011011d"), (2, "f7810400110214")):
