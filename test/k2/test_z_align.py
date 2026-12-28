@@ -64,6 +64,32 @@ class ZAlignTests(unittest.TestCase):
         t.get_kinematics().max_z_velocity = 10.
         return a
 
+    def test_cancelled_bottom_preparation_requires_fresh_xy_checks(self):
+        a = self.setup_clearance([(1, 1), (1, 1)])
+        a._state = "prepared"
+        a._prepared_zmax = 350.
+        a.abort_internal("cancel", cancelled_at_rest=True)
+        a._z_align_force_stop_cmd.send.assert_called_once()
+        self.assertEqual(a._state, "idle")
+        self.assertIsNone(a._prepared_zmax)
+        a._toolhead.get_kinematics().clear_homing_state.assert_called_with("z")
+        a.prepare_xy_clearance(10., reuse=True)
+        self.assertEqual(a._bottom_guard.read.call_count, 2)
+        a._toolhead.set_position.assert_not_called()
+
+    def test_fault_and_incomplete_alignment_still_block_xy(self):
+        for state, cancelled in (("prepared", False), ("mcu_wait", True),
+                                 ("blocking_rise", True), ("error", True)):
+            with self.subTest(state=state):
+                a = self.setup_clearance([(1, 1), (1, 1)])
+                a._state = state
+                a._prepared_zmax = 350.
+                a.abort_internal("cancel", cancelled_at_rest=cancelled)
+                self.assertEqual(a._state, "error")
+                with self.assertRaisesRegex(Exception, "Cannot verify XY"):
+                    a.prepare_xy_clearance(10.)
+                a._bottom_guard.read.assert_not_called()
+
     def test_all_switches_blocked_skip_descent(self):
         for state in ((1,), (1, 1)):
             a = self.setup_clearance([state, state])

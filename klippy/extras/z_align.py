@@ -1570,11 +1570,18 @@ class ZAlign:
         motor_off=False,
         restore_motor_mode=False,
         wait_until_safe=False,
+        cancelled_at_rest=False,
     ):
         if self._state in ("idle", "error"):
             return False
         self._force_stop_mcu_z_align()
-        self._fail(reason, request_homing_abort=False)
+        # A completed bottom alignment has stopped. Discard its reference
+        # on print cancellation so the next XY home rechecks clearance.
+        if (cancelled_at_rest and self._state == "prepared"
+                and self._prepared_zmax is not None):
+            self.invalidate_homing_state()
+        else:
+            self._fail(reason, request_homing_abort=False)
         if motor_off:
             try:
                 self.printer.lookup_object("stepper_enable").motor_off()

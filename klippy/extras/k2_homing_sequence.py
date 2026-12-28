@@ -170,7 +170,7 @@ class K2Homing:
             return
 
         self._run_managed(toolhead, probe, zone, homed, axes, inspection,
-                          cool_nozzle, standby, refresh_z)
+                          cool_nozzle, standby, refresh_z, print_start)
 
     def _standby(self):
         pause = self.printer.lookup_object("pause_resume", None)
@@ -207,7 +207,7 @@ class K2Homing:
         return True
 
     def _run_managed(self, toolhead, probe, zone, homed, axes, inspection,
-                     cool_nozzle, standby, refresh_z=False):
+                     cool_nozzle, standby, refresh_z=False, print_start=False):
         managed = self.printer.lookup_object("motor_control", None)
         if managed is not None:
             managed.wait_for_homing_ready()
@@ -236,9 +236,14 @@ class K2Homing:
                 self.homing._finish_managed_homing_session()
         except Exception as error:
             if owned and self.homing._session_active:
-                self.homing.request_homing_abort(
-                    str(error), keep_z_enabled=bool(
-                        inspection is not None and inspection.blocked))
+                blocked = bool(inspection is not None and inspection.blocked)
+                if (print_start and not blocked
+                        and isinstance(error, gcode.PrintCancelled)):
+                    self.homing.request_homing_abort(
+                        str(error), cancelled_print=True)
+                else:
+                    self.homing.request_homing_abort(
+                        str(error), keep_z_enabled=blocked)
             if inspection is not None and inspection.blocked:
                 raise self._bed_inspection_error(error) from error
             raise
