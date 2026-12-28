@@ -66,15 +66,6 @@ def _best_subset(values, size):
     return values[start : start + size]
 
 
-def _thermal_z_comp(rate_mm_c, print_temp, touch_temp):
-    """Z shift so a touch at touch_temp is correct when printing at print_temp.
-
-    Hotter nozzle grows toward the bed. Label contact lower by rate*(T_print -
-    T_touch) so that after heating, tip-bed contact lands at z_offset.
-    """
-    return rate_mm_c * (print_temp - touch_temp)
-
-
 class _PRTouchHardwareSession:
     def __init__(self, wrapper, offsets, params):
         self.wrapper = wrapper
@@ -239,12 +230,6 @@ class PRTouchEndstopWrapper:
             "home_travel_speed", None, above=0.0
         )
         self.home_z_hop = config.getfloat("home_z_hop", 2.0, above=0.0)
-        # Nozzle/stack growth (mm/°C). Used only when HOME_Z_PRECISE PRINT_TEMP=
-        # is set.
-        self.thermal_expansion = config.getfloat(
-            "thermal_expansion", 0.0, minval=0.0
-        )
-
         # Rear cleaning pad geometry is configured in machine coordinates.
         self.auto_scrub = config.getboolean("auto_scrub", False)
         self.scrub_pad_side = config.getchoice(
@@ -1143,15 +1128,8 @@ class PRTouchEndstopWrapper:
     cmd_HOME_Z_PRECISE_help = (
         "Home missing axes, clean at the waste area, and set precise Z. "
         "CLEAN=0 reuses an already prepared nozzle. "
-        "CURRENT_XY=1 sets contact zero at the current X/Y position. "
-        "Optional PRINT_TEMP applies thermal_expansion compensation."
+        "CURRENT_XY=1 sets contact zero at the current X/Y position."
     )
-
-    def _get_extruder_temp(self):
-        pheaters = self.printer.lookup_object("heaters")
-        heater = pheaters.lookup_heater("extruder")
-        temp, _target = heater.get_temp(self.reactor.monotonic())
-        return float(temp)
 
     @contextmanager
     def _nozzle_ready_for_touch(self, gcmd, preserve_xy=False, clean_temp=None,
@@ -1335,6 +1313,8 @@ class PRTouchEndstopWrapper:
 
     def cmd_HOME_Z_PRECISE(self, gcmd):
         require_z_homing_allowed(self.printer, gcmd)
+        if "PRINT_TEMP" in gcmd.get_command_parameters():
+            raise gcmd.error("HOME_Z_PRECISE no longer accepts PRINT_TEMP")
         current_xy = bool(gcmd.get_int("CURRENT_XY", 0, minval=0, maxval=1))
         gcmd.get_int("SCAN_REFERENCE", 0, minval=0, maxval=1)
         clean = bool(gcmd.get_int("CLEAN", 1, minval=0, maxval=1))
@@ -1403,21 +1383,6 @@ class PRTouchEndstopWrapper:
             "TRAVEL_SPEED", self.home_travel_speed, above=0.0
         )
         z_hop = gcmd.get_float("Z_HOP", self.home_z_hop, above=0.0)
-        print_temp = gcmd.get_float("PRINT_TEMP", None, minval=0.0)
-
-        thermal_comp = 0.0
-        touch_temp = None
-        if print_temp is not None:
-            if self.thermal_expansion <= 0.0:
-                raise gcmd.error(
-                    "prtouch: PRINT_TEMP requires thermal_expansion "
-                    "in [prtouch] config"
-                )
-            touch_temp = self._get_extruder_temp()
-            thermal_comp = _thermal_z_comp(
-                self.thermal_expansion, print_temp, touch_temp
-            )
-
         gcmd.respond_info(
             "Checking where the nozzle touches the bed to set Z zero.")
         z_was_unhomed = "z" not in homed
@@ -1450,9 +1415,8 @@ class PRTouchEndstopWrapper:
                 gcmd, expected_z=contact_z)
             toolhead.get_last_move_time()  # sync print_time before rewriting Z
             pos = toolhead.get_position()
-            # Contact becomes z_offset - thermal_comp so hotter print tip
-            # lands at z_offset after nozzle growth.
-            pos[2] = pos[2] - trigger_z + contact_z - thermal_comp
+            # Assign the configured contact coordinate to the measured trigger.
+            pos[2] = pos[2] - trigger_z + contact_z
         finally:
             if z_was_unhomed:
                 toolhead.get_kinematics().clear_homing_state("z")
@@ -1474,22 +1438,12 @@ class PRTouchEndstopWrapper:
             % (
                 pos[0],
                 pos[1],
-                contact_z - thermal_comp,
+                contact_z,
                 trigger_z,
                 _sample_range(best),
                 len(collected),
             )
         )
-        if print_temp is not None:
-            msg += (
-                " thermal=%.4fmm (touch=%.1fC print=%.1fC rate=%.6fmm/C)"
-                % (
-                    thermal_comp,
-                    touch_temp,
-                    print_temp,
-                    self.thermal_expansion,
-                )
-            )
         if sequence is not None:
             sequence.contact_completed()
         gcmd.respond_info(msg)

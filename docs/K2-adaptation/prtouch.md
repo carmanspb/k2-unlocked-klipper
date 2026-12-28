@@ -58,9 +58,14 @@ default. `CLEAN=0` lets a caller that already prepared it avoid another heat
 and cleaning cycle. By default
 it travels to configured `home_xy` and uses the
 profile's `z_offset`. `CURRENT_XY=1` instead stays at the current X/Y and sets
-nozzle contact to Z zero; it requires known XYZ. `PRINT_TEMP` optionally applies
-configured thermal-expansion compensation. The K2 `G28 Z` sequence still uses
-the probe for a single-contact home.
+nozzle contact to Z zero; it requires known XYZ. The K2 `G28 Z` sequence still
+uses the probe for a single-contact home.
+
+The legacy one-time PRTouch thermal compensation has been removed. If a local
+configuration contains `thermal_expansion` in `[prtouch]`, remove that option
+before restarting Klipper. Remove `PRINT_TEMP` from any custom
+`HOME_Z_PRECISE` command. This does not enable or configure Klipper's native
+`[z_thermal_adjust]`.
 
 During a bottom-referenced rise, `G28` and `HOME_FOR_PRINT` end bed
 inspection immediately before moving the head to `home_xy`. Set
@@ -162,9 +167,9 @@ probe session contract and rejection of assumed unknown-Z coordinates.
 
 Before deployment, verify CS1237 settings, physical swap polarity, actual
 pressure thresholds, both start acknowledgments, endstop termination, release,
-loss of either controller, cancellation during arming, repeatability, thermal
-compensation and scrub behavior. Check the exact profile's existing primary
-probe and mixed workflow after enabling the secondary driver.
+loss of either controller, cancellation during arming, repeatability and scrub
+behavior. Check the exact profile's existing primary probe and mixed workflow
+after enabling the secondary driver.
 ## Cartographer reference command
 
 Cartographer commissioning calls `HOME_Z_PRECISE CURRENT_XY=1 CLEAN=1` after
