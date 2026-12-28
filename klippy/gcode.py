@@ -11,6 +11,14 @@ from extras.display_status import ACTIVITY_COMMANDS, activity
 _FAST_MOVE_MATCH = re.compile(
     r'G[01](?: +[XYZEF][-+0-9.]+)* *', re.ASCII).fullmatch
 
+def parse_extended_params(rawparams):
+    # Extract args while allowing shell style quoting.
+    lexer = shlex.shlex(rawparams, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = '#;'
+    pairs = (arg.split('=', 1) for arg in lexer)
+    return {key.upper(): value for key, value in pairs}
+
 class CommandError(Exception):
     pass
 
@@ -296,13 +304,8 @@ class GCodeDispatch:
     # Parameter parsing helpers
     def _get_extended_params(self, gcmd):
         rawparams = gcmd.get_raw_command_parameters()
-        # Extract args while allowing shell style quoting
-        s = shlex.shlex(rawparams, posix=True)
-        s.whitespace_split = True
-        s.commenters = '#;'
         try:
-            eparams = [earg.split('=', 1) for earg in s]
-            eparams = { k.upper(): v for k, v in eparams }
+            eparams = parse_extended_params(rawparams)
         except ValueError as e:
             raise self.error("Malformed command '%s'"
                              % (gcmd.get_commandline(),))

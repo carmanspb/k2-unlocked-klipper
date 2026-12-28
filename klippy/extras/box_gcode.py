@@ -11,6 +11,8 @@ import math
 import os
 import re
 
+from gcode import parse_extended_params
+
 
 STOCK_CFS_ERROR = (
     "This file uses stock Creality M8200 tool changes. "
@@ -59,6 +61,37 @@ def tool_change_has_tower_purge(path, offset, tool):
             and _TOWER_EXTRUSION.search(tower[wipe_start:]) is not None)
 
 
+def _startup_commands(stream, limit):
+    # Thumbnails and other slicer comments can fill the entire header.
+    # Count only executable lines against the startup scan budget.
+    start = first = None
+    continuation = False
+    for line in iter(lambda: stream.readline(65536), b""):
+        skip = continuation
+        continuation = not line.endswith(b"\n")
+        if skip:
+            continue
+        line = line.lstrip()
+        if not line or line.startswith((b";", b"#")):
+            continue
+        limit -= len(line)
+        if start is None and line[:1] in b"SsNn":
+            start = re.match(rb"(?:N\d+\s*)?START_PRINT\b(.*)", line, re.I)
+        if first is None and line[:1] in b"TtNn":
+            first = re.match(rb"(?:N\d+\s*)?T(\d{1,2})\b", line, re.I)
+        if (start and first) or limit <= 0:
+            break
+    source = "AUTO"
+    if start:
+        try:
+            params = parse_extended_params(start[1].decode(errors="replace"))
+            source = params.get("FILAMENT_SOURCE", "AUTO").upper()
+        except ValueError:
+            # The command dispatcher reports malformed START_PRINT arguments.
+            pass
+    return start, first, source
+
+
 def read_metadata(path):
     limit = 1024 * 1024
     with open(path, "rb") as stream:
@@ -66,14 +99,11 @@ def read_metadata(path):
         header = stream.read(limit).rpartition(b"\n")[0] if offset else b""
         stream.seek(offset)
         footer = stream.read(limit)
+        stream.seek(0)
+        start, first, source = _startup_commands(stream, limit)
     if offset:
         # Ignore a partial line at the beginning of the read.
         footer = footer.partition(b"\n")[2]
-    beginning = header if offset else footer
-    start = re.search(rb"^[ \t]*START_PRINT\b[^;\r\n]*", beginning, re.I | re.M)
-    first = re.search(rb"^[ \t]*T(\d{1,2})\b", beginning, re.I | re.M)
-    source = start and re.search(
-        rb"\bFILAMENT_SOURCE=(CFS|EXTERNAL)\b", start.group(), re.I)
     sampled = header + b"\n" + footer
     # OrcaSlicer can emit a second Creality Print generator in machine start
     # G-code. The first recognized generator owns the export.
@@ -212,7 +242,7 @@ def read_metadata(path):
         "metadata_warnings": warnings,
         "has_start": bool(start),
         "first_tool": int(first.group(1)) if first else None,
-        "source": source.group(1).decode().upper() if source else "AUTO",
+        "source": source,
         "tools": tools,
         "matrix": matrix,
         "temp_print": numbers("nozzle_temperature"),

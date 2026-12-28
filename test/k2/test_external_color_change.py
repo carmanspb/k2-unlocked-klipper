@@ -56,6 +56,33 @@ class ExternalColorChangeTest(unittest.TestCase):
             self.assertFalse(engine.prompt_status(True))
             engine.gcode.respond_raw.assert_called_with("// action:prompt_end")
 
+    def test_start_source_precedence_with_physical_map(self):
+        engine = self.engine
+        engine.filament_prompt_open = False
+        engine.operation = None
+        engine.gcode = mock.Mock()
+        engine.box.drivers = {1: object()}
+        engine.box.filament_detected.return_value = False
+        engine.tool_map = {0: 1, 1: 2}
+        large = "; thumbnail data " + "x" * (1024 * 1024) + "\n"
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "colors.gcode"
+            sd = SimpleNamespace(file_position=0, file_path=lambda: path)
+            for prefix, args, expected in (
+                ("", 'FILAMENT_SOURCE="EXTERNAL"', True),
+                ("", "filament_source='external'", True),
+                (large, "FILAMENT_SOURCE=EXTERNAL", True),
+                (large, "FILAMENT_SOURCE=AUTO", False),
+                ("", "FILAMENT_SOURCE=CFS", False),
+                ("", "# FILAMENT_SOURCE=EXTERNAL", False),
+                ("", 'NOTE="use FILAMENT_SOURCE=EXTERNAL"', False),
+                ("", "FILAMENT_SOURCE=EXTERNAL FILAMENT_SOURCE=CFS", False),
+            ):
+                with self.subTest(args=args):
+                    path.write_text(prefix + "START_PRINT " + args + "\nT1\n")
+                    self.assertEqual(engine.wait_for_filament(sd), expected)
+                    engine.clear_resume_recovery()
+
     def test_no_cfs_preflight_before_heat_and_cancel(self):
         engine = self.engine
         engine.filament_prompt_open = None
