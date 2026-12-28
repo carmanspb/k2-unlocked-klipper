@@ -3027,6 +3027,7 @@ class MotorPinManager:
         self._inverted = {}
         self._pin_names = {}
         self._strapped = False
+        self._transport_stopped = False
         self._init_outputs()
 
     def _init_outputs(self):
@@ -3054,12 +3055,23 @@ class MotorPinManager:
             self._pin_names[option] = (
                 pin_params["chip_name"], pin_params["pin"])
 
+    def transport_started(self):
+        self._transport_stopped = False
+
+    def transport_stopped(self):
+        self._transport_stopped = True
+
+    def _require_transport(self):
+        if self._transport_stopped or self.printer.is_shutdown():
+            raise MotorServiceUnavailable("Motor discovery MCU disconnected")
+
     def _read_pin_levels(self, options=None):
         # Both the stepper and this manager can write these shared MCU pins.
         levels = []
         for option, _level in self.dir_sequence:
             if options is not None and option not in options:
                 continue
+            self._require_transport()
             pin = self.outputs[option]
             chip_name, pin_name = self._pin_names[option]
             resolver = self.ppins.get_pin_resolver(chip_name)
@@ -3076,6 +3088,7 @@ class MotorPinManager:
         return tuple(levels)
 
     def _schedule_sequence(self, sequence: Iterable[tuple[str, int]]):
+        self._require_transport()
         start = self.mcu.estimated_print_time(self.reactor.monotonic()) + 0.05
         for idx, (attr, level) in enumerate(sequence):
             pin = self.outputs[attr]
@@ -3085,6 +3098,7 @@ class MotorPinManager:
         # request (or leave cleanup) before the final write's scheduled time.
         deadline = when + 0.010
         while True:
+            self._require_transport()
             now = self.reactor.monotonic()
             remaining = deadline - self.mcu.estimated_print_time(now)
             if remaining <= 0.0:
@@ -3108,20 +3122,26 @@ class MotorPinManager:
         _klog("motor discovery pin strap start: MCU levels=%s "
               "cached DIR levels=%s strap levels=%s",
               self.normal_sequence, cached, self.dir_sequence)
+        self._require_transport()
         self._strapped = True
         return self._schedule_sequence(self.dir_sequence)
 
     def set_motor_pin_normal(self):
         if not self._strapped:
             return
+        if self._transport_stopped or self.printer.is_shutdown():
+            # An old greenlet can unwind after the MCU has disconnected.
+            # Do not send GPIO writes into that closed session.
+            _klog("motor discovery pin restore unavailable after disconnect")
+            return
         _klog("motor discovery pin restore: levels=%s", self.normal_sequence)
         result = self._schedule_sequence(self.normal_sequence)
-        self._strapped = False
         restored = self._read_pin_levels()
         _klog("motor discovery pin restore readback: levels=%s", restored)
         if restored != self.normal_sequence:
             raise RuntimeError("motor discovery pin restore did not match "
                                "the pre-wake MCU levels")
+        self._strapped = False
         return result
 
 
@@ -3273,6 +3293,9 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self._startup_protection_active = {}
         self._startup_auto_retry_count = 0
         self._startup_allow_auto_retry = True
+        self._startup_restart_pending = False
+        self._startup_transport_stopped = False
+        self._startup_step_completion = None
         self._startup_timer = self.reactor.register_timer(
             self._startup_handler
         )
@@ -3299,10 +3322,16 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             "gcode:command_error", self._handle_gcode_command_error
         )
         self.printer.register_event_handler(
+            "gcode:request_restart", self._handle_request_restart
+        )
+        self.printer.register_event_handler(
             "klippy:shutdown", self._handle_shutdown
         )
         self.printer.register_event_handler(
             "klippy:disconnect", self._handle_shutdown
+        )
+        self.printer.register_event_handler(
+            "klippy:ready", self._handle_printer_ready
         )
         self.printer.register_event_handler(
             "serial_485:ready", self._handle_serial485_ready
@@ -4081,14 +4110,22 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         passes = 0
         try:
             self.pin_manager.set_motor_pin_dir()
+            if self._startup_stopping():
+                return
             # Let the address straps settle before waking the controllers.
             self.reactor.pause(self.reactor.monotonic() + 0.7)
+            if self._startup_stopping():
+                return
             with self.transport.priority():
                 while True:
                     passes += 1
                     prepared = self.axes.prepare_serial_bus()
+                    if self._startup_stopping():
+                        return
                     self.reactor.pause(self.reactor.monotonic() + 2.2)
                     for addr in self.axes.serial_target_addrs():
+                        if self._startup_stopping():
+                            return
                         key = f"0x{addr:02X}"
                         if key in result:
                             continue
@@ -4098,6 +4135,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                             errors.pop(key, None)
                         except RuntimeError as exc:
                             errors[key] = exc
+                    if self._startup_stopping():
+                        return
                     if not errors or time.monotonic() >= deadline:
                         break
         finally:
@@ -4380,9 +4419,14 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             raise RuntimeError(f"startup runtime override failed: {joined}")
         return axis_results
 
+    def _startup_stopping(self):
+        return (self._startup_restart_pending or self._startup_transport_stopped
+                or self.printer.is_shutdown())
+
     def _startup_handler(self, eventtime):
         if self.printer.is_shutdown():
             self._handle_shutdown()
+        if self._startup_stopping():
             return self.reactor.NEVER
         if self._startup_complete:
             return self.reactor.NEVER
@@ -4403,6 +4447,9 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             )
             return self.reactor.NEVER
         step_name, step_fn = steps[self._startup_step_index]
+        completion = self.reactor.completion()
+        self._startup_step_completion = completion
+        stopped_cleanly = False
         try:
             _klog(
                 "startup step %d/%d %s",
@@ -4413,12 +4460,21 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             step_fn()
             if self.printer.is_shutdown():
                 self._handle_shutdown()
+            if self._startup_stopping():
+                stopped_cleanly = not self._startup_transport_stopped
                 return self.reactor.NEVER
+            stopped_cleanly = True
             self._startup_step_index += 1
             return self.reactor.monotonic()
         except Exception as exc:
+            if self._startup_transport_stopped or self.printer.is_shutdown():
+                return self.reactor.NEVER
             failure = self._format_startup_failure(step_name, exc)
             self._startup_error = failure
+            if self._startup_restart_pending:
+                _klog("startup could not quiesce for restart: %s", failure,
+                      level=logging.warning)
+                return self.reactor.NEVER
             _klog(
                 "startup step failed: %s", step_name, level=logging.exception
             )
@@ -4462,6 +4518,9 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                     level=logging.exception,
                 )
             return self.reactor.NEVER
+        finally:
+            self._startup_step_completion = None
+            completion.complete(stopped_cleanly)
 
     @staticmethod
     def _format_startup_failure(step_name: str, exc: Exception) -> str:
@@ -4534,17 +4593,29 @@ class MotorControl(MotorControlDebugSurfaceMixin):
     def _begin_startup(
         self, force: bool = False, allow_auto_retry: bool = True
     ):
+        if self._startup_restart_pending:
+            return
         if self._startup_started and not force:
             return
         if force:
             self._require_startup_not_running()
+        self._startup_transport_stopped = False
+        self.pin_manager.transport_started()
         self._reset_startup_state(reset_retry_state=True)
         self._startup_allow_auto_retry = allow_auto_retry
         when = self.reactor.monotonic()
         _klog("scheduling startup sequence at %.3f", when)
         self.reactor.update_timer(self._startup_timer, when)
 
+    def _handle_printer_ready(self):
+        if self.transport.is_configured():
+            self._handle_serial485_ready()
+
     def _handle_serial485_ready(self):
+        # The startup timer can run before klippy:ready if another connect
+        # handler yields. The native pre-restart event only runs when ready.
+        if self.printer.get_state_message()[1] != "ready":
+            return
         self._begin_startup(force=False, allow_auto_retry=True)
 
     def _handle_transport_disconnect(self, reason):
@@ -4553,7 +4624,41 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                 and not self.printer.is_shutdown()):
             self.printer.invoke_shutdown("Motor bus disconnected: %s" % reason)
 
+    def _handle_request_restart(self, print_time):
+        # The native restart event runs before the MCU disconnects. Stop
+        # scheduling startup work and let its owner restore measured GPIO
+        # levels while the original serial queue is still available.
+        if self._startup_complete and not self.pin_manager._strapped:
+            return
+        self._startup_restart_pending = True
+        self.reactor.update_timer(self._startup_timer, self.reactor.NEVER)
+        completion = self._startup_step_completion
+        if completion is not None:
+            deadline = self.reactor.monotonic() + STARTUP_DISCOVERY_WINDOW
+            stopped = completion.wait(deadline)
+            if stopped is None:
+                raise self.printer.command_error(
+                    "Motor startup has not safely stopped; retry restart "
+                    "after the motor discovery cleanup finishes")
+            if not stopped:
+                raise self.printer.command_error(
+                    "Motor startup cleanup failed: %s"
+                    % (self._startup_error or "MCU transport stopped"))
+        if self.pin_manager._strapped:
+            # A previous cleanup may have failed. On an explicit retry,
+            # restore the saved levels before allowing host-only restart.
+            try:
+                self.pin_manager.set_motor_pin_normal()
+            except Exception as exc:
+                raise self.printer.command_error(
+                    "Motor discovery pin restoration failed: %s" % exc)
+            if self.pin_manager._strapped:
+                raise self.printer.command_error(
+                    "Motor discovery pins have not been safely restored")
+
     def _handle_shutdown(self):
+        self._startup_transport_stopped = True
+        self.pin_manager.transport_stopped()
         self.is_ready = False
         self.motor_params_init = False
         self._startup_started = False
