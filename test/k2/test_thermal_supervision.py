@@ -390,6 +390,29 @@ class DualCirculationTests(unittest.TestCase):
         self.assertGreater(self.status()['rpm'], 0.)
         self.assertNotIn('rpm_by_pin', self.status())
 
+    def test_sample_profiles_register_model_specific_tachometers(self):
+        root = Path(__file__).resolve().parents[2] / 'config/k2'
+        for model, expected in (('plus', ('PC6',)),
+                                ('pro', ('PC6', 'PC2'))):
+            with self.subTest(model=model):
+                self.setUp()
+                profile = configparser.RawConfigParser(
+                    strict=False, inline_comment_prefixes=('#',))
+                profile.read(root / ('k2-%s.cfg' % model))
+                self.options = dict(profile[
+                    'chamber_heater_circulation_fan chamber_heater_fan'])
+                self.configure()
+                commands = [call.args[0] for call in
+                            self.mcu.add_config_cmd.call_args_list
+                            if call.args[0].startswith('config_counter ')]
+                self.assertEqual(commands, [
+                    'config_counter oid=%d pin=%s pull_up=0' % (oid, pin)
+                    for oid, pin in enumerate(expected, 1)])
+                self.assertEqual(
+                    [(call.args[0], call.args[1]['pin'])
+                     for call in self.mcu.setup_pin.call_args_list],
+                    [('pwm', 'PB14'), ('digital_out', 'PB2')])
+
     def test_ambiguous_empty_or_duplicate_lists_rejected(self):
         for value in ('', 'PC6', 'PC6,', 'PC6, PC6'):
             with self.subTest(value=value):
