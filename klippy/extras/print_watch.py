@@ -233,7 +233,8 @@ class PrintWatch:
             # Only a parked change waiting for the operator may be jogged.
             # A failed change, preflight or active service still owns motion.
             prompt = engine.filament_prompt_open
-            if not (not box.drivers and engine.pending and engine.resume_recovery
+            if not (not box.drivers and engine.pending
+                    and engine.resume_recovery
                     and engine.pending.last_step == "attendance"
                     and engine.pending.target == box.external_slot
                     and engine.resume_recovery.automatic

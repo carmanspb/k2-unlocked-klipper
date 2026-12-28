@@ -163,10 +163,12 @@ class CFSAPITests(unittest.TestCase):
             ("operation", self.box, "operation_depth", 1),
             ("RFID", self.box, "rfid_identified", {0}),
             ("RFID pending", self.box, "rfid_pending", {0}),
-            ("empty", self.box, "snapshot", lifecycle.box.BoxSnapshot(data_ready=True)),
+            ("empty", self.box, "snapshot",
+             lifecycle.box.BoxSnapshot(data_ready=True)),
             ("parking", busy, "return_value", (1., 0., False)),
         ):
-            with self.subTest(label=label), mock.patch.object(target, attr, invalid):
+            with self.subTest(label=label), mock.patch.object(
+                    target, attr, invalid):
                 self.assertEqual(self.box._paused_profile_editable_slots(), [])
                 with self.assertRaises(CommandError):
                     self.box.cmd_slot_set(command)
@@ -175,7 +177,8 @@ class CFSAPITests(unittest.TestCase):
                 if label == "operation":
                     self.assert_error("busy", self.api.profile, edit)
                 else:
-                    self.assert_error("print_slot_locked", self.api.profile, edit)
+                    self.assert_error("print_slot_locked",
+                                      self.api.profile, edit)
         self.assertEqual(self.box.profile(0)["color"], "#654321")
 
     def test_paused_runout_reserves_the_recovery_slot_on_another_unit(self):
@@ -476,17 +479,22 @@ class CFSAPITests(unittest.TestCase):
         self.box.pause_resume.is_paused = True
         for slot in (0, "external"):
             with self.subTest(slot=slot):
-                expected = self.box.external_slot if slot == "external" else slot
+                expected = (self.box.external_slot
+                            if slot == "external" else slot)
                 self.run_request(self.request("load", slot))
-                self.assertEqual(self.engine.select_slot.call_args.args[1], expected)
+                self.assertEqual(
+                    self.engine.select_slot.call_args.args[1], expected)
                 self.run_request(self.request("unload", slot))
-                self.assertEqual(self.engine.unload.call_args.kwargs["expected_slot"],
-                                 expected)
+                self.assertEqual(
+                    self.engine.unload.call_args.kwargs["expected_slot"],
+                    expected)
                 self.box.operation_depth = 1
-                self.assert_error("busy", self.api.submit, self.request("load", slot))
+                self.assert_error("busy", self.api.submit,
+                                  self.request("load", slot))
                 self.box.operation_depth = 0
                 self.printer.objects["print_stats"].state = "printing"
-                self.assert_error("printing", self.api.submit, self.request("load", slot))
+                self.assert_error("printing", self.api.submit,
+                                  self.request("load", slot))
                 self.printer.objects["print_stats"].state = "paused"
 
     def test_gcode_manual_controls_do_not_overtake_queued_api_request(self):

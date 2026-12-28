@@ -1594,7 +1594,8 @@ class Box:
             "filament_prompt": self.change_engine.prompt_status(
                 snap.filament_detected),
             "print_locked_slots": self._print_locked_slots(),
-            "paused_profile_editable_slots": self._paused_profile_editable_slots(),
+            "paused_profile_editable_slots": (
+                self._paused_profile_editable_slots()),
             "data_ready": snap.data_ready,
             # Legacy, see docs/K2-adaptation/cfs.md: per-box data is in boxes.
             "temp_c": snap.temp_c,
