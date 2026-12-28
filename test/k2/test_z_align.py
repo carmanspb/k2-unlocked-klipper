@@ -86,7 +86,7 @@ class ZAlignTests(unittest.TestCase):
                 a._prepared_zmax = 350.
                 a.abort_internal("cancel", cancelled_at_rest=cancelled)
                 self.assertEqual(a._state, "error")
-                with self.assertRaisesRegex(Exception, "Cannot verify XY"):
+                with self.assertRaisesRegex(Exception, "Cannot verify bed"):
                     a.prepare_xy_clearance(10.)
                 a._bottom_guard.read.assert_not_called()
 

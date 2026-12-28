@@ -1016,7 +1016,9 @@ class ZAlign:
         if (not homing.has_active_homing_session() or not motor.is_ready
                 or self._state not in ("idle", "prepared")
                 or self._is_toolhead_z_homed() or self._z_protection_active()):
-            raise self.printer.command_error("Cannot verify XY clearance")
+            raise self.printer.command_error(
+                "Cannot verify bed clearance for XY movement. "
+                "Check for obstructions and home all axes before retrying.")
         toolhead = self._toolhead
         toolhead.wait_moves()
         switches = self._read_bottom(homing)
