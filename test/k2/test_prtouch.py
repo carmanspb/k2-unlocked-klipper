@@ -80,7 +80,8 @@ class PRTouchTests(unittest.TestCase):
             self.printer.gcode, 'HOME_Z_PRECISE',
             'HOME_Z_PRECISE PRINT_TEMP=200', {'PRINT_TEMP': '200'}, False)
         toolhead = self.printer.objects['toolhead']
-        with self.assertRaisesRegex(command.error, 'no longer accepts PRINT_TEMP'):
+        with self.assertRaisesRegex(command.error,
+                                    'no longer accepts PRINT_TEMP'):
             self.wrapper.cmd_HOME_Z_PRECISE(command)
         self.printer.gcode.run_script_from_command.assert_not_called()
         toolhead.manual_move.assert_not_called()
