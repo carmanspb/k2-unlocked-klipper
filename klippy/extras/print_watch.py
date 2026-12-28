@@ -214,24 +214,37 @@ class PrintWatch:
                  >= self.no_extrusion_park_z)
         )
 
-    def _paused_service_ready(self, eventtime):
+    def _paused_service(self, eventtime):
+        # One authoritative capability for the guarded service commands.
+        # External attendance permits XY only; ordinary and no-extrusion
+        # service permit both XY and manual extrusion after verified parking.
         pause = self.printer.lookup_object("pause_resume", None)
         if (not pause or not pause.is_paused or pause.cancel_request_pending
                 or self.blocked or self.failed_prompt_active
-                or self.no_extrusion_prompt_active
-                or self.no_extrusion_parking):
-            return False
-        box = self.printer.lookup_object("box", None)
-        if (not box or not box.drivers_ready
-                or box.operation_depth
+                or self.no_extrusion_parking
                 or self.printer.lookup_object("print_stats").state != "paused"):
-            return False
+            return "unavailable"
+        box = self.printer.lookup_object("box", None)
+        if box is not None and box.operation_depth:
+            return "unavailable"
+        toolhead = self.printer.lookup_object("toolhead")
+        state = toolhead.get_status(eventtime)
+        end, now, empty = toolhead.check_busy(eventtime)
+        if not empty or end > now or state["homed_axes"] != "xyz":
+            return "unavailable"
+        if self.no_extrusion_prompt_active:
+            if self._has_service_clearance(state):
+                return "motion"
+            return "unavailable"
+        if not box or not box.drivers_ready:
+            return "unavailable"
         engine = box.change_engine
         if engine.running_operation() is not None:
-            return False
+            return "unavailable"
+        mode = "motion"
         if engine.resume_recovery or engine.pending:
-            # Only a parked change waiting for the operator may be jogged.
-            # A failed change, preflight or active service still owns motion.
+            # An external change awaiting attendance is not an ordinary pause.
+            # Preserve its existing XY-only service capability.
             prompt = engine.filament_prompt_open
             if not (not box.drivers and engine.pending
                     and engine.resume_recovery
@@ -242,39 +255,25 @@ class PrintWatch:
                     and prompt["kind"] in ("insert", "change")
                     and engine.operation
                     and engine.operation.state == "waiting"):
-                return False
+                return "unavailable"
+            mode = "xy"
         move = self.printer.lookup_object("gcode_move")
         saved = move.saved_states.get("PAUSE_STATE")
-        toolhead = self.printer.lookup_object("toolhead")
-        end, now, empty = toolhead.check_busy(eventtime)
-        return bool(saved and empty and end <= now
-                    and toolhead.get_status(eventtime)["homed_axes"] == "xyz"
-                    and move.last_position[2] - saved["last_position"][2]
-                    >= MIN_SERVICE_CLEARANCE - POSITION_EPSILON)
+        if (not saved or move.last_position[2] - saved["last_position"][2]
+                < MIN_SERVICE_CLEARANCE - POSITION_EPSILON):
+            return "unavailable"
+        return mode
 
-    def _external_pause_ready(self, eventtime):
-        # Retain the old external-only status for older touchscreen packages.
-        box = self.printer.lookup_object("box", None)
-        return bool(self._paused_service_ready(eventtime)
-                    and box and not box.drivers)
-
-    def _service_toolhead(self, gcmd, xy=False):
-        pause = self.printer.lookup_object("pause_resume")
-        toolhead = self.printer.lookup_object("toolhead")
-        state = toolhead.get_status(self.reactor.monotonic())
-        if xy and self._paused_service_ready(self.reactor.monotonic()):
-            return toolhead, state
-        if (not self.no_extrusion_prompt_active or not pause.is_paused
-                or pause.cancel_request_pending
-                or not self._has_service_clearance(state) or self.blocked):
+    def _service_toolhead(self, gcmd, extrusion=False):
+        capability = self._paused_service(self.reactor.monotonic())
+        if (capability not in ("xy", "motion")
+                or (extrusion and capability != "motion")):
             raise gcmd.error("Paused service motion is unavailable")
-        box = self.printer.lookup_object("box", None)
-        if box is not None and box.operation_depth:
-            raise gcmd.error("Wait for the filament change to finish")
-        return toolhead, state
+        toolhead = self.printer.lookup_object("toolhead")
+        return toolhead, toolhead.get_status(self.reactor.monotonic())
 
     def cmd_PRINT_WATCH_SERVICE_MOVE(self, gcmd):
-        toolhead, state = self._service_toolhead(gcmd, xy=True)
+        toolhead, state = self._service_toolhead(gcmd)
         axis = gcmd.get("AXIS", "").upper()
         if axis not in ("X", "Y"):
             raise gcmd.error(
@@ -298,7 +297,7 @@ class PrintWatch:
         toolhead.wait_moves()
 
     def cmd_PRINT_WATCH_SERVICE_EXTRUDE(self, gcmd):
-        toolhead, state = self._service_toolhead(gcmd, xy=True)
+        toolhead, state = self._service_toolhead(gcmd, extrusion=True)
         length = gcmd.get_float("LENGTH", minval=-100., maxval=100.)
         speed = gcmd.get_float("SPEED", above=0., maxval=5.)
         if not length or not math.isfinite(length) or not math.isfinite(speed):
@@ -434,12 +433,6 @@ class PrintWatch:
 
     def get_status(self, eventtime):
         sd = self.printer.lookup_object("virtual_sdcard", None)
-        service_ready = False
-        if (self.no_extrusion_prompt_active
-                and self.no_extrusion_park_z is not None):
-            toolhead = self.printer.lookup_object("toolhead")
-            service_ready = self._has_service_clearance(
-                toolhead.get_status(eventtime))
         return {
             "startup_retry_pending": bool(
                 self.blocked and sd is not None
@@ -452,9 +445,7 @@ class PrintWatch:
             "pause_requested": self.pause_requested,
             "failed_prompt_active": self.failed_prompt_active,
             "no_extrusion_prompt_active": self.no_extrusion_prompt_active,
-            "external_pause_ready": self._external_pause_ready(eventtime),
-            "paused_service_ready": self._paused_service_ready(eventtime),
-            "no_extrusion_service_ready": service_ready,
+            "paused_service": self._paused_service(eventtime),
             "no_extrusion_parking": self.no_extrusion_parking,
         }
 

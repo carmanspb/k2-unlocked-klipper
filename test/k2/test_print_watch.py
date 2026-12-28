@@ -340,9 +340,15 @@ class PrintWatchTests(unittest.TestCase):
             "extruder is blocked.")
         self.assertTrue(
             self.inspection.get_status(0.)["no_extrusion_prompt_active"])
-        self.assertTrue(
-            self.inspection.get_status(0.)["no_extrusion_service_ready"])
+        # The mocked PAUSE script needs to publish the real paused state.
+        self.printer.objects["pause_resume"].is_paused = True
+        self.printer.objects["print_stats"].state = "paused"
+        toolhead.check_busy.return_value = (10., 11., True)
+        self.assertEqual(
+            self.inspection.get_status(0.)["paused_service"], "motion")
         self.assertFalse(self.inspection.get_status(0.)["failed_prompt_active"])
+        self.printer.objects["pause_resume"].is_paused = False
+        self.printer.objects["print_stats"].state = "printing"
         self.printer.send_event("pause_resume:resumed")
         gcode.respond_raw.assert_called_with("// action:prompt_end")
         self.assertFalse(
@@ -382,58 +388,65 @@ class PrintWatchTests(unittest.TestCase):
         head = objects["toolhead"]
         head.get_status.return_value = {"homed_axes": "xyz"}
         head.check_busy.return_value = (11., 10., True)
-        ready = self.inspection._external_pause_ready
-        self.assertFalse(ready(0))
+        ready = self.inspection._paused_service
+        self.assertEqual(ready(0), "unavailable")
         head.check_busy.return_value = (11., 12., True)
-        self.assertTrue(ready(0))
+        self.assertEqual(ready(0), "motion")
         move.last_position[2] = 29
-        self.assertFalse(ready(0))
+        self.assertEqual(ready(0), "unavailable")
         move.last_position[2] = 30
         box.change_engine.pending = object()
-        self.assertFalse(ready(0))
+        self.assertEqual(ready(0), "unavailable")
         engine = box.change_engine
         engine.pending = mock.Mock(last_step="attendance", target=0)
         box.external_slot = 0
         engine.resume_recovery = mock.Mock(automatic=True)
         engine.filament_prompt_open = {"kind": "change", "start": False}
         engine.operation.state = "waiting"
-        self.assertTrue(ready(0))
+        self.assertEqual(ready(0), "xy")
+        gcmd = self.request()
+        with self.assertRaises(RuntimeError):
+            self.inspection.cmd_PRINT_WATCH_SERVICE_EXTRUDE(gcmd)
+        gcmd.error.assert_called_once_with(
+            "Paused service motion is unavailable")
         move.last_position[2] = 29
-        self.assertFalse(ready(0))
+        self.assertEqual(ready(0), "unavailable")
         move.last_position[2] = 30
         for state in ("running", "failed"):
             engine.operation.state = state
-            self.assertFalse(ready(0))
+            self.assertEqual(ready(0), "unavailable")
         engine.operation.state = "waiting"
         box.operation_depth = 1
-        self.assertFalse(ready(0))
+        self.assertEqual(ready(0), "unavailable")
         box.operation_depth = 0
         objects["pause_resume"].cancel_request_pending = True
-        self.assertFalse(ready(0))
+        self.assertEqual(ready(0), "unavailable")
         objects["pause_resume"].cancel_request_pending = False
         box.drivers = {0: object()}
-        self.assertFalse(ready(0))
+        self.assertEqual(ready(0), "unavailable")
         # Ordinary CFS and external pauses use the same settled-state gate,
         # but a CFS recovery prompt never gets the external waiting exception.
-        service_ready = self.inspection._paused_service_ready
-        self.assertFalse(service_ready(0))
+        service_ready = self.inspection._paused_service
+        self.assertEqual(service_ready(0), "unavailable")
         engine.pending = engine.resume_recovery = None
         for drivers in ({}, {1: object()}, {1: object(), 2: object()}):
             with self.subTest(cfs_count=len(drivers)):
                 box.drivers = drivers
-                self.assertTrue(service_ready(0))
+                self.assertEqual(service_ready(0), "motion")
                 engine.running_operation.return_value = object()
-                self.assertFalse(service_ready(0))
+                self.assertEqual(service_ready(0), "unavailable")
                 engine.running_operation.return_value = None
                 head.check_busy.return_value = (13., 12., False)
-                self.assertFalse(service_ready(0))
+                self.assertEqual(service_ready(0), "unavailable")
                 head.check_busy.return_value = (11., 12., True)
 
     def test_service_move_changes_one_xy_axis_without_mesh_z_motion(self):
         self.inspection.no_extrusion_prompt_active = True
         self.inspection.no_extrusion_park_z = 100.
         self.printer.objects["pause_resume"].is_paused = True
+        self.printer.objects["print_stats"].state = "paused"
         toolhead = self.printer.objects["toolhead"]
+        toolhead.check_busy.return_value = (10., 11., True)
         toolhead.get_status.return_value = {
             "position": (20, 30, 100, 50), "homed_axes": "xyz",
             "axis_minimum": (0, 0, 0), "axis_maximum": (350, 350, 350),
@@ -465,9 +478,18 @@ class PrintWatchTests(unittest.TestCase):
         toolhead.get_status.return_value["position"] = (20, 30, 95, 50)
         with self.assertRaisesRegex(RuntimeError, "service motion"):
             self.inspection.cmd_PRINT_WATCH_SERVICE_MOVE(gcmd)
-        self.assertFalse(
-            self.inspection.get_status(0.)["no_extrusion_service_ready"])
+        self.assertEqual(
+            self.inspection.get_status(0.)["paused_service"], "unavailable")
         zone.manual_move.assert_called_once()
+        toolhead.get_status.return_value["position"] = (20, 30, 100, 50)
+        toolhead.check_busy.return_value = (12., 11., False)
+        with self.assertRaisesRegex(RuntimeError, "service motion"):
+            self.inspection.cmd_PRINT_WATCH_SERVICE_EXTRUDE(gcmd)
+        toolhead.check_busy.return_value = (10., 11., True)
+        self.printer.objects["pause_resume"].cancel_request_pending = True
+        with self.assertRaisesRegex(RuntimeError, "service motion"):
+            self.inspection.cmd_PRINT_WATCH_SERVICE_EXTRUDE(gcmd)
+        self.printer.objects["pause_resume"].cancel_request_pending = False
         toolhead.get_status.return_value["position"] = (20, 30, 100, 50)
         self.printer.objects["pause_resume"].is_paused = False
         with self.assertRaisesRegex(RuntimeError, "service motion"):
