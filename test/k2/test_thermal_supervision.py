@@ -9,6 +9,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'klippy'))
 from configfile import ConfigWrapper
+from pins import PrinterPins
 from extras import fan_feedback, ptc_power_limiter
 from extras import chamber_heater_circulation_fan as circulation
 from extras import temperature_fan_manual_floor as manual_floor
@@ -212,6 +213,198 @@ class CirculationTests(unittest.TestCase):
         heater.get_status.return_value['power'] = 0.
         controller._callback(102.)
         physical_fan.set_speed.assert_called_with(0., 100.1)
+
+
+class DualCirculationTests(unittest.TestCase):
+    def setUp(self):
+        self.printer = printer = EventPrinter()
+        printer.config_error = RuntimeError
+        printer.objects['print_stats'] = mock.Mock()
+        printer.objects['heaters'] = mock.Mock()
+        printer.objects['webhooks'] = mock.Mock()
+        printer.objects['motion_queuing'] = mock.Mock()
+        self.heater = printer.objects['heater_generic chamber_heater'] = (
+            mock.Mock())
+        self.mcu = mcu = printer.objects['mcu']
+        mcu.create_oid.side_effect = iter(range(1, 10))
+        mcu.get_query_slot.return_value = 0
+        mcu.seconds_to_clock.side_effect = lambda seconds: int(seconds * 1e6)
+        mcu.clock32_to_clock64.side_effect = lambda ticks: ticks
+        mcu.clock_to_print_time.side_effect = lambda ticks: ticks / 1e6
+        mcu.setup_pin.side_effect = (
+            lambda *args: mock.Mock(get_mcu=lambda: mcu))
+        self.pins = printer.objects['pins'] = PrinterPins()
+        self.pins.register_chip('mcu', mcu)
+        self.options = {
+            'pin': '!PB14', 'enable_pin': 'PB2',
+            'tachometer_pins': 'PC6, PC2', 'tachometer_ppr': '2',
+            'tachometer_poll_interval': '0.0005', 'kick_start_time': '0'}
+        self.counts = [0, 0]
+
+    def configure(self):
+        self.controller = circulation.ChamberHeaterCirculationFan(config_for(
+            self.printer, 'chamber_heater_circulation_fan chamber_heater_fan',
+            self.options))
+        for call in self.mcu.register_config_callback.call_args_list:
+            call.args[0]()
+        self.responses = {
+            call.args[2]: call.args[0]
+            for call in self.mcu.register_serial_response.call_args_list}
+        self.feedback = fan_feedback.FanFeedback(config_for(
+            self.printer, 'fan_feedback', {
+                'fan_objects': 'heater_fan chamber_heater_fan',
+                'fan_names': 'chamber', 'pause_fans': '', 'warn_fans': '',
+                'confirm_seconds': '20'}))
+        self.feedback._handle_ready()
+
+    def report(self, eventtime, increments):
+        self.printer.reactor.now = eventtime
+        for index, increment in enumerate(increments):
+            if increment is None:
+                continue
+            self.counts[index] = (self.counts[index] + increment) & 0xffffffff
+            self.responses[index + 1]({
+                'next_clock': round(eventtime * 1e6) + 500,
+                'count': self.counts[index],
+                'count_clock': round((eventtime - .1) * 1e6)
+                if increment else round((eventtime - 1.1) * 1e6)})
+
+    def status(self):
+        return self.controller.get_status(self.printer.reactor.now)
+
+    def test_two_native_counter_oids_and_one_pwm_enable_pair(self):
+        self.configure()
+        commands = self.mcu.add_config_cmd.call_args_list
+        self.assertEqual([call.args[0] for call in commands], [
+            'config_counter oid=1 pin=PC6 pull_up=0',
+            'query_counter oid=1 clock=0 poll_ticks=500 sample_ticks=1000000',
+            'config_counter oid=2 pin=PC2 pull_up=0',
+            'query_counter oid=2 clock=0 poll_ticks=500 sample_ticks=1000000'])
+        self.assertEqual(set(self.responses), {1, 2})
+        self.assertEqual([(call.args[0], call.args[1]['pin'])
+                          for call in self.mcu.setup_pin.call_args_list],
+                         [('pwm', 'PB14'), ('digital_out', 'PB2')])
+        self.report(100., (0, 0))
+        self.assertEqual(self.status()['rpm'], 0.)
+        self.report(101., (80, 100))
+        self.report(102., (80, 100))
+        self.assertAlmostEqual(self.status()['rpm'], 1200.)
+        self.assertEqual(self.status()['rpm_by_pin'],
+                         {'PC6': 1200., 'PC2': 1500.})
+
+    def test_either_channel_stall_at_partial_and_full_power(self):
+        for increments in ((80, 0), (0, 80)):
+            for duty in (.3, 1.):
+                with self.subTest(increments=increments, duty=duty):
+                    self.setUp()
+                    self.configure()
+                    self.controller.fan._apply_speed(100., duty)
+                    self.report(100., (0, 0))
+                    for t in range(101, 121):
+                        self.report(float(t), increments)
+                        self.feedback._poll(float(t))
+                        self.assertIsNone(self.printer.shutdown)
+                        self.assertEqual(self.status()['rpm'], 0.)
+                    self.report(121., increments)
+                    self.assertEqual(self.feedback._poll(121.),
+                                     self.printer.reactor.NEVER)
+                    self.heater.set_temp.assert_called_once_with(0.)
+                    self.assertIn('stalled', self.printer.shutdown)
+
+    def test_missing_channel_expires_and_needs_two_new_samples(self):
+        self.configure()
+        self.report(100., (0, 0))
+        self.report(101., (80, 80))
+        self.report(102., (80, 80))
+        self.assertGreater(self.status()['rpm'], 0.)
+        self.report(103., (80, None))
+        self.report(104., (80, None))
+        self.assertGreater(self.status()['rpm'], 0.)
+        self.report(105., (80, None))
+        self.assertEqual(self.status()['rpm'], 0.)
+        self.report(106., (80, 80))
+        self.assertEqual(self.status()['rpm'], 0.)
+        self.report(107., (80, 80))
+        self.assertGreater(self.status()['rpm'], 0.)
+
+    def test_missing_channel_triggers_existing_protection(self):
+        self.configure()
+        self.controller.fan._apply_speed(100., .3)
+        self.report(100., (0, 0))
+        self.report(101., (80, 80))
+        self.report(102., (80, 80))
+        for t in range(103, 125):
+            self.report(float(t), (80, None))
+            self.feedback._poll(float(t))
+            self.assertIsNone(self.printer.shutdown)
+        self.report(125., (80, None))
+        self.assertEqual(self.feedback._poll(125.),
+                         self.printer.reactor.NEVER)
+        self.heater.set_temp.assert_called_once_with(0.)
+
+    def test_off_and_recovery_reset_stall_confirmation(self):
+        self.configure()
+        self.controller.fan._apply_speed(100., .3)
+        self.report(100., (0, 0))
+        for t in range(101, 120):
+            self.report(float(t), (80, 0))
+            self.feedback._poll(float(t))
+        self.controller.fan._apply_speed(120., 0.)
+        self.feedback._poll(120.)
+        self.feedback._poll(200.)
+        self.assertIsNone(self.printer.shutdown)
+        self.controller.fan._apply_speed(201., 1.)
+        self.report(201., (80, 0))
+        self.feedback._poll(201.)
+        self.report(202., (80, 80))
+        self.feedback._poll(202.)
+        self.assertEqual(self.feedback._stall_ticks[
+            'heater_fan chamber_heater_fan'], 0.)
+        self.report(203., (80, 0))
+        self.feedback._poll(203.)
+        self.feedback._poll(222.)
+        self.assertIsNone(self.printer.shutdown)
+
+    def test_rollover_duplicate_and_invalid_samples(self):
+        self.configure()
+        self.counts = [0xfffffff0, 0xfffffff0]
+        self.report(100., (0, 0))
+        self.report(101., (80, 80))
+        self.report(102., (80, 80))
+        self.assertAlmostEqual(self.status()['rpm'], 1200.)
+        second = self.controller.required_tachometers['PC2']
+        second._sample(102., 0, 101.9)
+        self.assertEqual(self.status()['rpm'], 0.)
+        self.report(103., (80, 80))
+        self.assertGreater(self.status()['rpm'], 0.)
+        second._sample(float('nan'), 0, 103.)
+        self.assertEqual(self.status()['rpm'], 0.)
+
+    def test_single_tachometer_preserves_native_plus_status(self):
+        self.options.pop('tachometer_pins')
+        self.options['tachometer_pin'] = 'PC6'
+        self.configure()
+        self.assertEqual(set(self.responses), {1})
+        self.report(100., (0, None))
+        self.report(101., (80, None))
+        self.assertGreater(self.status()['rpm'], 0.)
+        self.assertNotIn('rpm_by_pin', self.status())
+
+    def test_ambiguous_empty_or_duplicate_lists_rejected(self):
+        for value in ('', 'PC6', 'PC6,', 'PC6, PC6'):
+            with self.subTest(value=value):
+                self.setUp()
+                self.options['tachometer_pins'] = value
+                with self.assertRaises(configparser.Error):
+                    self.configure()
+        self.setUp()
+        self.options['tachometer_pin'] = 'PC6'
+        with self.assertRaisesRegex(configparser.Error, 'not both'):
+            self.configure()
+        self.setUp()
+        self.options['tachometer_pins'] = 'PC6, mcu:PC6'
+        with self.assertRaisesRegex(Exception, 'used multiple times'):
+            self.configure()
 
 
 class ManualFloorTests(unittest.TestCase):

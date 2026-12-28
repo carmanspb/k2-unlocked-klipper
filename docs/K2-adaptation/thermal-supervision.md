@@ -45,6 +45,16 @@ started and `printing_speed` during actual printing. A zero heater output turns
 the circulation request off. The physical pin remains owned by the fan object;
 an optional status alias supports existing interfaces.
 
+K2 Plus uses the native single `tachometer_pin` (PC6). K2 Pro uses
+`tachometer_pins: PC6, PC2` for the two required PTC feedback channels in
+the stock F012 configuration. One PWM and enable output still control the
+fan assembly. Independent native MCU counters report individual RPMs in
+`rpm_by_pin`; the existing `rpm` field reports the lower reading, or zero
+if either required channel reports no edges or becomes unavailable. A
+missing report expires after three one-second sample periods; two fresh
+samples are needed to establish RPM again. The existing fan feedback
+confirmation and heater shutdown policy applies to the aggregate reading.
+
 `[temperature_fan_manual_floor NAME]` adds a manual speed floor to one watermark
 controlled temperature fan. Automatic cooling always has priority when it
 requests a higher speed. The manual command is
