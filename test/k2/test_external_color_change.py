@@ -132,6 +132,32 @@ class ExternalColorChangeTest(unittest.TestCase):
         self.assertFalse(self.engine.prompt_status(None)["ready"])
         self.assertTrue(self.engine.prompt_status(False)["ready"])
 
+    def test_completed_pull_does_not_block_retry_after_cfs_purge_failure(self):
+        engine = self.engine
+        engine.gcode = mock.Mock()
+        engine._open_prompt("pull", 1)
+        engine.resume_recovery = SimpleNamespace(automatic=True, target=1)
+        engine.pending = ChangeRequest(1, 0, True, True, last_step="attendance")
+        engine.active_slot = 0
+        engine._is_print_paused = mock.Mock(return_value=True)
+        engine._info = mock.Mock()
+        engine._slot_label = mock.Mock(return_value="CFS")
+        engine.box.pause_standby_temperature = 150
+        engine.change = mock.Mock(side_effect=[CommandError("purge"), True])
+        gcmd = SimpleNamespace(error=CommandError)
+
+        engine.box.filament_detected.return_value = True
+        with self.assertRaises(CommandError):
+            engine.resume_check(gcmd, retry=True)
+        engine.change.assert_not_called()
+        engine.box.filament_detected.return_value = False
+        with self.assertRaisesRegex(CommandError, "purge"):
+            engine.resume_check(gcmd, retry=True)
+        engine.pending.last_step = "flush"
+        engine.box.filament_detected.return_value = True
+        self.assertTrue(engine.resume_check(gcmd, retry=True))
+        engine.gcode.respond_raw.assert_called_with("// action:prompt_end")
+
     def test_tool_change_pauses_and_requires_removal_before_preparation(self):
         self.engine.box.filament_detected.return_value = True
         with self.assertRaisesRegex(UserStep, "Change the spool for T1"):

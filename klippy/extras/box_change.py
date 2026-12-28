@@ -1358,11 +1358,14 @@ class BoxChangeEngine:
 
     def clear_resume_recovery(self):
         self.resume_recovery = None
+        self._close_filament_prompt()
+        if self.operation is not None and self.operation.state != "running":
+            self.operation = None
+
+    def _close_filament_prompt(self):
         if self.filament_prompt_open:
             self.filament_prompt_open = None
             self.gcode.respond_raw("// action:prompt_end")
-        if self.operation is not None and self.operation.state != "running":
-            self.operation = None
 
     def reset_print_recovery(self, *args):
         self.reset_print_mapping()
@@ -1572,6 +1575,9 @@ class BoxChangeEngine:
             raise gcmd.error(
                 "Pause the print before running filament recovery.")
 
+        # The sensor must be clear for the pull, then occupied after CFS load.
+        if self.filament_prompt_open and self.filament_prompt_open["kind"] == "pull":
+            self._close_filament_prompt()
         self.resume_prepared = False
         request = self.pending
         if request is None and recovery.target == self.box.external_slot:
