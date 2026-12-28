@@ -365,7 +365,7 @@ class ManagedHomingMixin:
         return result
 
     def request_homing_abort(self, reason, detail=None, abort_z_align=True,
-                             keep_z_enabled=False):
+                             keep_z_enabled=False, cancelled_print=False):
         if self._session_abort_result is not None:
             return dict(self._session_abort_result)
         if self._abort_in_progress:
@@ -392,7 +392,9 @@ class ManagedHomingMixin:
             if abort_z_align and z_align is not None:
                 self._abort_z_align_aborted = bool(z_align.abort_internal(
                     reason=reason, motor_off=False,
-                    restore_motor_mode=False))
+                    restore_motor_mode=False,
+                    cancelled_at_rest=(cancelled_print
+                                       and self.active_hmove is None)))
             self._abort_had_active_hmove = self.active_hmove is not None
             self._abort_cleanup_pending = True
             if self.active_hmove is not None:

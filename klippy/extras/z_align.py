@@ -1016,7 +1016,9 @@ class ZAlign:
         if (not homing.has_active_homing_session() or not motor.is_ready
                 or self._state not in ("idle", "prepared")
                 or self._is_toolhead_z_homed() or self._z_protection_active()):
-            raise self.printer.command_error("Cannot verify XY clearance")
+            raise self.printer.command_error(
+                "Cannot verify bed clearance for XY movement. "
+                "Check for obstructions and home all axes before retrying.")
         toolhead = self._toolhead
         toolhead.wait_moves()
         switches = self._read_bottom(homing)
@@ -1570,11 +1572,18 @@ class ZAlign:
         motor_off=False,
         restore_motor_mode=False,
         wait_until_safe=False,
+        cancelled_at_rest=False,
     ):
         if self._state in ("idle", "error"):
             return False
         self._force_stop_mcu_z_align()
-        self._fail(reason, request_homing_abort=False)
+        # A completed bottom alignment has stopped. Discard its reference
+        # on print cancellation so the next XY home rechecks clearance.
+        if (cancelled_at_rest and self._state == "prepared"
+                and self._prepared_zmax is not None):
+            self.invalidate_homing_state()
+        else:
+            self._fail(reason, request_homing_abort=False)
         if motor_off:
             try:
                 self.printer.lookup_object("stepper_enable").motor_off()
