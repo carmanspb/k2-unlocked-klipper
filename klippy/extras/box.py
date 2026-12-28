@@ -1471,6 +1471,7 @@ class Box:
             self._log_contained("status", exc, repeat=False)
             if self.last_status is not None:
                 return dict(self.last_status, data_ready=False,
+                            external_primed=None,
                             **self._unavailable_status(),
                             slots=[dict(slot, rfid_reading=False)
                                    for slot in self.last_status["slots"]],
@@ -1550,6 +1551,7 @@ class Box:
             "rfid_insert_reading_enabled": False,
             "rfid_startup_reading_enabled": False,
             "filament_detected": None,
+            "external_primed": None,
             "filament_sensor_error": None,
             "load_path": {
                 "source_slot": None,
@@ -1603,6 +1605,13 @@ class Box:
             "rfid_insert_reading_enabled": self.rfid_insert_reading_enabled,
             "rfid_startup_reading_enabled": self.rfid_startup_reading_enabled,
             "filament_detected": snap.filament_detected,
+            "external_primed": (
+                None if self.drivers or not snap.data_ready
+                or snap.filament_detected is None
+                else snap.filament_detected
+                and self.change_engine.external_confirmed
+                and not self.hotend_feed_pending(self.external_slot)
+            ),
             "filament_sensor_error": snap.filament_sensor_error,
             "load_path": self._load_path_status(snap),
             "recovery": self.change_engine.recovery_status(),
@@ -4023,6 +4032,23 @@ class Box:
         spots of the pad every clean."""
         return random.uniform(0.0, 2.0 * math.pi)
 
+    def _exit_chute(self, zone):
+        # Reverse the approach to clear the scraper before moving forward.
+        zone.service_move(x=self.wastebin_approach_x,
+                          velocity=self.clean_velocity)
+        zone.service_move(y=self.wastebin_approach_y,
+                          velocity=self.clean_velocity)
+
+    def center_for_external_pull(self):
+        toolhead = self.printer.lookup_object("toolhead")
+        center = self.printer.lookup_object("prtouch").home_xy
+        zone = self._zone()
+        with self._clean_motion("_box_external_pull_limits"):
+            self._exit_chute(zone)
+            zone.service_move(x=center[0], y=center[1],
+                              velocity=self.travel_velocity)
+            toolhead.wait_moves()
+
     def nozzle_clean(self, scrub_pad=True, *, exit_chute=False, shake=False):
         toolhead = self.printer.lookup_object("toolhead")
         zone = self._zone()
@@ -4032,14 +4058,7 @@ class Box:
             if self.clean_brush_y is not None:
                 self._wipe_chute_and_brush(zone, scrub_pad, shake)
                 if exit_chute:
-                    # Reverse the approach so the scraper releases the strand
-                    # before any forward travel toward the print.
-                    zone.service_move(
-                        x=self.wastebin_approach_x, velocity=self.clean_velocity
-                    )
-                    zone.service_move(
-                        y=self.wastebin_approach_y, velocity=self.clean_velocity
-                    )
+                    self._exit_chute(zone)
                 toolhead.wait_moves()
                 return
             left = self.clean_pad_left_x
@@ -4968,6 +4987,8 @@ class Box:
         if detected is False:
             # The external spool can be pulled and replaced while idle.
             self.change_engine.external_confirmed = False
+            if not self.drivers:
+                self.change_engine.external_seen_empty = True
         loaded = -1
         loaded_mask = 0
         replies = {}

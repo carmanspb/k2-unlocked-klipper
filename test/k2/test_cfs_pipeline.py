@@ -558,6 +558,141 @@ class CFSPipelineTests(unittest.TestCase):
         command.error = RuntimeError
         return command
 
+    def test_manual_external_motion(self):
+        command = self.configure_hotend()
+        self.box.drivers.clear()
+        self.box.box_ids.clear()
+        self.controller.sensor = True
+        engine = self.box.change_engine
+        self.printer.objects['prtouch'] = SimpleNamespace(home_xy=(150., 150.))
+        motion = mock.Mock()
+        engine._start_heat = motion.heat
+        engine._move_to_wastebin = motion.park
+        engine._wait_for_heat = motion.wait
+        engine._relative_extrude = motion.extrude
+        engine._cutter_ready = lambda: True
+        engine._cut_filament = motion.cut
+        engine._wait_for_sensor = motion.sensor
+        self.box.service_zone.service_move = motion.move
+        engine.select_slot(command, self.box.external_slot)
+        self.assertEqual([c[0] for c in motion.mock_calls[:5]],
+                         ['heat', 'park', 'wait', 'sensor', 'extrude'])
+        self.assertNotIn(mock.call.move(x=150., y=150.,
+                                       velocity=self.box.travel_velocity),
+                         motion.mock_calls)
+        motion.reset_mock()
+        engine.unload(command)
+        self.assertEqual([c[0] for c in motion.mock_calls], [
+            'heat', 'park', 'wait', 'extrude', 'cut', 'park', 'extrude',
+            'move', 'move', 'move', 'sensor'])
+        self.assertEqual(motion.move.call_args_list, [
+            mock.call(x=self.box.wastebin_approach_x,
+                      velocity=self.box.clean_velocity),
+            mock.call(y=self.box.wastebin_approach_y,
+                      velocity=self.box.clean_velocity),
+            mock.call(x=150., y=150., velocity=self.box.travel_velocity)])
+        self.assertFalse(motion.sensor.call_args.args[1])
+
+    def test_aborted_external_unload_does_not_center_or_prompt(self):
+        command = self.configure_hotend()
+        self.box.drivers.clear()
+        self.box.box_ids.clear()
+        engine = self.box.change_engine
+        engine._free_filament = mock.Mock()
+        engine._check_abort = mock.Mock(
+            side_effect=[None, RuntimeError('cancelled')])
+        engine._wait_for_sensor = mock.Mock()
+        self.box.center_for_external_pull = mock.Mock()
+        with self.assertRaisesRegex(RuntimeError, 'cancelled'):
+            engine._unload_external(command, self.box.fault_generation)
+        engine._free_filament.assert_called_once()
+        self.box.center_for_external_pull.assert_not_called()
+        engine._wait_for_sensor.assert_not_called()
+
+    def test_external_motion_exclusions(self):
+        from extras.box_change import ChangeRequest
+        command = self.configure_hotend()
+        engine = self.box.change_engine
+        motion = mock.Mock()
+        engine._start_heat = motion.heat
+        engine._move_to_wastebin = motion.park
+        engine._wait_for_heat = motion.wait
+        engine._relative_extrude = mock.Mock()
+        engine._cutter_ready = lambda: False
+        engine._wait_for_sensor = mock.Mock()
+        self.box.center_for_external_pull = mock.Mock()
+        for case in ('fitted', 'printing', 'paused', 'sd', 'recovery'):
+            with self.subTest(case=case):
+                if case != 'fitted':
+                    self.box.drivers.clear()
+                    self.box.box_ids.clear()
+                self.printer.objects['print_stats'].state = (
+                    'printing' if case == 'printing' else 'standby')
+                self.box.pause_resume.is_paused = case == 'paused'
+                sd = self.printer.objects['virtual_sdcard']
+                sd.is_cmd_from_sd = lambda: case == 'sd'
+                engine.resume_recovery = (
+                    object() if case == 'recovery' else None)
+                request = ChangeRequest(self.box.external_slot, None, True,
+                                        False, manual_load=True)
+                motion.reset_mock()
+                engine._load_external(command, None, self.box.fault_generation,
+                                      request)
+                self.assertEqual([c[0] for c in motion.mock_calls],
+                                 ['heat', 'wait', 'park'])
+                motion.reset_mock()
+                engine._unload_external(command, self.box.fault_generation)
+                self.assertEqual([c[0] for c in motion.mock_calls],
+                                 ['heat', 'wait', 'park'])
+                self.box.center_for_external_pull.assert_not_called()
+
+    def test_external_only_sensor_requires_one_feed(self):
+        command = self.configure_hotend()
+        self.box.drivers.clear()
+        self.box.box_ids.clear()
+        self.controller.sensor = True
+        self.box.snapshot = self.box.read_live_state()
+        engine = self.box.change_engine
+        slot = self.box.external_slot
+        self.assertFalse(self.box.get_status(0.)['external_primed'])
+        with mock.patch.object(engine, '_load_external',
+                               wraps=engine._load_external) as feed:
+            engine.select_slot(command, slot)
+            feed.assert_called_once()
+            self.assertTrue(self.box.get_status(0.)['external_primed'])
+            self.assertFalse(self.box.hotend_feed_pending(slot))
+            engine.select_slot(command, slot)
+            feed.assert_called_once()
+            self.box._printhead_cleared()
+            self.assertFalse(self.box.get_status(0.)['external_primed'])
+            engine.select_slot(command, slot)
+            self.assertEqual(feed.call_count, 2)
+
+    def test_external_print_load_respects_restart_and_feed_checkpoint(self):
+        from extras.box_change import ChangeRequest
+        self.configure_hotend()
+        self.box.drivers.clear()
+        self.box.box_ids.clear()
+        self.controller.sensor = True
+        engine = self.box.change_engine
+        live = self.box.read_live_state()
+        slot = self.box.external_slot
+        request = ChangeRequest(slot, slot, True, True)
+        self.assertNotIn('load', engine._change_plan(request, live))
+        self.box._printhead_cleared()
+        self.assertIn('load', engine._change_plan(request, live))
+        self.box.mark_hotend_feed_pending(slot)
+        self.assertNotIn('load', engine._change_plan(request, live))
+
+    def test_fitted_external_still_uses_existing_ready_check(self):
+        command = self.configure_hotend()
+        self.controller.sensor = True
+        engine = self.box.change_engine
+        with mock.patch.object(engine, '_load_external') as feed:
+            engine.select_slot(command, self.box.external_slot)
+            feed.assert_not_called()
+            self.assertIsNone(self.box.get_status(0.)['external_primed'])
+
     def test_full_load_primes_hotend_and_clears_feed_checkpoint(self):
         command = self.configure_hotend()
         self.box.change_engine.change(command, 0, flush=True)
