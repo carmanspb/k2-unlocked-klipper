@@ -67,6 +67,17 @@ before restarting Klipper. Remove `PRINT_TEMP` from any custom
 `HOME_Z_PRECISE` command. This does not enable or configure Klipper's native
 `[z_thermal_adjust]`.
 
+If native `[z_thermal_adjust]` is configured, precise homing records its
+measured sensor temperature at the accepted final contact through
+`SET_Z_THERMAL_ADJUST REF_TEMP`. The existing contact coordinate rewrite
+and clearance move synchronize the motion transform. The adjustment
+remains native Klipper behavior, including recalculating on XY motion.
+A nonzero coefficient and correction limits require hardware qualification;
+the supplied printer profiles do not enable unqualified compensation.
+This is independent of Cartographer's probe-temperature compensation.
+See the
+[upstream thermal adjustment reference](https://www.klipper3d.org/Config_Reference.html#z_thermal_adjust).
+
 During a bottom-referenced rise, `G28` and `HOME_FOR_PRINT` end bed
 inspection immediately before moving the head to `home_xy`. Set
 `rise_center_z` in `[k2_homing_sequence]` to adjust this height (default

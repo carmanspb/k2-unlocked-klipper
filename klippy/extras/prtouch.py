@@ -1422,6 +1422,13 @@ class PRTouchEndstopWrapper:
                 toolhead.get_kinematics().clear_homing_state("z")
 
         self._check_operation()
+        thermal = self.printer.lookup_object("z_thermal_adjust", None)
+        if thermal is not None:
+            # This contact establishes the final Z reference, not rough G28.
+            temperature = thermal.get_status(self.reactor.monotonic())[
+                "temperature"]
+            self.gcode.run_script_from_command(
+                "SET_Z_THERMAL_ADJUST REF_TEMP=%s" % temperature)
         toolhead.set_position(pos, homing_axes="z")
         clearance = (sequence.clearance if sequence is not None
                      else DEFAULT_CLEARANCE)
