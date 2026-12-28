@@ -59,7 +59,8 @@ class RequiredTachometer:
 
     def get_rpm(self, eventtime):
         if (self.last_receipt is None
-                or not 0 <= eventtime - self.last_receipt < TACH_MAX_SAMPLE_AGE):
+                or not 0 <= eventtime - self.last_receipt
+                < TACH_MAX_SAMPLE_AGE):
             return 0.0
         return self.rpm
 
