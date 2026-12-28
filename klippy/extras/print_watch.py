@@ -214,7 +214,7 @@ class PrintWatch:
                  >= self.no_extrusion_park_z)
         )
 
-    def _external_pause_ready(self, eventtime):
+    def _paused_service_ready(self, eventtime):
         pause = self.printer.lookup_object("pause_resume", None)
         if (not pause or not pause.is_paused or pause.cancel_request_pending
                 or self.blocked or self.failed_prompt_active
@@ -222,16 +222,18 @@ class PrintWatch:
                 or self.no_extrusion_parking):
             return False
         box = self.printer.lookup_object("box", None)
-        if (not box or not box.drivers_ready or box.drivers
+        if (not box or not box.drivers_ready
                 or box.operation_depth
                 or self.printer.lookup_object("print_stats").state != "paused"):
             return False
         engine = box.change_engine
+        if engine.running_operation() is not None:
+            return False
         if engine.resume_recovery or engine.pending:
             # Only a parked change waiting for the operator may be jogged.
             # A failed change, preflight or active service still owns motion.
             prompt = engine.filament_prompt_open
-            if not (engine.pending and engine.resume_recovery
+            if not (not box.drivers and engine.pending and engine.resume_recovery
                     and engine.pending.last_step == "attendance"
                     and engine.pending.target == box.external_slot
                     and engine.resume_recovery.automatic
@@ -249,15 +251,22 @@ class PrintWatch:
                     and move.last_position[2] - saved["last_position"][2]
                     >= MIN_SERVICE_CLEARANCE - POSITION_EPSILON)
 
+    def _external_pause_ready(self, eventtime):
+        # Retain the old external-only status for older touchscreen packages.
+        box = self.printer.lookup_object("box", None)
+        return bool(self._paused_service_ready(eventtime)
+                    and box and not box.drivers)
+
     def _service_toolhead(self, gcmd, xy=False):
         pause = self.printer.lookup_object("pause_resume")
         toolhead = self.printer.lookup_object("toolhead")
         state = toolhead.get_status(self.reactor.monotonic())
-        if xy and self._external_pause_ready(self.reactor.monotonic()):
+        if xy and self._paused_service_ready(self.reactor.monotonic()):
             return toolhead, state
         if (not self.no_extrusion_prompt_active or not pause.is_paused
+                or pause.cancel_request_pending
                 or not self._has_service_clearance(state) or self.blocked):
-            raise gcmd.error("No-extrusion service motion is unavailable")
+            raise gcmd.error("Paused service motion is unavailable")
         box = self.printer.lookup_object("box", None)
         if box is not None and box.operation_depth:
             raise gcmd.error("Wait for the filament change to finish")
@@ -268,7 +277,7 @@ class PrintWatch:
         axis = gcmd.get("AXIS", "").upper()
         if axis not in ("X", "Y"):
             raise gcmd.error(
-                "Only X and Y can move during no-extrusion service")
+                "Only X and Y can move during paused service")
         value = gcmd.get_float("POSITION")
         speed = gcmd.get_float("SPEED", above=0., maxval=50.)
         if not math.isfinite(value) or not math.isfinite(speed):
@@ -296,6 +305,9 @@ class PrintWatch:
         toolhead.manual_move([None, None, None, state["position"][3] + length],
                              speed)
         toolhead.wait_moves()
+        box = self.printer.lookup_object("box", None)
+        if box is not None:
+            box.change_engine.pause_service_needs_clean = True
 
     def _show_failed_prompt(self, no_extrusion=False):
         if self.failed_prompt_active or self.no_extrusion_prompt_active:
@@ -440,6 +452,7 @@ class PrintWatch:
             "failed_prompt_active": self.failed_prompt_active,
             "no_extrusion_prompt_active": self.no_extrusion_prompt_active,
             "external_pause_ready": self._external_pause_ready(eventtime),
+            "paused_service_ready": self._paused_service_ready(eventtime),
             "no_extrusion_service_ready": service_ready,
             "no_extrusion_parking": self.no_extrusion_parking,
         }

@@ -375,6 +375,7 @@ class PrintWatchTests(unittest.TestCase):
         box = objects["box"] = mock.Mock(
             drivers_ready=True, drivers={}, operation_depth=0)
         box.change_engine.pending = box.change_engine.resume_recovery = None
+        box.change_engine.running_operation.return_value = None
         move = objects["gcode_move"] = mock.Mock()
         move.saved_states = {"PAUSE_STATE": {"last_position": [1, 2, 20]}}
         move.last_position = [1, 2, 30]
@@ -412,6 +413,21 @@ class PrintWatchTests(unittest.TestCase):
         objects["pause_resume"].cancel_request_pending = False
         box.drivers = {0: object()}
         self.assertFalse(ready(0))
+        # Ordinary CFS and external pauses use the same settled-state gate,
+        # but a CFS recovery prompt never gets the external waiting exception.
+        service_ready = self.inspection._paused_service_ready
+        self.assertFalse(service_ready(0))
+        engine.pending = engine.resume_recovery = None
+        for drivers in ({}, {1: object()}, {1: object(), 2: object()}):
+            with self.subTest(cfs_count=len(drivers)):
+                box.drivers = drivers
+                self.assertTrue(service_ready(0))
+                engine.running_operation.return_value = object()
+                self.assertFalse(service_ready(0))
+                engine.running_operation.return_value = None
+                head.check_busy.return_value = (13., 12., False)
+                self.assertFalse(service_ready(0))
+                head.check_busy.return_value = (11., 12., True)
 
     def test_service_move_changes_one_xy_axis_without_mesh_z_motion(self):
         self.inspection.no_extrusion_prompt_active = True

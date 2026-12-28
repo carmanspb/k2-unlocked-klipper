@@ -36,6 +36,7 @@ class ResumeWorkflowTest(unittest.TestCase):
         engine.resume_prepared = False
         engine.pause_retract = None
         engine.pause_prime_completed = False
+        engine.pause_service_needs_clean = False
         engine._refuse_path_conflict = mock.Mock()
         engine.resume_check = mock.Mock()
         engine._resume_temperature = lambda slot: 210.
@@ -109,6 +110,7 @@ class ResumeWorkflowTest(unittest.TestCase):
 
     def test_prepared_paused_change_does_not_prime_again(self):
         self.engine.resume_prepared = True
+        self.engine.box._zone = lambda: SimpleNamespace(service_position=lambda: (10., 10.))
 
         self.engine.prepare_resume(self.gcmd)
 
@@ -118,6 +120,27 @@ class ResumeWorkflowTest(unittest.TestCase):
         self.engine.complete_pause_resume()
         self.engine.repush_after_filament_prepare.assert_called_once_with()
         self.assertFalse(self.engine.resume_prepared)
+
+    def test_prepared_filament_after_operator_service_is_reparked_and_cleaned(self):
+        for slot, external, moved, extruded in (
+                (1, 99, True, False), (99, 99, True, False),
+                (1, 99, False, True), (99, 99, False, True)):
+            with self.subTest(slot=slot, moved=moved, extruded=extruded):
+                self.setUp()
+                engine = self.engine
+                engine.resume_prepared = True
+                engine.pause_service_needs_clean = extruded
+                engine.box.last_loaded_slot = slot
+                engine.box.external_slot = external
+                engine.box.is_valid_slot = lambda s: s == slot
+                engine.box._zone = lambda: SimpleNamespace(
+                    service_position=lambda: (20., 20.) if moved else (10., 10.))
+                engine.prepare_resume(self.gcmd)
+                engine.box.move_to_wastebin.assert_called_once()
+                engine.box.nozzle_clean.assert_called_once()
+                engine._prepare_filament.assert_not_called()
+                engine._relative_extrude.assert_not_called()
+                self.assertFalse(engine.pause_service_needs_clean)
 
     def test_unprepared_path_primes_at_chute_on_resume(self):
         self.engine.prepare_resume(self.gcmd)
@@ -140,6 +163,7 @@ class ResumeWorkflowTest(unittest.TestCase):
         def finish_recovery(_gcmd, retry=False):
             if retry:
                 self.engine.resume_prepared = True
+                self.engine.box._zone = lambda: SimpleNamespace(service_position=lambda: (10., 10.))
 
         self.engine.resume_check.side_effect = finish_recovery
 
