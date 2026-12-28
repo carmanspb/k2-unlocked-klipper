@@ -390,7 +390,26 @@ class PrintWatchTests(unittest.TestCase):
         move.last_position[2] = 30
         box.change_engine.pending = object()
         self.assertFalse(ready(0))
-        box.change_engine.pending = None
+        engine = box.change_engine
+        engine.pending = mock.Mock(last_step="attendance", target=0)
+        box.external_slot = 0
+        engine.resume_recovery = mock.Mock(automatic=True)
+        engine.filament_prompt_open = {"kind": "change", "start": False}
+        engine.operation.state = "waiting"
+        self.assertTrue(ready(0))
+        move.last_position[2] = 29
+        self.assertFalse(ready(0))
+        move.last_position[2] = 30
+        for state in ("running", "failed"):
+            engine.operation.state = state
+            self.assertFalse(ready(0))
+        engine.operation.state = "waiting"
+        box.operation_depth = 1
+        self.assertFalse(ready(0))
+        box.operation_depth = 0
+        objects["pause_resume"].cancel_request_pending = True
+        self.assertFalse(ready(0))
+        objects["pause_resume"].cancel_request_pending = False
         box.drivers = {0: object()}
         self.assertFalse(ready(0))
 

@@ -223,10 +223,23 @@ class PrintWatch:
             return False
         box = self.printer.lookup_object("box", None)
         if (not box or not box.drivers_ready or box.drivers
-                or box.operation_depth or box.change_engine.resume_recovery
-                or box.change_engine.pending
+                or box.operation_depth
                 or self.printer.lookup_object("print_stats").state != "paused"):
             return False
+        engine = box.change_engine
+        if engine.resume_recovery or engine.pending:
+            # Only a parked change waiting for the operator may be jogged.
+            # A failed change, preflight or active service still owns motion.
+            prompt = engine.filament_prompt_open
+            if not (engine.pending and engine.resume_recovery
+                    and engine.pending.last_step == "attendance"
+                    and engine.pending.target == box.external_slot
+                    and engine.resume_recovery.automatic
+                    and prompt and not prompt["start"]
+                    and prompt["kind"] in ("insert", "change")
+                    and engine.operation
+                    and engine.operation.state == "waiting"):
+                return False
         move = self.printer.lookup_object("gcode_move")
         saved = move.saved_states.get("PAUSE_STATE")
         toolhead = self.printer.lookup_object("toolhead")
