@@ -985,24 +985,86 @@ class CFSPipelineTests(unittest.TestCase):
         engine.mapping_filename = 'synthetic.gcode'
         engine.tool_map = {0: 0, 1: 1}
         engine.active_tool, engine.active_slot = 0, 0
-        request = ChangeRequest(target=2, source=0, target_tool=0,
-                                source_tool=0, flush=False, print_context=True,
-                                runout_recovery=True)
-        engine._commit_print_tool(request)
-        self.assertEqual(engine.tool_map, {0: 2, 1: 1})
-        self.assertEqual(engine.mapping_checkpoint()['map'], {'0': 2, '1': 1})
-        engine.change = mock.Mock(return_value=True)
+        # Two successful swaps of the same logical tool, with other tool
+        # selections in between, must keep the current replacement mapped.
         command = mock.Mock()
         command.get_int.return_value = 1
-        engine.select_tool(command, 0)
-        engine.change.assert_called_once_with(
-            command, 2, True, logical_tool=0, chute_flush_volume=None,
-            purge_in_prime_tower=False,
-        )
-        request.runout_recovery = False
-        request.target = 3
+        for source, target in ((0, 2), (2, 3)):
+            with self.subTest(source=source, target=target):
+                self.box.runout_active, self.box.runout_origin = True, source
+                recovery = dict(recoverable=True, loaded_slot=source,
+                                target_slot=target)
+                # Stub physical I/O, not runout finish/commit ordering.
+                with mock.patch.object(self.box, 'runout_recovery',
+                                       return_value=recovery), \
+                        mock.patch.multiple(
+                            engine, _capture_service_origin=mock.DEFAULT,
+                            _enter_service=mock.DEFAULT,
+                            _runout_retract_wipe=mock.DEFAULT,
+                            _move_to_wastebin=mock.DEFAULT,
+                            _feed_runout_tail=mock.DEFAULT,
+                            _execute_runout=mock.DEFAULT,
+                            _return_from_service=mock.DEFAULT,
+                            repush_after_filament_prepare=mock.DEFAULT):
+                    self.assertTrue(engine.runout(command))
+                self.assertEqual(engine.tool_map, {0: target, 1: 1})
+                self.assertEqual(engine.mapping_checkpoint()['map'],
+                                 {'0': target, '1': 1})
+                with mock.patch.object(engine, 'change',
+                                       return_value=True) as change:
+                    engine.select_tool(command, 1)
+                    engine.select_tool(command, 0)
+                    self.assertEqual(change.call_args_list, [
+                        mock.call(command, 1, True, logical_tool=1,
+                                  chute_flush_volume=None,
+                                  purge_in_prime_tower=False),
+                        mock.call(command, target, True, logical_tool=0,
+                                  chute_flush_volume=None,
+                                  purge_in_prime_tower=False),
+                    ])
+        # An ordinary non-runout change is not a mapping reassignment.
+        request = ChangeRequest(target=0, source=3, target_tool=0,
+                                source_tool=0, flush=False, print_context=True)
         engine._commit_print_tool(request)
+        self.assertEqual(engine.tool_map, {0: 3, 1: 1})
+
+    def test_runout_restore_failure_keeps_mapping_pending_for_resume(self):
+        engine = self.box.change_engine
+        engine.mapping_filename = 'synthetic.gcode'
+        engine.tool_map = {0: 0, 1: 1}
+        engine.active_tool, engine.active_slot = 0, 0
+        self.box.runout_active, self.box.runout_origin = True, 0
+        command = mock.Mock()
+        recovery = dict(recoverable=True, loaded_slot=0, target_slot=2)
+
+        def abort_after_finish():
+            self.box.fault_generation += 1
+
+        with mock.patch.object(self.box, 'runout_recovery',
+                               return_value=recovery), mock.patch.multiple(
+                engine, _capture_service_origin=mock.DEFAULT,
+                _enter_service=mock.DEFAULT,
+                _runout_retract_wipe=mock.DEFAULT,
+                _move_to_wastebin=mock.DEFAULT,
+                _feed_runout_tail=mock.DEFAULT,
+                _execute_runout=mock.DEFAULT,
+                _return_from_service=mock.DEFAULT,
+                _pause_runout=mock.DEFAULT,
+                repush_after_filament_prepare=mock.Mock(
+                    side_effect=abort_after_finish)) as operations:
+            operations['_pause_runout'].return_value = False
+            self.assertFalse(engine.runout(command))
+            self.assertEqual(engine.tool_map, {0: 0, 1: 1})
+            request = engine.pending
+            self.assertTrue(request.runout_recovery)
+            self.assertEqual(request.last_step, 'restore')
+            self.printer.objects['pause_resume'].is_paused = True
+            self.printer.objects['print_stats'].state = 'paused'
+            self.assertTrue(engine.change(command, 2, within_resume=True))
+            operations['_execute_runout'].assert_called_once()
+            self.assertIsNone(engine.pending)
         self.assertEqual(engine.tool_map, {0: 2, 1: 1})
+        self.assertFalse(request.runout_recovery)
 
     def test_stock_m8200_prefers_an_early_profile_error(self):
         engine = self.box.change_engine
