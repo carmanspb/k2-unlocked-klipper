@@ -2,6 +2,7 @@
 # Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 import struct
 import sys
@@ -487,6 +488,103 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertTrue(self.box.runout_active)
         self.assertEqual(self.box.runout_origin, 0)
         self.assertTrue(snapshot.filament_detected)
+
+    def test_runout_matches_consumed_source_across_refill_and_live_edits(self):
+        command = self.configure_hotend()
+        stats = self.printer.objects['print_stats']
+        stats.state, stats.print_start_time = 'printing', 100.
+        profile = dict(material='PLA', color='#111111')
+        other = dict(material='ABS', color='#222222')
+        self.box.set_profile(0, profile)
+        self.box.set_profile(1, profile)
+        self.box.set_profile(2, other)
+        self.box.change_engine.change(command, 0, flush=True)
+        self.assertEqual(self.box.hotend_filament()['slot'], 0)
+        owner = self.box.tracking_owner
+        self.assertIsNotNone(owner)
+
+        self.box.snapshot = replace(self.box.snapshot, path_box=1,
+                                    status_code=protocol.STATUS_RUNOUT,
+                                    slot_mask=0b111)
+        self.box.read_live_state = lambda **kw: self.box.snapshot
+        self.assertEqual(self.box.runout_recovery()['target_slot'], 1)
+        # The actual presence event must continue clearing a new insertion.
+        self.box.rfid_presence[1] = 0b111
+        self.box._reconcile_presence(1, 0b110)
+        self.box._reconcile_presence(1, 0b111)
+        self.assertFalse(self.box.profile(0)['material'])
+        self.assertEqual(self.box.runout_recovery()['target_slot'], 1)
+        self.box.set_profile(0, other)
+        # Never match the new, different spool at the source to slot 2.
+        self.assertEqual(self.box.runout_recovery()['target_slot'], 1)
+
+        # A candidate insertion clears its profile, so it no longer matches.
+        self.box._reconcile_presence(1, 0b101)
+        self.box._reconcile_presence(1, 0b111)
+        self.assertFalse(self.box.runout_recovery()['recoverable'])
+        self.box.set_profile(1, other)
+        self.assertFalse(self.box.runout_recovery()['recoverable'])
+        self.box.set_profile(1, profile)
+        self.assertEqual(self.box.runout_recovery()['target_slot'], 1)
+
+        # Verify live candidate selection across all four CFS units, without
+        # accepting an absent matching slot or inventing a source identity.
+        for count in range(1, 5):
+            with self.subTest(cfs_count=count):
+                address = count
+                if address not in self.box.drivers:
+                    self.box.drivers[address] = protocol.BoxDriver(
+                        self.controller, address)
+                    self.box.box_ids[address] = bytes([address] * 12)
+                target = (address - 1) * 4 + 1
+                self.box.set_profile(target, profile)
+                self.box.snapshot = replace(
+                    self.box.snapshot, slot_mask=(1 << 0) | (1 << target))
+                self.assertEqual(
+                    self.box.runout_recovery()['target_slot'], target)
+        self.box.snapshot = replace(self.box.snapshot, slot_mask=1)
+        self.assertFalse(self.box.runout_recovery()['recoverable'])
+
+        # Neither a subsequent tracking owner nor a fresh print may inherit
+        # this consumed-source history, even when the slot number is reused.
+        self.box.snapshot = replace(self.box.snapshot, slot_mask=0b111)
+        self.box._set_tracking_owner(1, 0, renew=True)
+        self.assertFalse(self.box.runout_recovery()['recoverable'])
+        stats.print_start_time = 200.
+        self.assertFalse(self.box.runout_recovery()['recoverable'])
+        self.box._reset_runout_defer()
+        self.assertIsNone(self.box._runout_print_source)
+
+    def test_runout_without_matching_candidate_keeps_same_slot_resume(self):
+        command = self.configure_hotend()
+        stats = self.printer.objects['print_stats']
+        stats.state, stats.print_start_time = 'printing', 100.
+        self.box.set_profile(0, dict(material='PLA', color='#111111'))
+        self.box.change_engine.change(command, 0, flush=True)
+        self.box.snapshot = replace(self.box.snapshot, path_box=1,
+                                    status_code=protocol.STATUS_RUNOUT,
+                                    slot_mask=0)
+        self.box.read_live_state = lambda **kw: self.box.snapshot
+        self.box.rfid_presence[1] = 1
+        self.box._reconcile_presence(1, 0)
+        self.box._reconcile_presence(1, 1)
+        self.box.snapshot = replace(self.box.snapshot, slot_mask=1)
+        engine = self.box.change_engine
+        with mock.patch.object(self.box, 'pause_print', return_value=True), \
+                mock.patch.object(engine, '_feed_runout_tail'):
+            self.assertFalse(engine.runout(command))
+        self.assertEqual(engine.resume_recovery.target, 0)
+        self.assertTrue(engine.resume_recovery.automatic)
+        self.assertFalse(self.box.profile(0)['material'])
+
+    def test_external_preparation_does_not_create_cfs_runout_identity(self):
+        stats = self.printer.objects['print_stats']
+        stats.state, stats.print_start_time = 'printing', 100.
+        self.box.drivers = {}
+        self.box.set_hotend_filament(self.box.external_slot, 220,
+                                     prepared=True)
+        self.assertIsNone(self.box._runout_print_source)
+        self.assertFalse(self.box.runout_recovery()['recoverable'])
 
     def test_missing_steady_feed_progress_pauses_and_blocks_resume(self):
         self.box.physical_load(0)
