@@ -816,6 +816,7 @@ class BoxChangeEngine:
 
         self._op_end()
         self._commit_print_tool(request)
+        request.runout_recovery = False
         self.pending = None
         self.resume_prepared = bool(request.prepared_filament)
         if (
@@ -1068,6 +1069,7 @@ class BoxChangeEngine:
 
         self._op_end()
         self._commit_print_tool(request)
+        request.runout_recovery = False
         self.pending = None
         self.clear_resume_recovery()
         self._info(
@@ -1970,7 +1972,6 @@ class BoxChangeEngine:
         self._return_from_service(request)
         if not self._is_print_paused():
             self.repush_after_filament_prepare()
-        request.runout_recovery = False
 
     def _restore_pre_box_target(self, request):
         if not request.pre_box_target or request.pre_box_target <= 0:
