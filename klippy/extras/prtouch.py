@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from functools import partial
 from statistics import median
 
-from . import probe, manual_probe, prtouch_pad
+from . import homing, probe, manual_probe, prtouch_pad
 from .display_status import activity
 from .k2_homing_sequence import (
     DEFAULT_CLEARANCE, DEFAULT_PROBE_MAX_TEMPERATURE, bed_drop_speed,
@@ -64,6 +64,38 @@ def _best_subset(values, size):
         key=lambda i: values[i + size - 1] - values[i],
     )
     return values[start : start + size]
+
+
+class _PRTouchPreciseHoming(homing.Homing):
+    """Establish native Z home with PRTouch's bounded precise samples."""
+
+    def __init__(self, wrapper, gcmd, contact_z, temporary_z):
+        super().__init__(wrapper.printer)
+        self.wrapper = wrapper
+        self.gcmd = gcmd
+        self.contact_z = contact_z
+        self.temporary_z = temporary_z
+        self.result = None
+
+    def _do_home_z_via_probe(self, rails, forcepos, movepos):
+        # Keep the existing trusted/provisional Z frame for these samples,
+        # instead of replacing it with G28's single-probe starting position.
+        wrapper = self.wrapper
+        trigger_z, collected, best = wrapper._multi_sample_probe_z(
+            self.gcmd, expected_z=self.contact_z)
+        self.toolhead.get_last_move_time()
+        pos = self.toolhead.get_position()
+        pos[2] = pos[2] - trigger_z + self.contact_z
+        if self.temporary_z:
+            self.toolhead.get_kinematics().clear_homing_state("z")
+        wrapper._check_operation()
+        self.toolhead.set_position(pos, homing_axes="z")
+        self.result = trigger_z, collected, best
+
+    def _do_home_rails(self, rails, forcepos, movepos):
+        # Direct precise contact also supports PRTouch as a secondary probe.
+        # In that mode the real Z rail may use a non-probe endstop.
+        self._do_home_z_via_probe(rails, forcepos, movepos)
 
 
 class _PRTouchHardwareSession:
@@ -1386,6 +1418,9 @@ class PRTouchEndstopWrapper:
         gcmd.respond_info(
             "Checking where the nozzle touches the bed to set Z zero.")
         z_was_unhomed = "z" not in homed
+        precise_home = _PRTouchPreciseHoming(
+            self, gcmd, contact_z, z_was_unhomed)
+        home_completed = False
         try:
             if z_was_unhomed:
                 self._seed_z_homed_if_needed(toolhead)
@@ -1411,18 +1446,16 @@ class PRTouchEndstopWrapper:
                 )
             toolhead.wait_moves()
 
-            trigger_z, collected, best = self._multi_sample_probe_z(
-                gcmd, expected_z=contact_z)
-            toolhead.get_last_move_time()  # sync print_time before rewriting Z
-            pos = toolhead.get_position()
-            # Assign the configured contact coordinate to the measured trigger.
-            pos[2] = pos[2] - trigger_z + contact_z
+            # Use native kinematics/rail homing so the accepted contact
+            # completes the normal Z homing lifecycle for all transforms.
+            precise_home.set_axes([2])
+            toolhead.get_kinematics().home(precise_home)
+            home_completed = True
         finally:
-            if z_was_unhomed:
+            if z_was_unhomed and not home_completed:
                 toolhead.get_kinematics().clear_homing_state("z")
 
-        self._check_operation()
-        toolhead.set_position(pos, homing_axes="z")
+        trigger_z, collected, best = precise_home.result
         clearance = (sequence.clearance if sequence is not None
                      else DEFAULT_CLEARANCE)
         self._check_operation()

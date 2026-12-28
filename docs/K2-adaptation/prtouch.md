@@ -61,6 +61,16 @@ profile's `z_offset`. `CURRENT_XY=1` instead stays at the current X/Y and sets
 nozzle contact to Z zero; it requires known XYZ. The K2 `G28 Z` sequence still
 uses the probe for a single-contact home.
 
+Precise contact uses the native Z homing lifecycle, with PRTouch's existing
+bounded sample selection instead of a single endstop operation. As with G28 Z,
+the successful home resets transient Z G-code coordinates to the existing live
+homing offset; it does not change the live offset or X, Y, or extrusion
+coordinates. Native motion transforms, such as `[z_thermal_adjust]`, receive
+the standard homing completion and establish their reference at the accepted
+contact. Thermal correction remains optional and requires a qualified
+coefficient and correction limits. See the
+[upstream thermal adjustment reference](https://www.klipper3d.org/Config_Reference.html#z_thermal_adjust).
+
 The legacy one-time PRTouch thermal compensation has been removed. If a local
 configuration contains `thermal_expansion` in `[prtouch]`, remove that option
 before restarting Klipper. Remove `PRINT_TEMP` from any custom
