@@ -75,6 +75,34 @@ class PRTouchTests(unittest.TestCase):
         self.assertNotIn('PRTOUCH_HOME', names)
         self.assertNotIn('PRTOUCH_HOME_Z', names)
 
+    def test_legacy_print_temp_rejected_before_homing_or_cleaning(self):
+        command = GCodeCommand(
+            self.printer.gcode, 'HOME_Z_PRECISE',
+            'HOME_Z_PRECISE PRINT_TEMP=200', {'PRINT_TEMP': '200'}, False)
+        toolhead = self.printer.objects['toolhead']
+        with self.assertRaisesRegex(command.error, 'no longer accepts PRINT_TEMP'):
+            self.wrapper.cmd_HOME_Z_PRECISE(command)
+        self.printer.gcode.run_script_from_command.assert_not_called()
+        toolhead.manual_move.assert_not_called()
+        toolhead.set_position.assert_not_called()
+
+    def test_precise_home_keeps_configured_contact_coordinate(self):
+        self.build(z_offset='1.25')
+        wrapper = self.wrapper
+        wrapper._check_operation = mock.Mock()
+        wrapper._multi_sample_probe_z = mock.Mock(
+            return_value=(.3, [.29, .3, .31], [.29, .3, .31]))
+        toolhead = self.printer.objects['toolhead']
+        toolhead.get_status.return_value = {'homed_axes': 'xyz'}
+        toolhead.get_position.side_effect = lambda: [120., 130., 5., 0.]
+        command = GCodeCommand(
+            self.printer.gcode, 'HOME_Z_PRECISE', 'HOME_Z_PRECISE', {}, False)
+        wrapper._cmd_HOME_Z_PRECISE(command)
+        rewritten = toolhead.set_position.call_args.args[0]
+        self.assertAlmostEqual(rewritten[2], 5.95)
+        wrapper._multi_sample_probe_z.assert_called_once_with(
+            command, expected_z=1.25)
+
     def test_primary_probe_uses_upstream_session_interface(self):
         self.build(primary=True)
         wrapper = self.wrapper
@@ -342,6 +370,7 @@ class PRTouchTests(unittest.TestCase):
         toolhead = self.printer.objects['toolhead']
         toolhead.get_status.return_value = {'homed_axes': 'xyz'}
         gcmd = mock.Mock()
+        gcmd.get_command_parameters.return_value = {}
         gcmd.get_int.side_effect = lambda key, default=0, **kw: default
         gcmd.get_float.side_effect = lambda key, default=None, **kw: default
 
@@ -356,6 +385,7 @@ class PRTouchTests(unittest.TestCase):
 
     def test_home_selects_center_or_current_xy_with_one_command(self):
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         self.printer.objects['toolhead'].get_status.return_value = {
             'homed_axes': 'xyz'}
         command.get_int.side_effect = (
@@ -378,6 +408,7 @@ class PRTouchTests(unittest.TestCase):
         self.printer.objects['toolhead'].get_position.return_value = [
             1., 2., 0., 0.]
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         command.get_float.side_effect = lambda key, default=None, **kw: default
         command.get_int.side_effect = lambda key, default=0, **kw: default
         self.wrapper._managed_home = mock.Mock()
@@ -400,6 +431,7 @@ class PRTouchTests(unittest.TestCase):
         self.printer.objects['toolhead'].get_status.return_value = {
             'homed_axes': 'xy'}
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         command.get_float.side_effect = lambda key, default=None, **kw: default
         command.get_int.side_effect = lambda key, default=0, **kw: default
         self.wrapper._managed_home = mock.Mock()
@@ -415,6 +447,7 @@ class PRTouchTests(unittest.TestCase):
         toolhead.get_status.return_value = {'homed_axes': 'xyz'}
         toolhead.get_position.return_value = [14., 25., 0., 0.]
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         command.get_float.side_effect = lambda key, default=None, **kw: default
         command.get_int.side_effect = lambda key, default=0, **kw: default
         self.wrapper._managed_home = mock.Mock()
@@ -433,6 +466,7 @@ class PRTouchTests(unittest.TestCase):
         toolhead.get_status.return_value = {'homed_axes': 'xyz'}
         toolhead.get_position.return_value = [14., 25., 0., 0.]
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         command.get_float.side_effect = lambda key, default=None, **kw: default
         command.get_int.side_effect = (
             lambda key, default=0, **kw: 1 if key == 'CURRENT_XY'
@@ -452,6 +486,7 @@ class PRTouchTests(unittest.TestCase):
         self.printer.objects['toolhead'].get_status.return_value = {
             'homed_axes': 'xyz'}
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         command.get_float.side_effect = lambda key, default=None, **kw: default
         command.get_int.side_effect = lambda key, default=0, **kw: default
         self.wrapper._managed_home = mock.Mock()
@@ -467,6 +502,7 @@ class PRTouchTests(unittest.TestCase):
         self.printer.objects['toolhead'].get_status.return_value = {
             'homed_axes': 'xyz'}
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         command.get_int.side_effect = lambda key, default=0, **kw: default
         command.get_float.side_effect = lambda key, default=None, **kw: default
         self.wrapper._managed_home = mock.Mock()
@@ -484,6 +520,7 @@ class PRTouchTests(unittest.TestCase):
         self.printer.objects['toolhead'].get_status.return_value = {
             'homed_axes': 'xyz'}
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         command.get_int.side_effect = lambda key, default=0, **kw: default
         command.get_float.side_effect = (
             lambda key, default=None, **kw: 175.
@@ -524,6 +561,7 @@ class PRTouchTests(unittest.TestCase):
         self.heater.lookup_heater.return_value.get_temp.return_value = (
             25., 75.)
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         command.get_int.side_effect = lambda key, default=0, **kw: default
         command.get_float.side_effect = lambda key, default=None, **kw: default
         self.printer.gcode.run_script_from_command.side_effect = (
@@ -674,6 +712,7 @@ class PRTouchTests(unittest.TestCase):
         self.printer.objects['toolhead'].get_status.return_value = {
             'homed_axes': 'xy'}
         command = mock.Mock(error=RuntimeError)
+        command.get_command_parameters.return_value = {}
         command.get_int.side_effect = (
             lambda key, default=0, **kw: 1 if key == 'CURRENT_XY'
             else default)
@@ -684,6 +723,7 @@ class PRTouchTests(unittest.TestCase):
     def test_precise_home_refuses_pause_before_cleaning(self):
         self.printer.objects["pause_resume"].is_paused = True
         command = mock.Mock()
+        command.get_command_parameters.return_value = {}
         command.error.side_effect = lambda message: RuntimeError(message)
         with self.assertRaisesRegex(RuntimeError, "paused"):
             self.wrapper.cmd_HOME_Z_PRECISE(command)
@@ -696,6 +736,7 @@ class PRTouchTests(unittest.TestCase):
         heaters = self.printer.objects['heaters'] = mock.Mock()
         heaters.lookup_heater.return_value.get_temp.return_value = (160., 0.)
         command = mock.Mock(error=RuntimeError)
+        command.get_command_parameters.return_value = {}
         command.get_int.side_effect = lambda key, default=0, **kw: default
         with self.assertRaisesRegex(RuntimeError, 'Cool the nozzle'):
             self.wrapper.cmd_HOME_Z_PRECISE(command)
