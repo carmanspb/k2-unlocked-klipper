@@ -2477,7 +2477,8 @@ class BoxChangeEngine:
                     "RESTORE_GCODE_STATE NAME=box_filament_prepare MOVE=0"
                 )
         self.purge_retract_pending = purge > 0.0 or prime > 0.0
-        self.box.set_hotend_filament(target, self._effective_temp(target))
+        self.box.set_hotend_filament(
+            target, self._effective_temp(target), prepared=True)
         self.pause_service_needs_clean = False
         if target == self.box.external_slot:
             self.external_confirmed = True

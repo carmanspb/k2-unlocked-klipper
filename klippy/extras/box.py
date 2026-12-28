@@ -807,6 +807,7 @@ class Box:
         self.tail_baseline = None
         self.tail_travel = None  # extruder mm since the tail's spool ran out
         self._clear_runout_state()
+        self._runout_print_source = None
         self.runout_defer_distance = config.getfloat(
             "runout_defer_distance", 0., minval=0.)
         if not math.isfinite(self.runout_defer_distance):
@@ -1382,6 +1383,7 @@ class Box:
             _klog("runout distance cleanup failed", level=logging.exception)
 
     def _reset_runout_defer(self, *args):
+        self._runout_print_source = None
         self.cancel_runout_defer()
         self.runout_feature = None
 
@@ -1870,7 +1872,7 @@ class Box:
             ),
         }
 
-    def set_hotend_filament(self, slot, temperature):
+    def set_hotend_filament(self, slot, temperature, *, prepared=False):
         material, color = self.filament_identity(slot)
         runtime = self.store.data["runtime"]
         runtime["hotend_filament"] = {
@@ -1881,6 +1883,20 @@ class Box:
         }
         runtime.pop("hotend_feed_pending", None)
         self.store.save()
+        if prepared:
+            # A successful feed/prime establishes the identity actually in
+            # use. Remember only the verified owner in this print, never the
+            # incoming profile of a later insertion in that same slot.
+            owner = self.tracking_owner
+            epoch = self.change_engine._print_epoch()
+            self._runout_print_source = (
+                (epoch, owner, material, color)
+                if (epoch is not None and not self.runout_active
+                    and self.is_physical_slot(slot) and owner is not None
+                    and owner.slot == slot
+                    and self.path_owner == slot)
+                else None
+            )
 
     def mark_hotend_feed_pending(self, slot):
         self.store.set_setting(
@@ -2027,6 +2043,21 @@ class Box:
         if profile is None:
             return None
         material, color = profile["material"], profile["color"]
+        if self.change_engine._is_print_active():
+            # Candidates are live profiles; the consumed source belongs to
+            # the verified print path, even if its inlet has been refilled.
+            saved = self._runout_print_source
+            material, color = "", ""
+            if saved is not None:
+                epoch = self.change_engine._print_epoch()
+                saved_epoch, owner, old_material, old_color = saved
+                owns_path = (
+                    self.runout_key == (owner.address, owner.epoch)
+                    if self.runout_active else self.tracking_owner == owner
+                )
+                if (epoch == saved_epoch and owner.slot == source
+                        and owns_path):
+                    material, color = old_material, old_color
         chain = []
         if material and color:
             chain = [
