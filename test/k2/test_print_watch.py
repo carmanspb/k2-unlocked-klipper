@@ -403,12 +403,7 @@ class PrintWatchTests(unittest.TestCase):
         engine.resume_recovery = mock.Mock(automatic=True)
         engine.filament_prompt_open = {"kind": "change", "start": False}
         engine.operation.state = "waiting"
-        self.assertEqual(ready(0), "xy")
-        gcmd = self.request()
-        with self.assertRaises(RuntimeError):
-            self.inspection.cmd_PRINT_WATCH_SERVICE_EXTRUDE(gcmd)
-        gcmd.error.assert_called_once_with(
-            "Paused service motion is unavailable")
+        self.assertEqual(ready(0), "motion")
         move.last_position[2] = 29
         self.assertEqual(ready(0), "unavailable")
         move.last_position[2] = 30
@@ -423,9 +418,15 @@ class PrintWatchTests(unittest.TestCase):
         self.assertEqual(ready(0), "unavailable")
         objects["pause_resume"].cancel_request_pending = False
         box.drivers = {0: object()}
+        self.assertEqual(ready(0), "motion")
+        # Runout creates the pending request upon RESUME, not before.
+        engine.pending = None
+        engine.resume_recovery.target = box.external_slot
+        engine.filament_prompt_open = {"kind": "insert", "start": False}
+        self.assertEqual(ready(0), "motion")
+        engine.resume_recovery.target = 1
         self.assertEqual(ready(0), "unavailable")
-        # Ordinary CFS and external pauses use the same settled-state gate,
-        # but a CFS recovery prompt never gets the external waiting exception.
+        # CFS-only automatic recovery is not manual attendance.
         service_ready = self.inspection._paused_service
         self.assertEqual(service_ready(0), "unavailable")
         engine.pending = engine.resume_recovery = None
@@ -439,6 +440,288 @@ class PrintWatchTests(unittest.TestCase):
                 head.check_busy.return_value = (13., 12., False)
                 self.assertEqual(service_ready(0), "unavailable")
                 head.check_busy.return_value = (11., 12., True)
+
+    def test_start_attendance_requires_clearance_and_no_active_file(self):
+        objects = self.printer.objects
+        objects["print_stats"].state = "standby"
+        box = objects["box"] = mock.Mock(drivers_ready=True, operation_depth=0)
+        engine = box.change_engine
+        engine.pending = engine.resume_recovery = None
+        engine.running_operation.return_value = None
+        engine.filament_prompt_open = {"kind": "insert", "start": True}
+        sd = objects["virtual_sdcard"] = mock.Mock()
+        sd.is_active.return_value = False
+        head = objects["toolhead"]
+        head.check_busy.return_value = (1., 2., True)
+        align = objects["z_align"] = mock.Mock()
+        for axes, z, clearance, eligible in (
+                ("", 0, True, False), ("x", 100, True, False),
+                ("xy", 0, False, False), ("xy", 0, True, True),
+                ("xyz", 3, True, False), ("xyz", 20, False, True)):
+            with self.subTest(axes=axes, z=z, clearance=clearance):
+                head.get_status.return_value = {
+                    "homed_axes": axes, "position": (20, 30, z, 0)}
+                align.verified_service_clearance.return_value = clearance
+                self.assertEqual(self.inspection._paused_service(0),
+                                 "motion" if eligible else "unavailable")
+        sd.is_active.return_value = True
+        self.assertEqual(self.inspection._paused_service(0), "unavailable")
+        sd.is_active.return_value = False
+        engine.filament_prompt_open = None
+        self.assertEqual(self.inspection._paused_service(0), "unavailable")
+        self.assertFalse(objects["pause_resume"].is_paused)
+        self.assertEqual(objects["print_stats"].state, "standby")
+
+    def test_manual_wait_dispatch_keeps_real_mutex_and_restores_xy(self):
+        from extras.box_change import BoxChangeEngine
+        from gcode import GCodeDispatch
+        from reactor import SelectReactor
+        from webhooks import GCodeHelper
+
+        for model, detected, origin in (
+                ("plus", True, [133., 378., 30., 0.]),
+                ("pro", True, [124., 329., 30., 0.]),
+                ("plus", False, [175., 175., 30., 0.]),
+                ("pro", False, [150., 150., 30., 0.])):
+            with self.subTest(model=model, insert=detected):
+                self.setUp()
+                printer = self.printer
+                loop = printer.reactor = SelectReactor()
+                self.inspection.reactor = loop
+                printer.objects["print_watch"] = self.inspection
+                printer.get_start_args = lambda: {}
+                printer.command_error = CommandError
+                gcode = printer.objects["gcode"] = GCodeDispatch(printer)
+                self.inspection.gcode = gcode
+                gcode.register_command("PRINT_WATCH_SERVICE_MOVE",
+                    self.inspection.cmd_PRINT_WATCH_SERVICE_MOVE)
+                gcode.register_command("PRINT_WATCH_SERVICE_EXTRUDE",
+                    self.inspection.cmd_PRINT_WATCH_SERVICE_EXTRUDE)
+                events, errors = [], []
+                gcode.register_command("SET_STEPPER_ENABLE", lambda cmd:
+                    events.append(("extruder_enable", cmd.get_int("ENABLE"))))
+                gcode.register_command("M104", lambda cmd: events.append(
+                    ("temperature", cmd.get_float("S"))))
+                gcode.register_command("G28", lambda cmd: events.append(
+                    "unrelated_after_owner"))
+                gcode.gcode_handlers = gcode.ready_gcode_handlers
+                gcode.is_printer_ready = True
+                helper = GCodeHelper(printer)
+                state = list(origin)
+                arrived = [not detected]
+                printer.objects["print_stats"].state = "standby"
+                sd = printer.objects["virtual_sdcard"] = mock.Mock()
+                sd.is_active.return_value = False
+                head = printer.objects["toolhead"]
+                head.get_status.side_effect = lambda _: {
+                    "homed_axes": "xyz", "position": tuple(state),
+                    "axis_minimum": (0, 0, 0),
+                    "axis_maximum": (350, 400, 350)}
+                head.get_position.side_effect = lambda: list(state)
+                head.check_busy.return_value = (1., 2., True)
+                extruder = printer.objects["extruder"] = mock.Mock()
+                extruder.get_heater.return_value.can_extrude = True
+                move = printer.objects["gcode_move"] = mock.Mock()
+                move.get_status.side_effect = lambda: {
+                    "gcode_position": tuple(state)}
+                zone = printer.objects["extended_zone_transform"] = mock.Mock()
+                engine = BoxChangeEngine.__new__(BoxChangeEngine)
+                box = printer.objects["box"] = mock.Mock(
+                    drivers_ready=True, operation_depth=1,
+                    travel_velocity=3000., change_engine=engine,
+                    path_conflict=None)
+                box.filament_detected.side_effect = lambda: arrived[0]
+                engine.printer, engine.gcode, engine.box = printer, gcode, box
+                engine.manual_attendance = None
+                engine.pending = engine.resume_recovery = None
+                engine.filament_prompt_open = None
+                engine.running_operation = lambda: object()
+                engine._check_abort = lambda _: None
+                engine._info = lambda *args: None
+                engine.pause_service_needs_clean = False
+                moving = [False]
+
+                def manual_move(point, speed):
+                    self.assertTrue(gcode.get_mutex().test())
+                    for i, value in enumerate(point):
+                        if value is not None:
+                            state[i] = value
+                    events.append(("move", tuple(state[:3])))
+                    moving[0] = True
+
+                def manual_extrude(point, speed):
+                    self.assertTrue(gcode.get_mutex().test())
+                    self.assertEqual(point[:3], [None, None, None])
+                    state[3] = point[3]
+                    events.append(("extrude", state[3]))
+                    moving[0] = True
+
+                def wait_moves():
+                    if moving[0]:
+                        loop.pause(loop.monotonic() + .015)
+                        moving[0] = False
+                        events.append("settled")
+
+                def owner(_):
+                    try:
+                        with gcode.get_mutex():
+                            result = engine._wait_for_sensor(
+                                mock.Mock(), detected, 2., 0)
+                            events.append(("continued", result,
+                                           tuple(state[:3])))
+                    except Exception as exc:
+                        errors.append(exc)
+
+                def request(script):
+                    web = mock.Mock()
+                    web.get_str.return_value = script
+                    conn = web.get_client_connection.return_value
+                    conn.is_closed.return_value = False
+                    helper._handle_script(web)
+
+                def operator(_):
+                    try:
+                        request("M104 S200")
+                        request("PRINT_WATCH_SERVICE_EXTRUDE LENGTH=5 SPEED=2")
+                        request("PRINT_WATCH_SERVICE_MOVE AXIS=Y "
+                                "POSITION=220 SPEED=50")
+                        # The sensor changes during the second move. The owner
+                        # must finish that move, then return to its origin.
+                        loop.register_callback(
+                            lambda _: arrived.__setitem__(0, detected),
+                            loop.monotonic() + .005)
+                        request("PRINT_WATCH_SERVICE_MOVE AXIS=X "
+                                "POSITION=180 SPEED=50")
+                    except Exception as exc:
+                        errors.append(exc)
+
+                zone.manual_move.side_effect = manual_move
+                head.manual_move.side_effect = manual_extrude
+                head.wait_moves.side_effect = wait_moves
+                loop.register_callback(owner)
+                loop.register_callback(operator, loop.monotonic() + .01)
+                loop.register_callback(lambda _: request("G28"),
+                                       loop.monotonic() + .02)
+                loop.register_callback(lambda _: loop.end(),
+                                       loop.monotonic() + 2.5)
+                try:
+                    loop.run()
+                finally:
+                    loop.finalize()
+                self.assertEqual(errors, [])
+                self.assertIn(("temperature", 200.), events)
+                self.assertIn(("extrude", 5.), events)
+                self.assertTrue(engine.pause_service_needs_clean)
+                self.assertEqual(("extruder_enable", 0) in events, not detected)
+                self.assertEqual([e for e in events if isinstance(e, tuple)
+                                  and e[0] == "move"], [
+                    ("move", (origin[0], 220., 30.)),
+                    ("move", (180., 220., 30.)),
+                    ("move", tuple(origin[:3]))])
+                continued = ("continued", True, tuple(origin[:3]))
+                self.assertLess(events.index(continued),
+                                events.index("unrelated_after_owner"))
+                self.assertIsNone(engine.manual_attendance)
+                self.assertEqual(printer.objects["print_stats"].state,
+                                 "standby")
+
+    def test_start_temperature_records_only_guarded_attendance_setpoint(self):
+        objects = self.printer.objects
+        engine = mock.Mock(manual_attendance=None)
+        engine.filament_prompt_open = {"kind": "insert", "start": True}
+        engine._extruder_target.return_value = 200.
+        objects["box"] = mock.Mock(change_engine=engine)
+        client = mock.Mock()
+        client.is_closed.return_value = False
+        self.inspection._paused_service = lambda _: "motion"
+        self.assertTrue(self.inspection.dispatch_manual_service(
+            "M104 S200", client))
+        objects["gcode"].run_script_from_command.assert_called_once_with(
+            "M104 S200")
+        self.assertEqual(engine.startup_service_target_applied, 200.)
+        self.inspection._paused_service = lambda _: "unavailable"
+        with self.assertRaisesRegex(RuntimeError, "unavailable"):
+            self.inspection.dispatch_manual_service("M104 S220", client)
+        objects["gcode"].run_script_from_command.assert_called_once()
+
+    def test_guarded_move_never_waits_for_a_replacement_prompt(self):
+        from contextlib import contextmanager
+        objects = self.printer.objects
+        engine = mock.Mock(manual_attendance=None)
+        engine.filament_prompt_open = {"kind": "insert", "start": True}
+        objects["box"] = mock.Mock(change_engine=engine)
+        client = mock.Mock()
+        client.is_closed.return_value = False
+        script = "PRINT_WATCH_SERVICE_MOVE AXIS=X POSITION=2 SPEED=10"
+        self.inspection._paused_service = lambda _: "unavailable"
+        with self.assertRaisesRegex(RuntimeError, "unavailable"):
+            self.inspection.dispatch_manual_service(script, client)
+        self.inspection._paused_service = lambda _: "motion"
+
+        @contextmanager
+        def replace_prompt():
+            engine.filament_prompt_open = dict(engine.filament_prompt_open)
+            yield
+
+        objects["gcode"].get_mutex.return_value = replace_prompt()
+        with self.assertRaisesRegex(RuntimeError, "unavailable"):
+            self.inspection.dispatch_manual_service(script, client)
+        objects["gcode"].run_script_from_command.assert_not_called()
+        objects["gcode"].get_mutex.return_value = nullcontext()
+        self.assertTrue(self.inspection.dispatch_manual_service(script, client))
+        objects["gcode"].run_script_from_command.assert_called_once_with(script)
+
+    def test_manual_request_rejects_unsafe_stale_or_disconnected(self):
+        from extras.box_change import BoxChangeEngine
+        objects = self.printer.objects
+        engine = BoxChangeEngine.__new__(BoxChangeEngine)
+        box = objects["box"] = mock.Mock(change_engine=engine)
+        box.filament_detected.return_value = False
+        attendance = {"open": True, "request": None, "dispatching": False,
+                      "detected": True, "temperature_changed": False}
+        engine.manual_attendance = attendance
+        self.inspection._paused_service = lambda _: "motion"
+        client = mock.Mock()
+        client.is_closed.return_value = False
+        invalid = "PRINT_WATCH_SERVICE_MOVE AXIS=Z POSITION=2 SPEED=1"
+        with self.assertRaisesRegex(RuntimeError, "Invalid filament service"):
+            self.inspection.dispatch_manual_service(invalid, client)
+        with self.assertRaisesRegex(RuntimeError, "Invalid filament service"):
+            self.inspection.dispatch_manual_service(
+                "PRINT_WATCH_SERVICE_MOVE AXIS=X POSITION=2 SPEED=1\nG28",
+                client)
+        self.assertFalse(self.inspection.dispatch_manual_service("G28", client))
+        client.is_closed.return_value = True
+        with self.assertRaisesRegex(RuntimeError, "unavailable"):
+            self.inspection.dispatch_manual_service("M104 S200", client)
+        client.is_closed.return_value = False
+        box.filament_detected.return_value = True
+        with self.assertRaisesRegex(RuntimeError, "unavailable"):
+            self.inspection.dispatch_manual_service("M104 S200", client)
+        box.filament_detected.return_value = False
+        self.inspection.reactor = mock.Mock()
+        self.inspection.reactor.monotonic.return_value = 10.
+        completion = self.inspection.reactor.completion.return_value
+        completion.test.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "expired"):
+            self.inspection.dispatch_manual_service("M104 S200", client)
+        self.assertIsNone(attendance["request"])
+        engine.printer = self.printer
+        engine.gcode = objects["gcode"]
+        engine.box = box
+        engine._check_abort = mock.Mock()
+        for cancelled, disconnected in ((True, False), (False, True)):
+            with self.subTest(cancelled=cancelled, disconnected=disconnected):
+                engine._check_abort.side_effect = (RuntimeError("cancelled")
+                                                   if cancelled else None)
+                client.is_closed.return_value = disconnected
+                response = mock.Mock()
+                attendance["request"] = ("M104 S200", response, 100., client)
+                engine._run_attendance_request(attendance, 0, True)
+                response.complete.assert_called_once()
+                self.assertIsNotNone(response.complete.call_args.args[0])
+                engine.gcode.run_script_from_command.assert_not_called()
+                self.assertIsNone(attendance["request"])
 
     def test_service_move_changes_one_xy_axis_without_mesh_z_motion(self):
         self.inspection.no_extrusion_prompt_active = True
@@ -470,6 +753,12 @@ class PrintWatchTests(unittest.TestCase):
         zone.manual_move.assert_called_once()
         extrude_params = {"LENGTH": 5., "SPEED": 2.}
         gcmd.get_float.side_effect = lambda key, **kw: extrude_params[key]
+        extruder = self.printer.objects["extruder"] = mock.Mock()
+        extruder.get_heater.return_value.can_extrude = False
+        with self.assertRaisesRegex(RuntimeError, "Heat the nozzle"):
+            self.inspection.cmd_PRINT_WATCH_SERVICE_EXTRUDE(gcmd)
+        toolhead.manual_move.assert_not_called()
+        extruder.get_heater.return_value.can_extrude = True
         self.inspection.cmd_PRINT_WATCH_SERVICE_EXTRUDE(gcmd)
         toolhead.manual_move.assert_called_once_with(
             [None, None, None, 55.], 2.)

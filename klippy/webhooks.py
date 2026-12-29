@@ -445,7 +445,14 @@ class GCodeHelper:
     def _handle_help(self, web_request):
         web_request.send(self.gcode.get_command_help())
     def _handle_script(self, web_request):
-        self.gcode.run_script(web_request.get_str('script'))
+        script = web_request.get_str('script')
+        # K2 filament attendance holds the G-code mutex; the current owner
+        # may run the narrowly guarded service commands in its sensor wait.
+        service = self.printer.lookup_object("print_watch", None)
+        if service is not None and service.dispatch_manual_service(
+                script, web_request.get_client_connection()):
+            return
+        self.gcode.run_script(script)
     def _handle_restart(self, web_request):
         self.gcode.run_script('restart')
     def _handle_firmware_restart(self, web_request):

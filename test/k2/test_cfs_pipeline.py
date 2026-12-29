@@ -745,6 +745,57 @@ class CFSPipelineTests(unittest.TestCase):
                                  ['heat', 'wait', 'park'])
                 self.box.center_for_external_pull.assert_not_called()
 
+    def test_preflight_cancel_restores_only_previous_nozzle_setpoint(self):
+        engine = self.box.change_engine
+        gcode = engine.gcode
+        self.printer.objects["print_stats"].state = "standby"
+        engine._extruder_target = mock.Mock(return_value=0.)
+        engine._open_prompt("insert", 0, start=True)
+        self.assertEqual(engine.startup_service_temperature, 0.)
+        engine._extruder_target.return_value = 210.
+        engine.startup_service_target_applied = 210.
+        gcode.run_script_from_command.reset_mock()
+        engine.reset_print_recovery()
+        gcode.run_script_from_command.assert_called_once_with("M104 S0")
+        self.assertIsNone(engine.filament_prompt_open)
+        self.assertIsNone(engine.startup_service_temperature)
+        # A later target not owned by this attendance must be preserved.
+        engine._open_prompt("insert", 0, start=True)
+        engine.startup_service_target_applied = 220.
+        engine._extruder_target.return_value = 230.
+        gcode.run_script_from_command.reset_mock()
+        engine.reset_print_recovery()
+        gcode.run_script_from_command.assert_not_called()
+        # Continue closes the preflight prompt without changing its target;
+        # START_PRINT is responsible for normal preparation.
+        engine._open_prompt("insert", 0, start=True)
+        gcode.run_script_from_command.reset_mock()
+        engine.clear_resume_recovery()
+        gcode.run_script_from_command.assert_not_called()
+
+    def test_manual_load_restores_temperature_after_attended_change(self):
+        from extras.box_change import ChangeRequest
+        command = self.configure_hotend()
+        engine = self.box.change_engine
+        self.box.drivers.clear()
+        self.box.box_ids.clear()
+        flow = mock.Mock()
+        engine._start_heat = flow.heat
+        engine._move_to_wastebin = flow.park
+        engine._wait_for_heat = flow.wait
+        engine._wait_for_sensor = flow.sensor
+        flow.sensor.return_value = True
+        engine._relative_extrude = flow.feed
+        target = self.box.external_slot
+        request = ChangeRequest(target, None, True, False, manual_load=True)
+        temperature = engine._load_external(command, None,
+                                            self.box.fault_generation, request)
+        self.assertEqual([c[0] for c in flow.mock_calls],
+                         ['heat', 'park', 'wait', 'sensor', 'heat', 'wait',
+                          'feed'])
+        self.assertEqual(flow.heat.call_args_list,
+                         [mock.call(temperature), mock.call(temperature)])
+
     def test_external_only_sensor_requires_one_feed(self):
         command = self.configure_hotend()
         self.box.drivers.clear()

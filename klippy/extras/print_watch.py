@@ -3,6 +3,7 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging
 import math
+import re
 
 from .print_watch_motion import PrintWatchMotion
 
@@ -214,55 +215,177 @@ class PrintWatch:
                  >= self.no_extrusion_park_z)
         )
 
+    def _idle_service_clearance(self, state):
+        axes = state["homed_axes"]
+        if "x" not in axes or "y" not in axes:
+            return False
+        if "z" in axes:
+            sequence = self.printer.lookup_object("k2_homing_sequence", None)
+            minimum = MIN_SERVICE_CLEARANCE
+            if sequence is not None:
+                minimum = (sequence.clearance if sequence.has_trusted_z()
+                           else sequence.service_clearance)
+            return state["position"][2] >= minimum
+        align = self.printer.lookup_object("z_align", None)
+        return (align is not None and align.verified_service_clearance(
+            MIN_SERVICE_CLEARANCE))
+
     def _paused_service(self, eventtime):
-        # One authoritative capability for the guarded service commands.
-        # External attendance permits XY only; ordinary and no-extrusion
-        # service permit both XY and manual extrusion after verified parking.
+        # Keep the public capability for all *settled* service attendance.
+        # This does not manufacture a paused print or release a G-code lock.
         pause = self.printer.lookup_object("pause_resume", None)
-        if (not pause or not pause.is_paused or pause.cancel_request_pending
-                or self.blocked or self.failed_prompt_active
-                or self.no_extrusion_parking
-                or self.printer.lookup_object("print_stats").state != "paused"):
+        if (not pause or pause.cancel_request_pending or self.blocked
+                or self.failed_prompt_active or self.no_extrusion_parking):
+            return "unavailable"
+        state = self.printer.lookup_object("print_stats").state
+        paused = pause.is_paused and state == "paused"
+        if (state == "printing" or (state == "paused" and not paused)
+                or (pause.is_paused and not paused)):
+            return "unavailable"
+        motor = self.printer.lookup_object("motor_control", None)
+        if motor is not None and not motor.is_ready:
             return "unavailable"
         box = self.printer.lookup_object("box", None)
-        if box is not None and box.operation_depth:
+        engine = getattr(box, "change_engine", None)
+        attendance = getattr(engine, "manual_attendance", None)
+        manual = isinstance(attendance, dict) and attendance["open"]
+        prompt = engine.filament_prompt_open if engine is not None else None
+        startup = (isinstance(prompt, dict) and prompt.get("start")
+                   and prompt.get("kind") == "insert" and not pause.is_paused)
+        if not (paused or manual or startup):
+            return "unavailable"
+        if box is not None and box.operation_depth and not manual:
             return "unavailable"
         toolhead = self.printer.lookup_object("toolhead")
-        state = toolhead.get_status(eventtime)
+        head = toolhead.get_status(eventtime)
         end, now, empty = toolhead.check_busy(eventtime)
-        if not empty or end > now or state["homed_axes"] != "xyz":
+        if not empty or end > now:
             return "unavailable"
         if self.no_extrusion_prompt_active:
-            if self._has_service_clearance(state):
-                return "motion"
+            return ("motion" if paused and self._has_service_clearance(head)
+                    else "unavailable")
+        if not box or not box.drivers_ready or engine is None:
             return "unavailable"
-        if not box or not box.drivers_ready:
+        if manual and not attendance["dispatching"] and attendance["request"]:
             return "unavailable"
-        engine = box.change_engine
-        if engine.running_operation() is not None:
+        if engine.running_operation() is not None and not manual:
             return "unavailable"
-        mode = "motion"
-        if engine.resume_recovery or engine.pending:
-            # An external change awaiting attendance is not an ordinary pause.
-            # Preserve its existing XY-only service capability.
-            prompt = engine.filament_prompt_open
-            if not (not box.drivers and engine.pending
-                    and engine.resume_recovery
-                    and engine.pending.last_step == "attendance"
-                    and engine.pending.target == box.external_slot
-                    and engine.resume_recovery.automatic
-                    and prompt and not prompt["start"]
-                    and prompt["kind"] in ("insert", "change")
-                    and engine.operation
-                    and engine.operation.state == "waiting"):
+        if not paused:
+            sd = self.printer.lookup_object("virtual_sdcard", None)
+            if sd is None or sd.is_active():
                 return "unavailable"
-            mode = "xy"
+            if startup and (engine.pending or engine.resume_recovery):
+                return "unavailable"
+            return ("motion" if self._idle_service_clearance(head)
+                    else "unavailable")
+        # A real pause must retain verified clearance relative to the print.
+        if head["homed_axes"] != "xyz":
+            return "unavailable"
+        if not manual and (engine.resume_recovery or engine.pending):
+            recovery = engine.resume_recovery
+            if not (recovery and recovery.automatic
+                    and isinstance(prompt, dict) and not prompt.get("start")
+                    and prompt.get("kind") in ("insert", "change", "pull")):
+                return "unavailable"
+            pending = engine.pending
+            if pending is not None:
+                if not (pending.last_step == "attendance"
+                        and engine.operation
+                        and engine.operation.state == "waiting"
+                        and (pending.target == box.external_slot
+                             or (prompt["kind"] == "pull"
+                                 and pending.source == box.external_slot))):
+                    return "unavailable"
+            elif not (recovery.target == box.external_slot
+                      and prompt["kind"] == "insert"):
+                # External runout creates its continuation on RESUME, not
+                # when opening the settled prompt.
+                return "unavailable"
         move = self.printer.lookup_object("gcode_move")
         saved = move.saved_states.get("PAUSE_STATE")
         if (not saved or move.last_position[2] - saved["last_position"][2]
                 < MIN_SERVICE_CLEARANCE - POSITION_EPSILON):
             return "unavailable"
-        return mode
+        return "motion"
+
+    def _service_context(self):
+        box = self.printer.lookup_object("box", None)
+        engine = getattr(box, "change_engine", None)
+        move = self.printer.lookup_object("gcode_move", None)
+        saved = move.saved_states.get("PAUSE_STATE") if move else None
+        return (engine, getattr(engine, "filament_prompt_open", None),
+                getattr(engine, "manual_attendance", None), saved,
+                getattr(engine, "pending", None),
+                getattr(engine, "operation", None))
+
+    def dispatch_manual_service(self, script, client):
+        """Guard service RPCs and hand them to a waiting filament owner.
+
+        The owner keeps the G-code mutex. Outside an owned sensor wait,
+        guarded moves serialize normally and retain their admission context.
+        """
+        box = self.printer.lookup_object("box", None)
+        engine = getattr(box, "change_engine", None)
+        attendance = getattr(engine, "manual_attendance", None)
+        number = r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?"
+        temperature = re.fullmatch(r"M104 S" + number, script)
+        motion = (
+            re.fullmatch(r"PRINT_WATCH_SERVICE_MOVE AXIS=[XY] POSITION="
+                         + number + r" SPEED=" + number, script)
+            or re.fullmatch(r"PRINT_WATCH_SERVICE_EXTRUDE LENGTH="
+                            + number + r" SPEED=" + number, script))
+        if not motion and "PRINT_WATCH_SERVICE_" in script.upper():
+            raise self.printer.command_error("Invalid filament service command")
+        if not isinstance(attendance, dict):
+            prompt = getattr(engine, "filament_prompt_open", None)
+            preflight_temperature = (temperature and isinstance(prompt, dict)
+                                     and prompt.get("start")
+                                     and prompt.get("kind") == "insert")
+            if not (motion or preflight_temperature):
+                return False
+            if (client.is_closed()
+                    or self._paused_service(self.reactor.monotonic())
+                    != "motion"):
+                raise self.printer.command_error(
+                    "Filament service is unavailable")
+            context = self._service_context()
+            # A requested movement can wait behind another command. Never
+            # apply it to a replacement print pause or attendance prompt.
+            with self.gcode.get_mutex():
+                if (client.is_closed() or any(a is not b for a, b in zip(
+                        context, self._service_context()))
+                        or self._paused_service(self.reactor.monotonic())
+                        != "motion"):
+                    raise self.printer.command_error(
+                        "Filament service is unavailable")
+                self.gcode.run_script_from_command(script)
+                if preflight_temperature:
+                    target = engine._extruder_target()
+                    engine.startup_service_target_applied = target
+            return True
+        if not (motion or temperature):
+            return False
+        if (not attendance["open"] or attendance["request"] is not None
+                or attendance["dispatching"] or client.is_closed()
+                or box.filament_detected() == attendance["detected"]
+                or self._paused_service(self.reactor.monotonic()) != "motion"):
+            raise self.printer.command_error("Filament service is unavailable")
+        completion = self.reactor.completion()
+        expiry = self.reactor.monotonic() + 2.
+        request = (script, completion, expiry, client)
+        attendance["request"] = request
+        result = completion.wait(expiry)
+        if not completion.test():
+            if (attendance["request"] is request
+                    and not attendance["dispatching"]):
+                attendance["request"] = None
+                raise self.printer.command_error(
+                    "Filament service request expired")
+            # Already executing in the owner: wait for the actual result.
+            result = completion.wait()
+        if result is not None:
+            raise self.printer.command_error(result)
+        return True
 
     def _service_toolhead(self, gcmd, extrusion=False):
         capability = self._paused_service(self.reactor.monotonic())
@@ -302,10 +425,15 @@ class PrintWatch:
         speed = gcmd.get_float("SPEED", above=0., maxval=5.)
         if not length or not math.isfinite(length) or not math.isfinite(speed):
             raise gcmd.error("Invalid service extrusion")
+        extruder = self.printer.lookup_object("extruder", None)
+        if extruder is None or not extruder.get_heater().can_extrude:
+            raise gcmd.error("Heat the nozzle before moving filament")
+        box = self.printer.lookup_object("box", None)
+        if box is not None and box.path_conflict is not None:
+            raise gcmd.error("Filament path is not verified")
         toolhead.manual_move([None, None, None, state["position"][3] + length],
                              speed)
         toolhead.wait_moves()
-        box = self.printer.lookup_object("box", None)
         if box is not None:
             box.change_engine.pause_service_needs_clean = True
 

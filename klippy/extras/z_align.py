@@ -1000,6 +1000,17 @@ class ZAlign:
         return (distance, tuple(s.get_mcu_position()
                                 for s in self._z_steppers()))
 
+    def verified_service_clearance(self, minimum):
+        """Cached clearance evidence; never query hardware from get_status."""
+        record = self._service_drop
+        if record is None or record[0] < minimum:
+            return False
+        if self._state not in ("idle", "prepared"):
+            return False
+        motor = self.printer.lookup_object("motor_control", None)
+        return (motor is not None and motor.is_ready
+                and record == self._service_position(record[0]))
+
     def prepare_xy_clearance(self, distance, reuse=False):
         """Establish a gap for an idle XY home without referencing Z."""
         try:
@@ -1023,7 +1034,7 @@ class ZAlign:
         toolhead.wait_moves()
         switches = self._read_bottom(homing)
         if all(switches):
-            self._service_drop = None
+            self._service_drop = self._service_position(self.zmax)
             return
         if (reuse and not any(switches) and self._state == "idle"
                 and self._service_drop == self._service_position(distance)):
@@ -1058,6 +1069,7 @@ class ZAlign:
                     "Z protection during XY clearance")
             switches = self._read_bottom(homing)
             if all(switches):
+                self._service_drop = self._service_position(self.zmax)
                 return
             if not any(switches):
                 if move.triggered_endstops:
@@ -1077,6 +1089,7 @@ class ZAlign:
         # can move the other side independently.
         self.start_prepare()
         self.wait_prepare_complete()
+        self._service_drop = self._service_position(self.zmax)
 
     def start_prepare(self):
         self._ensure_ready()
