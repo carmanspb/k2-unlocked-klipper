@@ -30,7 +30,8 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.bus = self.printer.objects["serial_485 serial485"]
         self.send = self.bus.cmd_send_data_with_response
         self.bus.try_send_data_with_response.side_effect = (
-            lambda packet, timeout: (True, self.send(packet, timeout=timeout, attempts=1)))
+            lambda packet, timeout: (True, self.send(
+                packet, timeout=timeout, attempts=1)))
         self.send.side_effect = None
         self.send.return_value = build_485_frame(0x11, 0x02, TAP_RECORD)
         self.printer.send_event("serial_485:ready")
@@ -107,16 +108,20 @@ class ExternalRfidReaderTests(unittest.TestCase):
 
     def test_delayed_cache_is_read_with_bounded_retries(self):
         frame = self.send.return_value
-        self.send.side_effect = [None, build_485_frame(0x11, 0x02, b"unknown"), frame]
+        self.send.side_effect = [
+            None, build_485_frame(0x11, 0x02, b"unknown"), frame]
         start = self.reactor.now
         self.notify(start, True)
         self.step()
-        self.assertAlmostEqual(self.reactor.timers[self.reader.timer], start + .15)
+        self.assertAlmostEqual(
+            self.reactor.timers[self.reader.timer], start + .15)
         self.step()
-        self.assertAlmostEqual(self.reactor.timers[self.reader.timer], start + .45)
+        self.assertAlmostEqual(
+            self.reactor.timers[self.reader.timer], start + .45)
         self.drain()
         self.assertEqual(self.send.call_count, 3)
-        self.assertEqual(self.box.profile(self.box.external_slot)["material"], "PLA")
+        self.assertEqual(
+            self.box.profile(self.box.external_slot)["material"], "PLA")
 
     def test_no_response_respects_wall_budget_and_single_attempt(self):
         def timeout(_packet, timeout, attempts):
@@ -131,18 +136,21 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.assertIsNone(self.reader.pending)
 
     def test_busy_bus_waits_without_enqueuing(self):
-        self.bus.try_send_data_with_response.side_effect = lambda *args: (False, None)
+        self.bus.try_send_data_with_response.side_effect = (
+            lambda *args: (False, None))
         self.notify(self.reactor.now, True)
         self.step()
         self.send.assert_not_called()
         self.bus.try_send_data_with_response.side_effect = (
-            lambda packet, timeout: (True, self.send(packet, timeout=timeout, attempts=1)))
+            lambda packet, timeout: (True, self.send(
+                packet, timeout=timeout, attempts=1)))
         self.drain()
         self.send.assert_called_once()
 
     def test_printing_never_reads_even_when_external_is_unassigned(self):
         self.box.drivers[1] = mock.Mock()
-        self.printer.objects['print_stats'] = SimpleNamespace(state='printing', print_start_time=1.)
+        self.printer.objects['print_stats'] = SimpleNamespace(
+            state='printing', print_start_time=1.)
         self.tap()
         self.send.assert_not_called()
         self.assertFalse(self.box.profile(self.box.external_slot)['material'])
@@ -150,11 +158,13 @@ class ExternalRfidReaderTests(unittest.TestCase):
     def test_settled_pause_scans_assigned_external_without_remapping(self):
         for count in (0, 1, 4):
             with self.subTest(count=count):
-                self.box.drivers = {address: mock.Mock() for address in range(1, count + 1)}
+                self.box.drivers = {address: mock.Mock()
+                    for address in range(1, count + 1)}
                 self.reader.last_record = None
                 stats = SimpleNamespace(state='paused', print_start_time=1.)
                 self.printer.objects['print_stats'] = stats
-                self.printer.objects['print_watch'] = watch = mock.Mock(no_extrusion_prompt_active=False)
+                self.printer.objects['print_watch'] = watch = mock.Mock(
+                    no_extrusion_prompt_active=False)
                 watch._paused_service.return_value = 'motion'
                 slot = self.box.external_slot
                 engine = self.box.change_engine
@@ -195,21 +205,25 @@ class ExternalRfidReaderTests(unittest.TestCase):
         frame = self.send.return_value
         def edit(*args, **kwargs):
             self.box.save_manual_profile(self.box.external_slot, dict(
-                self.box.profile(self.box.external_slot), material='PETG', color='#abcdef'))
+                self.box.profile(self.box.external_slot),
+                material='PETG', color='#abcdef'))
             return frame
         self.send.side_effect = edit
         self.tap()
-        self.assertEqual(self.box.profile(self.box.external_slot)['material'], 'PETG')
+        self.assertEqual(
+            self.box.profile(self.box.external_slot)['material'], 'PETG')
         self.send.assert_called_once()
 
     def test_duplicate_cache_cannot_replace_later_manual_edit(self):
         self.tap()
         self.box.save_manual_profile(self.box.external_slot, dict(
-            self.box.profile(self.box.external_slot), material='PETG', color='#abcdef'))
+            self.box.profile(self.box.external_slot),
+            material='PETG', color='#abcdef'))
         with mock.patch.object(self.box.store, 'save') as save:
             self.tap()
             save.assert_not_called()
-        self.assertEqual(self.box.profile(self.box.external_slot)['material'], 'PETG')
+        self.assertEqual(
+            self.box.profile(self.box.external_slot)['material'], 'PETG')
 
     def test_new_different_tag_applies_immediately(self):
         self.tap()
@@ -218,7 +232,8 @@ class ExternalRfidReaderTests(unittest.TestCase):
             0x11, 0x02, TAP_RECORD.replace(b'#112233', b'#445566'))
         self.tap()
         self.send.assert_called_once()
-        self.assertEqual(self.box.profile(self.box.external_slot)['color'], '#445566')
+        self.assertEqual(
+            self.box.profile(self.box.external_slot)['color'], '#445566')
 
     def test_manual_read_can_intentionally_reapply_identical_tag(self):
         self.tap()
@@ -274,7 +289,8 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.send.side_effect = next_edge
         self.tap()
         self.assertEqual(self.send.call_count, 2)
-        self.assertEqual(self.box.profile(self.box.external_slot)['material'], 'PLA')
+        self.assertEqual(
+            self.box.profile(self.box.external_slot)['material'], 'PLA')
 
     def test_inflight_response_is_discarded_after_reconnect(self):
         original = self.box.profile(self.box.external_slot)
@@ -291,7 +307,8 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.send.assert_called_once()
         self.assertEqual(self.box.profile(self.box.external_slot), original)
         self.drain()
-        self.assertEqual(self.box.profile(self.box.external_slot)["material"], "PLA")
+        self.assertEqual(
+            self.box.profile(self.box.external_slot)["material"], "PLA")
 
     def test_boot_assertion_rearms_on_ready_but_release_does_not(self):
         self.printer.send_event("serial_485:disconnect", "test")
@@ -307,9 +324,11 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.send.assert_called_once()
 
     def test_paused_async_spoolman_result_retains_active_consumption(self):
-        stats = SimpleNamespace(state='paused', print_start_time=1., last_pause_time=2.)
+        stats = SimpleNamespace(
+            state='paused', print_start_time=1., last_pause_time=2.)
         self.printer.objects['print_stats'] = stats
-        watch = self.printer.objects['print_watch'] = mock.Mock(no_extrusion_prompt_active=False)
+        watch = self.printer.objects['print_watch'] = mock.Mock(
+            no_extrusion_prompt_active=False)
         watch._paused_service.return_value = 'motion'
         self.printer.objects['pause_resume'].is_paused = True
         engine = self.box.change_engine
@@ -323,10 +342,12 @@ class ExternalRfidReaderTests(unittest.TestCase):
         callbacks = self.reactor.callbacks
         outcomes = []
         def begin():
-            with mock.patch('extras.box.threading.Thread') as thread, mock.patch(
+            with mock.patch('extras.box.threading.Thread') as thread, \
+                    mock.patch(
                     'extras.box._fetch_spoolman_spool', return_value=spool):
                 self.box._request_spoolman_profile(slot, 42, 'X' * 40,
-                    {'reserve': '42', 'mat_id': 'TEST01'}, on_resolved=outcomes.append)
+                    {'reserve': '42', 'mat_id': 'TEST01'},
+                    on_resolved=outcomes.append)
                 thread.call_args.kwargs['target']()
             return callbacks.pop()
         callback = begin()
@@ -363,10 +384,12 @@ class ExternalRfidReaderTests(unittest.TestCase):
         for mapping in ('test.gcode', None):
             with self.subTest(mapping=mapping):
                 engine.mapping_filename = mapping
-                with mock.patch('extras.box.threading.Thread') as thread, mock.patch(
+                with mock.patch('extras.box.threading.Thread') as thread, \
+                        mock.patch(
                         'extras.box._fetch_spoolman_spool', return_value=spool):
                     self.box._request_spoolman_profile(
-                        slot, 42, 'X' * 40, {'reserve': '42', 'mat_id': 'TEST01'},
+                        slot, 42, 'X' * 40,
+                        {'reserve': '42', 'mat_id': 'TEST01'},
                         on_resolved=outcomes.append)
                     thread.call_args.kwargs['target']()
                 with mock.patch.object(self.box, '_warn') as warn:

@@ -64,7 +64,8 @@ class ExternalRfidReader:
         for event in ("serial_485:disconnect", "klippy:disconnect",
                       "klippy:shutdown"):
             self.printer.register_event_handler(event, self._disconnect)
-        for event in ("virtual_sdcard:before_start", "virtual_sdcard:reset_file",
+        for event in ("virtual_sdcard:before_start",
+                      "virtual_sdcard:reset_file",
                       "pause_resume:resumed", "pause_resume:cancel_requested"):
             self.printer.register_event_handler(event, self._cancel_scan)
         buttons = self.printer.load_object(config, "buttons")
@@ -176,7 +177,8 @@ class ExternalRfidReader:
             self.pending = None
             return self.reactor.NEVER
         if now >= deadline:
-            logging.info("Side RFID scan ended before another query: time limit")
+            logging.info(
+                "Side RFID scan ended before another query: time limit")
             self.pending = None
             return self.reactor.NEVER
         # Admission is atomic inside the existing bus queue, including open
@@ -203,7 +205,8 @@ class ExternalRfidReader:
             return self.reactor.NEVER
         if (self.pending is request and now < deadline
                 and record is not None
-                and (cache_cleared or record["record_ascii"] != self.last_record)):
+                and (cache_cleared
+                     or record["record_ascii"] != self.last_record)):
             self._publish(record, context)
             self.pending = None
             return self.reactor.NEVER

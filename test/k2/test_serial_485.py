@@ -691,8 +691,9 @@ class RequestTests(unittest.TestCase):
 
     def test_idle_background_request_never_queues_during_session(self):
         with self.bus.request_session() as session:
-            self.assertEqual(self.bus.try_send_data_with_response(self.body, .5),
-                             (False, None))
+            self.assertEqual(
+                self.bus.try_send_data_with_response(self.body, .5),
+                (False, None))
             self.assertEqual(self.device.writes, [])
             self.assertIsNotNone(session.cmd_send_data_with_response(self.body))
         admitted, response = self.bus.try_send_data_with_response(self.body, .5)
@@ -705,8 +706,9 @@ class RequestTests(unittest.TestCase):
         active = self.submit()
         self.assertTrue(self.device.written.wait(1.))
         ordinary = self.submit()
-        self.assertEqual(self.bus.try_send_data_with_response(self.body, .5),
-                         (False, None))
+        self.assertEqual(
+            self.bus.try_send_data_with_response(self.body, .5),
+            (False, None))
         with self.bus._request_cond:
             self.assertEqual(list(self.bus._request_queue), [ordinary])
         self.device.on_write = self.device.reply

@@ -3774,7 +3774,8 @@ class Box:
         """Eligible scan context; changes invalidate an in-flight cache read."""
         engine = self.change_engine
         stats = self.printer.lookup_object("print_stats", None)
-        if (self.printer.is_shutdown() or self.pause_resume.cancel_request_pending
+        if (self.printer.is_shutdown()
+                or self.pause_resume.cancel_request_pending
                 or self.operation_depth or self.api.active is not None
                 or engine.running_operation() or engine.pending
                 or engine.resume_recovery):
@@ -3797,7 +3798,8 @@ class Box:
                 return None
             phase = "idle"
         return (phase, getattr(stats, "print_start_time", None),
-                getattr(stats, "last_pause_time", None), self.spoolman_generation,
+                getattr(stats, "last_pause_time", None),
+                self.spoolman_generation,
                 self.spoolman_tokens.get(EXTERNAL_PROFILE_KEY, 0))
 
     def _external_rfid_record(self, event):
@@ -3817,7 +3819,8 @@ class Box:
         generation = self.spoolman_generation
         external_context = None
         if slot_key == EXTERNAL_PROFILE_KEY:
-            external_context = self.external_rfid_context(self.reactor.monotonic())
+            external_context = self.external_rfid_context(
+                self.reactor.monotonic())
         self._info(
             self.gcode,
             "%s: RFID spool ID %d, fetching from Spoolman"
@@ -3892,12 +3895,14 @@ class Box:
                     # Spoolman links are unique: set_profile would otherwise
                     # unlink this ID from a CFS slot assigned to the print.
                     locked = self._print_locked_slots()
-                    candidates = self.physical_slots if locked is None else locked
+                    candidates = (self.physical_slots if locked is None
+                                  else locked)
                     if any(self.is_physical_slot(other)
                            and self.profile(other)["spoolman_id"] == spool_id
                            for other in candidates):
                         self._warn(
-                            "Side RFID: Spoolman ID %d is assigned to the current print"
+                            "Side RFID: Spoolman ID %d is assigned to "
+                            "the current print"
                             % spool_id)
                         return "locked"
                 vendor = filament.get("vendor")
