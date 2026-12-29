@@ -178,6 +178,18 @@ class ExternalRfidReaderTests(unittest.TestCase):
                 self.tap()
                 self.send.assert_not_called()
                 self.box.operation_depth = 0
+                watch.no_extrusion_prompt_active = True
+                self.tap()
+                self.send.assert_not_called()
+                watch.no_extrusion_prompt_active = False
+                engine.pending = mock.Mock()
+                self.tap()
+                self.send.assert_not_called()
+                engine.pending = None
+                engine.resume_recovery = mock.Mock()
+                self.tap()
+                self.send.assert_not_called()
+                engine.resume_recovery = None
 
     def test_manual_edit_during_read_prevents_stale_publication(self):
         frame = self.send.return_value
@@ -328,6 +340,62 @@ class ExternalRfidReaderTests(unittest.TestCase):
         stats.last_pause_time = 3.  # A resume/re-pause superseded the scan.
         callback(self.reactor.now)
         self.assertEqual(outcomes[-1], 'stale')
+
+    def test_paused_side_scan_cannot_unlink_print_assigned_spoolman(self):
+        self.box.drivers[1] = mock.Mock()
+        self.printer.objects['print_stats'] = SimpleNamespace(
+            state='paused', print_start_time=1., last_pause_time=2.)
+        watch = self.printer.objects['print_watch'] = mock.Mock(
+            no_extrusion_prompt_active=False)
+        watch._paused_service.return_value = 'motion'
+        self.printer.objects['pause_resume'].is_paused = True
+        engine = self.box.change_engine
+        engine.mapping_filename = 'test.gcode'
+        engine.tool_map = {0: 0}
+        engine.active_tool, engine.active_slot = 0, 0
+        self.box.set_profile(0, dict(material='PLA', color='#112233',
+                                     spoolman_id=42))
+        slot = self.box.external_slot
+        self.box.set_profile(slot, dict(material='PETG', color='#445566'))
+        expected = self.box.profile(slot)
+        spool = dict(id=42, filament=dict(material='PLA', color_hex='112233'))
+        outcomes = []
+        for mapping in ('test.gcode', None):
+            with self.subTest(mapping=mapping):
+                engine.mapping_filename = mapping
+                with mock.patch('extras.box.threading.Thread') as thread, mock.patch(
+                        'extras.box._fetch_spoolman_spool', return_value=spool):
+                    self.box._request_spoolman_profile(
+                        slot, 42, 'X' * 40, {'reserve': '42', 'mat_id': 'TEST01'},
+                        on_resolved=outcomes.append)
+                    thread.call_args.kwargs['target']()
+                with mock.patch.object(self.box, '_warn') as warn:
+                    self.reactor.callbacks.pop()(self.reactor.now)
+                    warn.assert_called_once()
+                self.assertEqual(outcomes[-1], 'locked')
+                self.assertEqual(self.box.profile(0)['spoolman_id'], 42)
+                self.assertEqual(self.box.profile(slot), expected)
+                self.assertEqual(engine.tool_map, {0: 0})
+                self.assertEqual(engine.active_slot, 0)
+
+    def test_failed_profile_save_does_not_escape_timer_or_deduplicate(self):
+        slot = self.box.external_slot
+        previous = self.box.profile(slot)
+        with mock.patch.object(self.box.store, 'save',
+                               side_effect=OSError("storage full")):
+            with self.assertLogs(level="WARNING"):
+                self.tap()
+            self.assertEqual(self.box.profile(slot), previous)
+            self.assertIsNone(self.reader.pending)
+            self.assertIsNone(self.reader.last_record)
+            self.send.assert_called_once()
+            gcmd = mock.Mock()
+            with self.assertLogs(level="WARNING"):
+                self.reader.cmd_RFID_READER_READ(gcmd)
+            gcmd.respond_info.assert_called_once_with(
+                "Side RFID reader: profile update failed (see klippy.log)")
+        self.tap()
+        self.assertEqual(self.box.profile(slot)['material'], 'PLA')
 
     def test_print_start_cancels_pending_and_inflight(self):
         frame = self.send.return_value

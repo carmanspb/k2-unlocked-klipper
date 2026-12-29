@@ -3887,6 +3887,19 @@ class Box:
                         ),
                     )
                     return "applied" if applied is not None else "unmapped"
+                if (slot_key == EXTERNAL_PROFILE_KEY
+                        and self.change_engine._is_print_active()):
+                    # Spoolman links are unique: set_profile would otherwise
+                    # unlink this ID from a CFS slot assigned to the print.
+                    locked = self._print_locked_slots()
+                    candidates = self.physical_slots if locked is None else locked
+                    if any(self.is_physical_slot(other)
+                           and self.profile(other)["spoolman_id"] == spool_id
+                           for other in candidates):
+                        self._warn(
+                            "Side RFID: Spoolman ID %d is assigned to the current print"
+                            % spool_id)
+                        return "locked"
                 vendor = filament.get("vendor")
                 vendor = vendor if isinstance(vendor, dict) else {}
                 reserve = self._clean_rfid(fields.get("reserve")).upper()

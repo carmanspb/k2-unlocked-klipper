@@ -155,10 +155,16 @@ class ExternalRfidReader:
 
     def _publish(self, record, context):
         if context != self._context():
-            return False
-        self.printer.send_event("external_rfid_reader:record", record)
+            return "printer state changed"
+        try:
+            self.printer.send_event("external_rfid_reader:record", record)
+        except (OSError, RuntimeError, ValueError) as error:
+            # Persistence and profile errors are not reactor-fatal. Leave the
+            # record eligible for a later explicit scan, not an automatic retry.
+            logging.warning("Side RFID profile update failed: %s", error)
+            return "profile update failed (see klippy.log)"
         self.last_record = record["record_ascii"]
-        return True
+        return "tag record received"
 
     def _poll(self, _eventtime):
         if self.pending is None or self.serial is None:
@@ -197,8 +203,8 @@ class ExternalRfidReader:
             return self.reactor.NEVER
         if (self.pending is request and now < deadline
                 and record is not None
-                and (cache_cleared or record["record_ascii"] != self.last_record)
-                and self._publish(record, context)):
+                and (cache_cleared or record["record_ascii"] != self.last_record)):
+            self._publish(record, context)
             self.pending = None
             return self.reactor.NEVER
         # A repeated cache record can precede the new tag. Retry without
@@ -238,7 +244,7 @@ class ExternalRfidReader:
                 elif record is not None and self.pending is None:
                     # Explicit diagnostic read may intentionally apply the
                     # same tag again (unlike automatic duplicate cache reads).
-                    self._publish(record, context)
+                    message = self._publish(record, context)
             finally:
                 self.reading = False
                 if self.pending is not None:
