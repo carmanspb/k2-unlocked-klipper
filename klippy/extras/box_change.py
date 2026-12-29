@@ -1817,6 +1817,10 @@ class BoxChangeEngine:
                 )
 
         if not self._target_ready(target, live) or external_capture:
+            resume_attendance = (within_resume and request.print_context
+                                 and request.last_step == "attendance"
+                                 and target == self.box.external_slot
+                                 and live.filament_detected is True)
             request.last_step = "load"
             if self.box.is_physical_slot(target):
                 self._op_step("load")
@@ -1844,7 +1848,8 @@ class BoxChangeEngine:
                         prompt_kind="insert",
                     )
                 prepared_temperature = self._load_external(
-                    gcmd, source, fault_generation, request
+                    gcmd, source, fault_generation, request,
+                    resume_attendance=resume_attendance,
                 )
             live = self.box.read_live_state()
             self._check_abort(fault_generation)
@@ -2252,11 +2257,14 @@ class BoxChangeEngine:
                 self.box.clear_hotend_feed_pending(source)
                 self._clear_active_spool(source)
 
-    def _load_external(self, gcmd, source, fault_generation, request):
+    def _load_external(self, gcmd, source, fault_generation, request,
+                       resume_attendance=False):
         temperature = self._purge_temperature(source, self.box.external_slot)
-        early_park = (request.manual_load and not request.print_context
-                      and not request.runout_recovery
-                      and self._idle_external_service())
+        # The user has confirmed insertion. Return to the chute while the
+        # nozzle heats, then verify the sensor again before automatic feed.
+        early_park = bool(resume_attendance) or (
+            request.manual_load and not request.print_context
+            and not request.runout_recovery and self._idle_external_service())
         self._start_heat_home_and_wait(
             gcmd, temperature, fault_generation, request,
             park_at_chute=early_park,
