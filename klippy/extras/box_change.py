@@ -364,6 +364,9 @@ class BoxChangeEngine:
         self.pause_service_needs_clean = False
         self.resume_recovery = None
         self.filament_prompt_open = None
+        self.startup_service_temperature = None
+        self.startup_service_target_applied = None
+        self.manual_attendance = None
         self.resume_prepared = False
         self.pause_thermal = None
         self.reset_print_mapping()
@@ -1368,9 +1371,26 @@ class BoxChangeEngine:
     def _close_filament_prompt(self):
         if self.filament_prompt_open:
             self.filament_prompt_open = None
+            self.startup_service_temperature = None
+            self.startup_service_target_applied = None
             self.gcode.respond_raw("// action:prompt_end")
 
     def reset_print_recovery(self, *args):
+        # Abandoning a preflight selection is not CANCEL_PRINT (the file
+        # never started). Undo its manual heat adjustment, but do not move
+        # the unstarted printer or resurrect a heater after an error.
+        prompt = self.filament_prompt_open
+        if isinstance(prompt, dict) and prompt.get("start"):
+            target = getattr(self, "startup_service_temperature", None)
+            applied = getattr(self, "startup_service_target_applied", None)
+            if (type(target) in (int, float) and math.isfinite(target)
+                    and target >= 0 and applied is not None
+                    and applied != target):
+                stats = self.printer.lookup_object("print_stats", None)
+                if (stats is not None and stats.state == "standby"
+                        and not self.printer.is_shutdown()
+                        and self._extruder_target() == applied):
+                    self.gcode.run_script_from_command("M104 S%g" % target)
         self.reset_print_mapping()
         self.operation = None
         self.pending = None
@@ -2246,13 +2266,18 @@ class BoxChangeEngine:
             self._move_to_wastebin(request)
         self.box.enable_filament_sensor()
         self._op_step("insert")
-        self._wait_for_sensor(
+        temperature_changed = self._wait_for_sensor(
             gcmd,
             True,
             timeout=EXTERNAL_WAIT,
             fault_generation=fault_generation,
         )
         self._check_abort(fault_generation)
+        # The operator may have changed the nozzle target during attendance.
+        # Restore the planned feed temperature before automatic extrusion.
+        if temperature_changed is True:
+            self._start_heat(temperature)
+            self._wait_for_heat(gcmd, temperature, fault_generation)
         self._op_step("load", total_mm=EXTERNAL_FEED_MM)
         self._op_moving(
             0.0, EXTERNAL_FEED_MM, self.box.external_feed_velocity / 60.0
@@ -3085,6 +3110,9 @@ class BoxChangeEngine:
     def _open_prompt(self, kind, tool, start=False):
         title, detail = FILAMENT_PROMPTS[kind]
         profile = getattr(self, "print_tools", {}).get(tool, {})
+        if start:
+            self.startup_service_temperature = self._extruder_target()
+            self.startup_service_target_applied = None
         self.filament_prompt_open = dict(
             kind=kind, start=start, title=title, detail=detail,
             material=profile.get("material"), color=profile.get("color"))
@@ -3145,6 +3173,36 @@ class BoxChangeEngine:
         self.gcode.run_script_from_command("M104 S0")
         raise gcmd.error("%s. Nozzle heater off." % message.rstrip("."))
 
+    def _run_attendance_request(self, attendance, fault_generation, detected):
+        script, completion, expiry, client = attendance["request"]
+        attendance["dispatching"] = True
+        error = None
+        try:
+            self._check_abort(fault_generation)
+            now = self.printer.get_reactor().monotonic()
+            if client.is_closed() or now >= expiry:
+                raise self.printer.command_error(
+                    "Filament service request expired")
+            watch = self.printer.lookup_object("print_watch")
+            if watch._paused_service(now) != "motion":
+                raise self.printer.command_error(
+                    "Filament service is unavailable")
+            self.gcode.run_script_from_command(script)
+            if script.startswith("M104 S"):
+                attendance["temperature_changed"] = True
+            self._check_abort(fault_generation)
+            if (not detected
+                    and script.startswith("PRINT_WATCH_SERVICE_EXTRUDE ")
+                    and self.box.filament_detected() is not False):
+                # Restore the existing pull-wait state after manual E motion.
+                self._release_extruder()
+        except Exception as exc:
+            error = str(exc)
+        finally:
+            attendance["dispatching"] = False
+            attendance["request"] = None
+            completion.complete(error)
+
     def _wait_for_sensor(
         self, gcmd, detected, timeout, fault_generation, action=None
     ):
@@ -3157,16 +3215,67 @@ class BoxChangeEngine:
                 else "Pull external filament out"
             )
         self._info(gcmd, action)
-        while self.box.filament_detected() != detected:
+        if self.box.filament_detected() == detected:
             self._check_abort(fault_generation)
-            now = reactor.monotonic()
-            if deadline is not None and now >= deadline:
-                raise RuntimeError("External filament insertion timed out")
-            wake = now + SENSOR_POLL
-            reactor.pause(
-                min(wake, deadline) if deadline is not None else wake
-            )
-        self._check_abort(fault_generation)
+            return False
+        # The command still owns the machine and G-code mutex. Offer only
+        # explicit attended service via its own loop; never unlock arbitrary
+        # commands or race an automatic transition with a queued service move.
+        toolhead = self.printer.lookup_object("toolhead")
+        toolhead.wait_moves()
+        origin = tuple(toolhead.get_position()[:3])
+        attendance = {"open": True, "request": None, "dispatching": False,
+                      "detected": detected, "temperature_changed": False}
+        self.manual_attendance = attendance
+        try:
+            while True:
+                self._check_abort(fault_generation)
+                if attendance["request"] is not None:
+                    self._run_attendance_request(
+                        attendance, fault_generation, detected)
+                    continue
+                if self.box.filament_detected() == detected:
+                    break
+                now = reactor.monotonic()
+                if deadline is not None and now >= deadline:
+                    raise RuntimeError("External filament insertion timed out")
+                wake = now + SENSOR_POLL
+                reactor.pause(
+                    min(wake, deadline) if deadline is not None else wake
+                )
+            # Close admission before returning to the captured service pose.
+            # It is a machine coordinate, not a stale saved G-code position.
+            watch = self.printer.lookup_object("print_watch", None)
+            current = tuple(toolhead.get_position()[:3])
+            if current != origin:
+                if (current[2] != origin[2] or watch is None
+                        or watch._paused_service(reactor.monotonic())
+                        != "motion"):
+                    raise self.printer.command_error(
+                        "Cannot restore the filament service position")
+            attendance["open"] = False
+            self._check_abort(fault_generation)
+            if current != origin:
+                zone = self.printer.lookup_object("extended_zone_transform")
+                speed = min(50., self.box.travel_velocity / 60.)
+                zone.manual_move(list(origin[:2]), speed)
+                toolhead.wait_moves()
+                self._check_abort(fault_generation)
+                if any(abs(a - b) > .01 for a, b in zip(
+                        toolhead.get_position()[:3], origin)):
+                    raise self.printer.command_error(
+                        "Filament service position was not restored")
+            if self.box.filament_detected() != detected:
+                raise self.printer.command_error(
+                    "Filament sensor changed during service return; "
+                    "retry the operation")
+            return attendance["temperature_changed"]
+        finally:
+            attendance["open"] = False
+            if attendance["request"] is not None:
+                attendance["request"][1].complete("Filament attendance ended")
+                attendance["request"] = None
+            self.manual_attendance = None
 
     def _relative_extrude(self, name, distance, speed):
         self.gcode.run_script_from_command("SAVE_GCODE_STATE NAME=%s" % name)

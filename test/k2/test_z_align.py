@@ -100,6 +100,23 @@ class ZAlignTests(unittest.TestCase):
             a.start_prepare.assert_not_called()
             self.assertEqual(a._state, 'idle')
 
+    def test_cached_clearance_requires_verified_unchanged_counters(self):
+        for switches in ((1,), (1, 1)):
+            a = self.setup_clearance([switches, switches])
+            a.printer.objects["motor_control"].is_ready = True
+            for stepper in a._z_steppers():
+                stepper.get_mcu_position.return_value = 0
+            a.prepare_xy_clearance(10.)
+            a._bottom_guard.read.reset_mock()
+            a._z_protection_active.reset_mock()
+            self.assertTrue(a.verified_service_clearance(10.))
+            a._bottom_guard.read.assert_not_called()
+            a._z_protection_active.assert_not_called()
+            a._z_steppers()[0].get_mcu_position.return_value = 9876
+            self.assertFalse(a.verified_service_clearance(10.))
+            a._handle_motor_off()
+            self.assertFalse(a.verified_service_clearance(10.))
+
     def test_split_switches_require_alignment_before_xy(self):
         for state in ((0, 1), (1, 0)):
             a = self.setup_clearance([state, state])
