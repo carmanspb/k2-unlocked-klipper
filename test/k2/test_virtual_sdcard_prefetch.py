@@ -132,7 +132,8 @@ class BedInspectionRetryTest(unittest.TestCase):
                 sd.work_timer = None
                 sd._reset_file = mock.Mock()
                 sd._cancel_requested = mock.Mock(return_value=True)
-                result = CommandError("preflight interrupted") if failure else [True]
+                result = (CommandError("preflight interrupted")
+                          if failure else [True])
                 sd.printer.send_event.side_effect = [[], result]
                 sd.do_resume()
                 sd._reset_file.assert_called_once_with()
