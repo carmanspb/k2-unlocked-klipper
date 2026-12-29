@@ -54,6 +54,7 @@ class ExternalRfidReader:
         self.boot_notify = False
         self.pending = None
         self.last_record = None
+        self.resolving = None
         notify_pin = config.get("notify_pin", READER_NOTIFY_PIN)
         if not config.getboolean("enabled", True):
             return
@@ -157,14 +158,30 @@ class ExternalRfidReader:
     def _publish(self, record, context):
         if context != self._context():
             return "printer state changed"
+        raw = record["record_ascii"]
+        if self.resolving is not None and self.resolving[0] == raw:
+            return "profile resolution pending"
+        request = (raw, object())
+        self.resolving = request
+
+        def resolved(outcome):
+            if self.resolving is not request or outcome == "pending":
+                return
+            self.resolving = None
+            # Intentional rejection (manual edit/state change/conflicting link)
+            # consumes the observed cache record without applying it. A later
+            # edge is not proof of freshness. Genuine persistence failures
+            # may be retried by a subsequent presentation.
+            if outcome != "failed":
+                self.last_record = raw
+
         try:
-            self.printer.send_event("external_rfid_reader:record", record)
+            self.printer.send_event(
+                "external_rfid_reader:record", record, resolved)
         except (OSError, RuntimeError, ValueError) as error:
-            # Persistence and profile errors are not reactor-fatal. Leave the
-            # record eligible for a later explicit scan, not an automatic retry.
+            resolved("failed")
             logging.warning("Side RFID profile update failed: %s", error)
             return "profile update failed (see klippy.log)"
-        self.last_record = record["record_ascii"]
         return "tag record received"
 
     def _poll(self, _eventtime):
@@ -205,6 +222,8 @@ class ExternalRfidReader:
             return self.reactor.NEVER
         if (self.pending is request and now < deadline
                 and record is not None
+                and (self.resolving is None
+                     or self.resolving[0] != record["record_ascii"])
                 and (cache_cleared
                      or record["record_ascii"] != self.last_record)):
             self._publish(record, context)

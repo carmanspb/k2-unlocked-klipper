@@ -3802,12 +3802,16 @@ class Box:
                 self.spoolman_generation,
                 self.spoolman_tokens.get(EXTERNAL_PROFILE_KEY, 0))
 
-    def _external_rfid_record(self, event):
+    def _external_rfid_record(self, event, on_resolved):
         if self.external_rfid_context(self.reactor.monotonic()) is None:
+            on_resolved("stale")
             return
-        self._apply_rfid_record(
-            EXTERNAL_PROFILE_KEY, event["record_ascii"], event["fields"]
+        accepted = self._apply_rfid_record(
+            EXTERNAL_PROFILE_KEY, event["record_ascii"], event["fields"],
+            on_resolved
         )
+        if not accepted:
+            on_resolved("invalid")
 
     def _request_spoolman_profile(
         self, slot, requested_id, record, fields, on_resolved=None

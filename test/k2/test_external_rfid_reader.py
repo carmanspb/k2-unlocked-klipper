@@ -323,6 +323,68 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.drain()
         self.send.assert_called_once()
 
+    def test_async_spoolman_save_failure_allows_later_scan(self):
+        record = TAP_RECORD[:-6] + b"000042"
+        self.send.return_value = build_485_frame(0x11, 0x02, record)
+        spool = dict(id=42, filament=dict(material='PETG', color_hex='ABCDEF'))
+        slot = self.box.external_slot
+        with mock.patch('extras.box.threading.Thread') as thread, mock.patch(
+                'extras.box._fetch_spoolman_spool', return_value=spool):
+            self.tap()
+            self.assertIsNone(self.reader.last_record)
+            self.assertIsNotNone(self.reader.resolving)
+            self.tap()  # duplicate cache while lookup still pending
+            thread.assert_called_once()
+            thread.call_args.kwargs['target']()
+            with mock.patch.object(self.box.store, 'save',
+                                   side_effect=OSError("storage full")):
+                with self.assertLogs(level="WARNING"):
+                    self.reactor.callbacks.pop()(self.reactor.now)
+            self.assertIsNone(self.reader.resolving)
+            self.assertIsNone(self.reader.last_record)
+            self.assertIsNone(self.box.profile(slot)['spoolman_id'])
+            self.tap()
+            self.assertEqual(thread.call_count, 2)
+            thread.call_args.kwargs['target']()
+            self.reactor.callbacks.pop()(self.reactor.now)
+            self.assertEqual(self.box.profile(slot)['spoolman_id'], 42)
+            self.assertIsNone(self.reader.resolving)
+            self.tap()
+            self.assertEqual(thread.call_count, 2)
+
+    def test_async_spoolman_superseded_record_not_reapplied(self):
+        record = TAP_RECORD[:-6] + b"000042"
+        self.send.return_value = build_485_frame(0x11, 0x02, record)
+        spool = dict(id=42, filament=dict(material='PETG', color_hex='ABCDEF'))
+        slot = self.box.external_slot
+        for transition in ('manual edit', 'print started'):
+            with self.subTest(transition=transition):
+                self.reader.last_record = None
+                with mock.patch('extras.box.threading.Thread') as thread, \
+                        mock.patch('extras.box._fetch_spoolman_spool',
+                                   return_value=spool):
+                    self.tap()
+                    thread.call_args.kwargs['target']()
+                    if transition == 'manual edit':
+                        self.box.save_manual_profile(slot, dict(
+                            self.box.profile(slot), material='PLA',
+                            color='#112233'))
+                    else:
+                        self.printer.objects['print_stats'] = SimpleNamespace(
+                            state='printing', print_start_time=1.)
+                        self.box.drivers_ready = True
+                        self.box._startup_pending = False
+                        self.printer.send_event('virtual_sdcard:before_start')
+                    previous = self.box.profile(slot)
+                    self.reactor.callbacks.pop()(self.reactor.now)
+                    self.assertIsNone(self.reader.resolving)
+                    self.assertEqual(self.reader.last_record, record.decode())
+                    if transition == 'print started':
+                        self.printer.objects['print_stats'].state = 'complete'
+                    self.tap()
+                    self.assertEqual(self.box.profile(slot), previous)
+                    thread.assert_called_once()
+
     def test_paused_async_spoolman_result_retains_active_consumption(self):
         stats = SimpleNamespace(
             state='paused', print_start_time=1., last_pause_time=2.)
