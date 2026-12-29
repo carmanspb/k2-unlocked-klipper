@@ -436,6 +436,162 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertFalse(self.box.drivers_ready)
         self.assertEqual(self.controller.tracking_requests, [False])
 
+    def setup_overtravel(self):
+        controller = self.controller
+        controller.path_present = True
+        controller.state_status = protocol.STATUS_OVERTRAVEL
+        self.box.rfid_presence[1] = 1
+        self.box._begin_startup()
+        del self.box.read_live_state
+        original = controller.cmd_send_data_with_response
+
+        def exchange(request, timeout):
+            address, command, payload = request[0], request[3], request[4:]
+            if command == protocol.CMD_BOX_STATE and controller.state_status:
+                return build_485_frame(
+                    address, command, bytes((32, 55, 0, 4, 1, 1)),
+                    header_byte=controller.state_status)
+            if command == protocol.CMD_BUFFER:
+                return build_485_frame(address, command, b"\x00")
+            if command == protocol.CMD_TRACKING and payload[0] == 0:
+                controller.state_status = 0
+            return original(request, timeout)
+
+        controller.cmd_send_data_with_response = exchange
+        self.box.read_live_state(include_topology=False)
+        self.assertFalse(self.box.get_status(0.)["cfs_ready"])
+
+    def test_overtravel_admits_only_unload_and_verifies_hardware(self):
+        self.setup_overtravel()
+        self.assertTrue(self.box.get_status(0.)["partial_unload_available"])
+        self.assertEqual(self.box.api.require_manual_operation(unload=True), 0)
+        with self.assertRaisesRegex(box.APIError, "OVERTRAVEL"):
+            self.box.api.require_manual_operation()
+        with self.assertRaisesRegex(box.APIError, "OVERTRAVEL"):
+            self.box.api.require_manual_operation(unload=True, slot=1)
+        self.printer.gcode.run_script_from_command.reset_mock()
+        self.run_registered("BOX_UNLOAD")
+        self.assertEqual(self.controller.unload_requests, [1])
+        self.assertEqual(self.controller.tracking_requests, [False])
+        self.assertEqual(self.controller.stages, [])
+        self.assertEqual(self.box.snapshot.loaded_slot, -1)
+        self.assertFalse(self.box.snapshot.filament_detected)
+        for call in self.printer.gcode.run_script_from_command.call_args_list:
+            self.assertTrue(
+                call.args[0].startswith("SET_FILAMENT_SENSOR"), call)
+        self.assertFalse(self.box.get_status(0.)["partial_unload_available"])
+        self.assertFalse(self.box.get_status(0.)["cfs_ready"])
+        for _ in range(2):
+            self.printer.reactor.now += box.IDLE_POLL
+            self.box.read_live_state(include_topology=False)
+        self.assertTrue(self.box.get_status(0.)["cfs_ready"])
+
+    def test_overtravel_api_unload_uses_same_physical_operation(self):
+        self.setup_overtravel()
+        api = self.box.api
+        info = api.info()
+        request = dict(api_version=1, request_id=info["next_request_id"],
+                       topology=info["topology"], operation="unload",
+                       slot="loaded")
+        self.printer.gcode.create_gcode_command.return_value = mock.Mock(
+            error=CommandError)
+        self.printer.reactor.callbacks.clear()
+        response = api.submit(request)
+        self.assertEqual(response["operation"]["state"], "accepted")
+        self.assertFalse(self.box.get_status(0.)["partial_unload_available"])
+        self.printer.reactor.callbacks.pop(0)(100.)
+        result = api.result(dict(api_version=1,
+                                 request_id=request["request_id"]))
+        self.assertEqual(result["operation"]["state"], "succeeded", result)
+        self.assertEqual(self.controller.unload_requests, [1])
+        self.assertEqual(self.box.snapshot.loaded_slot, -1)
+
+    def test_overtravel_rejects_unsafe_cached_path(self):
+        self.setup_overtravel()
+        snapshot = self.box.snapshot
+        for changes in (dict(filament_detected=True),
+                        dict(filament_detected=None),
+                        dict(loaded_slot=None), dict(loaded_mask=3),
+                        dict(slot_mask=0), dict(buffer_state=3),
+                        dict(tracking=True), dict(data_ready=False),
+                        dict(conflict="multiple paths")):
+            with self.subTest(changes=changes):
+                self.box.snapshot = replace(snapshot, **changes)
+                self.assertFalse(self.box.get_status(0.)[
+                    "partial_unload_available"])
+                with self.assertRaisesRegex(box.APIError, "OVERTRAVEL"):
+                    self.box.api.require_manual_operation(unload=True)
+        self.box.snapshot = snapshot
+        for state in ("printing", "paused"):
+            self.printer.objects["print_stats"].state = state
+            self.assertFalse(
+                self.box.get_status(0.)["partial_unload_available"])
+        self.assertEqual(self.controller.tracking_requests, [])
+        self.assertEqual(self.controller.unload_requests, [])
+
+    def test_overtravel_changed_sensor_never_feeds_or_heats(self):
+        self.setup_overtravel()
+        self.controller.sensor = True
+        with self.assertRaisesRegex(CommandError, "partial path changed"):
+            self.run_registered("BOX_UNLOAD")
+        self.assertEqual(self.controller.unload_requests, [])
+        self.assertEqual(self.controller.tracking_requests, [])
+        self.assertEqual(self.controller.stages, [])
+
+    def test_overtravel_sensor_arrives_after_clear_no_retract(self):
+        self.setup_overtravel()
+        original = self.controller.cmd_send_data_with_response
+
+        def exchange(request, timeout):
+            result = original(request, timeout)
+            if request[3] == protocol.CMD_TRACKING:
+                self.controller.sensor = True
+            return result
+
+        self.controller.cmd_send_data_with_response = exchange
+        with self.assertRaisesRegex(CommandError, "partial path changed"):
+            self.run_registered("BOX_UNLOAD")
+        self.assertEqual(self.controller.tracking_requests, [False])
+        self.assertEqual(self.controller.unload_requests, [])
+        self.assertEqual(self.controller.stages, [])
+
+    def test_overtravel_unload_ack_without_verified_empty_fails(self):
+        self.setup_overtravel()
+        self.controller.drop_after_unload = True
+        with self.assertRaisesRegex(CommandError, "fresh CFS state"):
+            self.run_registered("BOX_UNLOAD")
+        self.assertEqual(self.controller.unload_requests, [1])
+        self.assertFalse(self.box.snapshot.data_ready)
+        self.assertIsNone(self.box.snapshot.loaded_slot)
+        self.assertFalse(self.box.get_status(0.)["cfs_ready"])
+
+    def test_overtravel_sensor_changes_during_final_status_round_trips(self):
+        self.setup_overtravel()
+        original = self.controller.cmd_send_data_with_response
+
+        def exchange(request, timeout):
+            result = original(request, timeout)
+            if (request[3] == protocol.CMD_BUFFER
+                    and self.controller.tracking_requests):
+                self.controller.sensor = True
+            return result
+
+        self.controller.cmd_send_data_with_response = exchange
+        with self.assertRaisesRegex(CommandError, "partial path changed"):
+            self.run_registered("BOX_UNLOAD")
+        self.assertEqual(self.controller.tracking_requests, [False])
+        self.assertEqual(self.controller.unload_requests, [])
+
+    def test_overtravel_stalled_retract_never_repositions(self):
+        self.setup_overtravel()
+        self.controller.unload_status = protocol.STATUS_UNLOAD_MOTOR_BLOCKED
+        with mock.patch.object(self.box, "_stalled_motors", return_value=[]), \
+                mock.patch.object(self.box, "filament_retry_motion") as retry:
+            with self.assertRaises(CommandError):
+                self.run_registered("BOX_UNLOAD")
+            retry.assert_not_called()
+        self.assertEqual(self.controller.unload_requests, [1])
+
     def test_unload_requires_sensor_and_path_clear_before_success(self):
         self.box.physical_load(0)
         self.box.physical_unload(allow_extruder_retract=False)
