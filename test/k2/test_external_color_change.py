@@ -127,9 +127,8 @@ class ExternalColorChangeTest(unittest.TestCase):
                 else:
                     sequence.ensure_service_clearance.assert_called_once_with(
                         require_verified=True)
-                    self.assertEqual(
-                        engine.gcode.run_script_from_command.call_args,
-                        mock.call("HOME_IF_NEEDED AXIS=XY"))
+                    run = engine.gcode.run_script_from_command
+                    run.assert_called_once_with("HOME_IF_NEEDED AXIS=XY")
                 self.assertEqual(watch.idle_service_clearance.call_count, 2)
 
     def test_startup_attendance_rejects_unverified_clearance(self):
