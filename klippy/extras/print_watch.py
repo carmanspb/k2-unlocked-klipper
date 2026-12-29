@@ -301,10 +301,8 @@ class PrintWatch:
                 # External runout creates its continuation on RESUME, not
                 # when opening the settled prompt.
                 return "unavailable"
-        move = self.printer.lookup_object("gcode_move")
-        saved = move.saved_states.get("PAUSE_STATE")
-        if (not saved or move.last_position[2] - saved["last_position"][2]
-                < MIN_SERVICE_CLEARANCE - POSITION_EPSILON):
+        if not pause.has_service_clearance(
+                head, MIN_SERVICE_CLEARANCE - POSITION_EPSILON):
             return "unavailable"
         return "motion"
 
