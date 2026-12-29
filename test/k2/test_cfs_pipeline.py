@@ -564,6 +564,23 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertIsNone(self.box.snapshot.loaded_slot)
         self.assertFalse(self.box.get_status(0.)["cfs_ready"])
 
+    def test_overtravel_sensor_changes_during_final_status_round_trips(self):
+        self.setup_overtravel()
+        original = self.controller.cmd_send_data_with_response
+
+        def exchange(request, timeout):
+            result = original(request, timeout)
+            if (request[3] == protocol.CMD_BUFFER
+                    and self.controller.tracking_requests):
+                self.controller.sensor = True
+            return result
+
+        self.controller.cmd_send_data_with_response = exchange
+        with self.assertRaisesRegex(CommandError, "partial path changed"):
+            self.run_registered("BOX_UNLOAD")
+        self.assertEqual(self.controller.tracking_requests, [False])
+        self.assertEqual(self.controller.unload_requests, [])
+
     def test_overtravel_stalled_retract_never_repositions(self):
         self.setup_overtravel()
         self.controller.unload_status = protocol.STATUS_UNLOAD_MOTOR_BLOCKED

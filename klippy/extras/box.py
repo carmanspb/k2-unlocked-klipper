@@ -2371,7 +2371,12 @@ class Box:
                             "recovery inlet query")
         snap = self.read_live_state(include_topology=False)
         self.check_operation_abort(generation)
-        if not self._partial_unload_path(snap, slot, cleared=cleared):
+        # The coherent status read includes RS-485 round trips. Confirm the
+        # raw printhead switch again after them, just before acting.
+        detected, sensor_error = self.get_filament_sensor_state()
+        self.check_operation_abort(generation)
+        if (not self._partial_unload_path(snap, slot, cleared=cleared)
+                or sensor_error or detected is not False):
             raise BoxError("CFS partial path changed. Check the filament "
                            "and try again.")
         return snap
