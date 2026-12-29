@@ -105,6 +105,57 @@ class XYHomingGuardTest(unittest.TestCase):
             self.control._handle_homing_move_begin(self.move("y"))
         self.assertEqual(self.control._homing_move_depth, 0)
 
+    def test_stall_fault_takes_precedence_over_disabled_driver(self):
+        for home_axis, prior_pass in (("x", 0), ("y", 1)):
+            with self.subTest(home_axis=home_axis, prior_pass=prior_pass):
+                self.control._xy_home_pass[home_axis] = prior_pass
+                self.states["y"].update(controller_enabled=False,
+                                        driver_enabled=False)
+                self.protection["y"].update(
+                    frame_status=(motor_control.FRAME_STATUS_STALL
+                                  | motor_control.FRAME_STATUS_ERROR),
+                    has_error=True, error_code=0x0100)
+                with self.assertRaises(RuntimeError) as caught:
+                    self.control._handle_homing_move_begin(
+                        self.move(home_axis))
+                message = str(caught.exception)
+                self.assertIn("XY homing stopped: Y motor reported a stall",
+                              message)
+                self.assertIn("excessive position tracking error", message)
+                self.assertIn("driver is off", message)
+                self.assertIn("before %s homing pass %d"
+                              % (home_axis.upper(), prior_pass + 1), message)
+                self.assertIn("Check for toolhead obstruction or binding",
+                              message)
+                self.assertEqual(self.control._homing_move_depth, 0)
+                self.assertEqual(self.control._xy_home_pass[home_axis],
+                                 prior_pass)
+
+    def test_protection_fault_decodes_without_stall_or_disabled_driver(self):
+        self.protection["x"].update(
+            frame_status=motor_control.FRAME_STATUS_ERROR,
+            has_error=True, error_code=1 << 1)
+        with self.assertRaises(RuntimeError) as caught:
+            self.control._handle_homing_move_begin(self.move("y"))
+        message = str(caught.exception)
+        self.assertIn("X motor protection fault: encoder read error", message)
+        self.assertNotIn("driver is off", message)
+        self.assertNotIn("reported a stall", message)
+        self.assertEqual(self.control._homing_move_depth, 0)
+
+    def test_unknown_protection_fault_retains_diagnosis(self):
+        self.states["y"]["driver_enabled"] = False
+        self.protection["y"].update(
+            frame_status=motor_control.FRAME_STATUS_ERROR,
+            has_error=True, error_code=1 << 20)
+        with self.assertRaises(RuntimeError) as caught:
+            self.control._handle_homing_move_begin(self.move("y"))
+        message = str(caught.exception)
+        self.assertIn("Y motor protection fault: unknown error bit 20",
+                      message)
+        self.assertIn("driver is off", message)
+        self.assertEqual(self.control._homing_move_depth, 0)
+
     def test_query_failure_is_recoverable_command_error(self):
         class RecoverableError(Exception):
             pass
