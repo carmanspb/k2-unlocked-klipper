@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import test_cfs_lifecycle as lifecycle
@@ -25,19 +26,41 @@ class ExternalRfidReaderTests(unittest.TestCase):
         args = self.printer.objects["buttons"].register_buttons.call_args.args
         self.assertEqual(args[0], ["!PA5"])
         self.notify = args[1]
-        self.send = self.printer.objects[
-            "serial_485 serial485"].cmd_send_data_with_response
+        self.reactor = self.printer.reactor
+        self.bus = self.printer.objects["serial_485 serial485"]
+        self.send = self.bus.cmd_send_data_with_response
+        self.bus.try_send_data_with_response.side_effect = (
+            lambda packet, timeout: (True, self.send(packet, timeout=timeout, attempts=1)))
         self.send.side_effect = None
         self.send.return_value = build_485_frame(0x11, 0x02, TAP_RECORD)
         self.printer.send_event("serial_485:ready")
 
+    def step(self):
+        timer = self.reader.timer
+        wake = self.reactor.timers[timer]
+        self.assertNotEqual(wake, self.reactor.NEVER)
+        self.reactor.now = max(self.reactor.now, wake)
+        self.reactor.timers[timer] = self.reactor.NEVER
+        self.reactor.timers[timer] = timer(self.reactor.now)
+
+    def drain(self):
+        for _ in range(20):
+            if self.reactor.timers[self.reader.timer] == self.reactor.NEVER:
+                return
+            self.step()
+        self.fail("Unbounded side reader retries")
+
+    def tap(self):
+        self.notify(self.reactor.now, 1)
+        self.drain()
+
     def test_tap_updates_external_spool_without_cfs(self):
         self.notify(0.0, 0)
         self.send.assert_not_called()
-        self.notify(1.0, 1)
+        self.tap()
         self.send.assert_called_once_with(
             build_485_body(0x11, 0x02, header_byte=0xFF),
-            timeout=0.5, attempts=2)
+            timeout=0.5, attempts=1)
         profile = self.box.profile(self.box.external_slot)
         self.assertEqual(profile["material"], "PLA")
         self.assertEqual(profile["color"], "#112233")
@@ -60,7 +83,7 @@ class ExternalRfidReaderTests(unittest.TestCase):
         buttons.assert_not_called()
 
     def test_failed_reads_keep_external_profile(self):
-        self.notify(0.0, 1)
+        self.tap()
         previous = self.box.profile(self.box.external_slot)
         unreadable = (
             None,
@@ -77,42 +100,244 @@ class ExternalRfidReaderTests(unittest.TestCase):
             for response in unreadable:
                 with self.subTest(response=response):
                     self.send.return_value = response
-                    self.notify(1.0, 1)
+                    self.tap()
                     save.assert_not_called()
                     self.assertEqual(
                         self.box.profile(self.box.external_slot), previous)
 
-    def test_scan_does_not_replace_the_spool_reserved_for_a_print(self):
-        self.box.drivers[1] = mock.Mock()
-        slot = self.box.external_slot
-        with mock.patch.object(self.box, "_print_locked_slots",
-                               return_value=[slot]):
-            self.notify(1.0, 1)
-        self.assertFalse(self.box.profile(slot)["material"])
+    def test_delayed_cache_is_read_with_bounded_retries(self):
+        frame = self.send.return_value
+        self.send.side_effect = [None, build_485_frame(0x11, 0x02, b"unknown"), frame]
+        start = self.reactor.now
+        self.notify(start, True)
+        self.step()
+        self.assertAlmostEqual(self.reactor.timers[self.reader.timer], start + .15)
+        self.step()
+        self.assertAlmostEqual(self.reactor.timers[self.reader.timer], start + .45)
+        self.drain()
+        self.assertEqual(self.send.call_count, 3)
+        self.assertEqual(self.box.profile(self.box.external_slot)["material"], "PLA")
 
-        with mock.patch.object(self.box, "_print_locked_slots",
-                               return_value=[0]):
-            self.notify(2.0, 1)
-        self.assertEqual(self.box.profile(slot)["material"], "PLA")
+    def test_no_response_respects_wall_budget_and_single_attempt(self):
+        def timeout(_packet, timeout, attempts):
+            self.assertEqual(attempts, 1)
+            self.reactor.now += timeout
+            return None
+        self.send.side_effect = timeout
+        start = self.reactor.now
+        self.tap()
+        self.assertLessEqual(self.reactor.now, start + 2.)
+        self.assertLessEqual(self.send.call_count, 4)
+        self.assertIsNone(self.reader.pending)
+
+    def test_busy_bus_waits_without_enqueuing(self):
+        self.bus.try_send_data_with_response.side_effect = lambda *args: (False, None)
+        self.notify(self.reactor.now, True)
+        self.step()
+        self.send.assert_not_called()
+        self.bus.try_send_data_with_response.side_effect = (
+            lambda packet, timeout: (True, self.send(packet, timeout=timeout, attempts=1)))
+        self.drain()
+        self.send.assert_called_once()
+
+    def test_printing_never_reads_even_when_external_is_unassigned(self):
+        self.box.drivers[1] = mock.Mock()
+        self.printer.objects['print_stats'] = SimpleNamespace(state='printing', print_start_time=1.)
+        self.tap()
+        self.send.assert_not_called()
+        self.assertFalse(self.box.profile(self.box.external_slot)['material'])
+
+    def test_settled_pause_scans_assigned_external_without_remapping(self):
+        for count in (0, 1, 4):
+            with self.subTest(count=count):
+                self.box.drivers = {address: mock.Mock() for address in range(1, count + 1)}
+                self.reader.last_record = None
+                stats = SimpleNamespace(state='paused', print_start_time=1.)
+                self.printer.objects['print_stats'] = stats
+                self.printer.objects['print_watch'] = watch = mock.Mock(no_extrusion_prompt_active=False)
+                watch._paused_service.return_value = 'motion'
+                slot = self.box.external_slot
+                engine = self.box.change_engine
+                engine.mapping_filename = 'test.gcode'
+                engine.tool_map = {0: slot}
+                engine.active_tool, engine.active_slot = 0, slot
+                self.printer.objects['pause_resume'].is_paused = True
+                before = self.box.hotend_filament()
+                self.tap()
+                self.assertEqual(self.box.profile(slot)['material'], 'PLA')
+                self.assertEqual(engine.tool_map, {0: slot})
+                self.assertEqual(engine.active_slot, slot)
+                self.assertEqual(self.box.hotend_filament(), before)
+                watch._paused_service.assert_called()
+                self.send.reset_mock()
+                watch._paused_service.return_value = 'xy'
+                self.tap()
+                self.send.assert_not_called()
+                watch._paused_service.return_value = 'motion'
+                self.box.operation_depth = 1
+                self.tap()
+                self.send.assert_not_called()
+                self.box.operation_depth = 0
+
+    def test_manual_edit_during_read_prevents_stale_publication(self):
+        frame = self.send.return_value
+        def edit(*args, **kwargs):
+            self.box.save_manual_profile(self.box.external_slot, dict(
+                self.box.profile(self.box.external_slot), material='PETG', color='#abcdef'))
+            return frame
+        self.send.side_effect = edit
+        self.tap()
+        self.assertEqual(self.box.profile(self.box.external_slot)['material'], 'PETG')
+        self.send.assert_called_once()
+
+    def test_duplicate_cache_cannot_replace_later_manual_edit(self):
+        self.tap()
+        self.box.save_manual_profile(self.box.external_slot, dict(
+            self.box.profile(self.box.external_slot), material='PETG', color='#abcdef'))
+        with mock.patch.object(self.box.store, 'save') as save:
+            self.tap()
+            save.assert_not_called()
+        self.assertEqual(self.box.profile(self.box.external_slot)['material'], 'PETG')
+
+    def test_new_different_tag_applies_immediately(self):
+        self.tap()
+        self.send.reset_mock()
+        self.send.return_value = build_485_frame(
+            0x11, 0x02, TAP_RECORD.replace(b'#112233', b'#445566'))
+        self.tap()
+        self.send.assert_called_once()
+        self.assertEqual(self.box.profile(self.box.external_slot)['color'], '#445566')
+
+    def test_manual_read_can_intentionally_reapply_identical_tag(self):
+        self.tap()
+        slot = self.box.external_slot
+        self.box.clear_profile(slot)
+        self.box._invalidate_spoolman(slot)
+        self.reader.cmd_RFID_READER_READ(mock.Mock())
+        self.assertEqual(self.box.profile(slot)['material'], 'PLA')
+
+    def test_same_tag_reappears_after_explicit_clear_and_empty_cache(self):
+        self.tap()
+        slot = self.box.external_slot
+        self.box.clear_profile(slot)
+        self.box._invalidate_spoolman(slot)
+        # A stale cached record alone (even after a physical edge) does not
+        # restore a deliberately cleared profile.
+        self.tap()
+        self.assertFalse(self.box.profile(slot)['material'])
+        frame = self.send.return_value
+        self.send.side_effect = [
+            build_485_frame(0x11, 0x02, b"unknown"), frame]
+        self.tap()
+        self.assertEqual(self.box.profile(slot)['material'], 'PLA')
+
+    def test_existing_backoff_is_not_shortened_by_duplicate_edge(self):
+        self.send.return_value = None
+        self.notify(self.reactor.now, 1)
+        self.step()
+        wake = self.reactor.timers[self.reader.timer]
+        self.notify(self.reactor.now, 1)
+        self.assertEqual(self.reactor.timers[self.reader.timer], wake)
+        self.drain()
+        self.assertEqual(self.send.call_count, 4)
+
+    def test_transport_ready_before_klipper_waits_for_both(self):
+        self.printer.send_event('serial_485:disconnect', 'test')
+        self.printer.state = 'startup'
+        self.notify(self.reactor.now, True)
+        self.printer.send_event('serial_485:ready')
+        self.drain()
+        self.send.assert_not_called()
+        self.printer.state = 'ready'
+        self.printer.send_event('klippy:ready')
+        self.drain()
+        self.send.assert_called_once()
+
+    def test_new_edge_during_inflight_coalesces_within_existing_budget(self):
+        frame = self.send.return_value
+        def next_edge(*args, **kwargs):
+            self.notify(self.reactor.now, 1)
+            self.send.side_effect = None
+            return frame
+        self.send.side_effect = next_edge
+        self.tap()
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.box.profile(self.box.external_slot)['material'], 'PLA')
 
     def test_inflight_response_is_discarded_after_reconnect(self):
         original = self.box.profile(self.box.external_slot)
-
+        frame = self.send.return_value
         def reconnect(*args, **kwargs):
             self.printer.send_event("serial_485:disconnect", "test")
             self.printer.send_event("serial_485:ready")
             self.notify(1.0, 1)
-            return self.send.return_value
-
+            self.send.side_effect = None
+            return frame
         self.send.side_effect = reconnect
-        self.notify(0.0, 1)
+        self.notify(self.reactor.now, 1)
+        self.step()
         self.send.assert_called_once()
         self.assertEqual(self.box.profile(self.box.external_slot), original)
+        self.drain()
+        self.assertEqual(self.box.profile(self.box.external_slot)["material"], "PLA")
 
-        self.send.side_effect = None
-        self.notify(2.0, 1)
-        self.assertEqual(
-            self.box.profile(self.box.external_slot)["material"], "PLA")
+    def test_boot_assertion_rearms_on_ready_but_release_does_not(self):
+        self.printer.send_event("serial_485:disconnect", "test")
+        self.notify(self.reactor.now, 1)
+        self.notify(self.reactor.now, 0)
+        self.printer.send_event("serial_485:ready")
+        self.drain()
+        self.send.assert_not_called()
+        self.printer.send_event("serial_485:disconnect", "test")
+        self.notify(self.reactor.now, 1)
+        self.printer.send_event("serial_485:ready")
+        self.drain()
+        self.send.assert_called_once()
+
+    def test_paused_async_spoolman_result_retains_active_consumption(self):
+        stats = SimpleNamespace(state='paused', print_start_time=1., last_pause_time=2.)
+        self.printer.objects['print_stats'] = stats
+        watch = self.printer.objects['print_watch'] = mock.Mock(no_extrusion_prompt_active=False)
+        watch._paused_service.return_value = 'motion'
+        self.printer.objects['pause_resume'].is_paused = True
+        engine = self.box.change_engine
+        slot = self.box.external_slot
+        engine.mapping_filename = 'test.gcode'
+        engine.tool_map = {0: slot}
+        engine.active_tool, engine.active_slot = 0, slot
+        from dataclasses import replace
+        self.box.snapshot = replace(self.box.snapshot, loaded_slot=slot)
+        spool = dict(id=42, filament=dict(material='PETG', color_hex='ABCDEF'))
+        callbacks = self.reactor.callbacks
+        outcomes = []
+        def begin():
+            with mock.patch('extras.box.threading.Thread') as thread, mock.patch(
+                    'extras.box._fetch_spoolman_spool', return_value=spool):
+                self.box._request_spoolman_profile(slot, 42, 'X' * 40,
+                    {'reserve': '42', 'mat_id': 'TEST01'}, on_resolved=outcomes.append)
+                thread.call_args.kwargs['target']()
+            return callbacks.pop()
+        callback = begin()
+        with mock.patch.object(self.box, 'activate_spool') as activate:
+            callback(self.reactor.now)
+            activate.assert_not_called()
+        self.assertEqual(outcomes, ['applied'])
+        self.assertEqual(self.box.profile(slot)['spoolman_id'], 42)
+        self.assertEqual(engine.tool_map, {0: slot})
+        callback = begin()
+        stats.last_pause_time = 3.  # A resume/re-pause superseded the scan.
+        callback(self.reactor.now)
+        self.assertEqual(outcomes[-1], 'stale')
+
+    def test_print_start_cancels_pending_and_inflight(self):
+        frame = self.send.return_value
+        def start(*args, **kwargs):
+            self.printer.send_event("pause_resume:cancel_requested")
+            return frame
+        self.send.side_effect = start
+        self.tap()
+        self.send.assert_called_once()
+        self.assertFalse(self.box.profile(self.box.external_slot)['material'])
 
     def test_manual_read_uses_registered_command(self):
         commands = self.printer.gcode.register_command.call_args_list

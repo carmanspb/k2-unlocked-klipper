@@ -18,6 +18,8 @@ RECORD_SIZE = 0x28
 READER_NOTIFY_PIN = "!PA5"
 REQUEST_TIMEOUT = 0.5
 REQUEST_ATTEMPTS = 2
+RETRY_DELAYS = (0.15, 0.3, 0.6)
+SCAN_WINDOW = 2.0
 
 
 def decode_record(response):
@@ -45,64 +47,203 @@ def decode_record(response):
 class ExternalRfidReader:
     def __init__(self, config):
         self.printer = config.get_printer()
+        self.reactor = self.printer.get_reactor()
         self.serial = None
         self.generation = 0
         self.reading = False
+        self.boot_notify = False
+        self.pending = None
+        self.last_record = None
         notify_pin = config.get("notify_pin", READER_NOTIFY_PIN)
         if not config.getboolean("enabled", True):
             return
 
+        self.timer = self.reactor.register_timer(self._poll)
         self.printer.register_event_handler("serial_485:ready", self._ready)
+        self.printer.register_event_handler("klippy:ready", self._rearm)
         for event in ("serial_485:disconnect", "klippy:disconnect",
                       "klippy:shutdown"):
             self.printer.register_event_handler(event, self._disconnect)
+        for event in ("virtual_sdcard:before_start", "virtual_sdcard:reset_file",
+                      "pause_resume:resumed", "pause_resume:cancel_requested"):
+            self.printer.register_event_handler(event, self._cancel_scan)
         buttons = self.printer.load_object(config, "buttons")
         buttons.register_buttons([notify_pin], self._notify)
         gcode = self.printer.lookup_object("gcode")
         gcode.register_command("RFID_READER_READ", self.cmd_RFID_READER_READ,
                                desc="Read the side-panel RFID reader's cache")
 
+    def _context(self):
+        if self.printer.get_state_message()[1] != "ready":
+            return None
+        box = self.printer.lookup_object("box", None)
+        return (box.external_rfid_context(self.reactor.monotonic())
+                if box is not None else None)
+
     def _ready(self):
-        if not self.printer.is_shutdown():
-            self.serial = self.printer.lookup_object("serial_485 serial485")
+        if self.printer.is_shutdown():
+            return
+        self.serial = self.printer.lookup_object("serial_485 serial485")
+        self._rearm()
+
+    def _rearm(self):
+        # Both Klipper and its transport may become ready independently. Only
+        # an observed asserted notification warrants a cache fetch on ready.
+        if (self.boot_notify and self.serial is not None
+                and self.printer.get_state_message()[1] == "ready"):
+            self.boot_notify = False
+            self._notify(self.reactor.monotonic(), True)
 
     def _disconnect(self, *args):
         self.serial = None
+        self._cancel_scan()
+
+    def _cancel_scan(self, *args):
         self.generation += 1
+        self.boot_notify = False
+        self.pending = None
+        self.reactor.update_timer(self.timer, self.reactor.NEVER)
 
     def _notify(self, _eventtime, state):
-        if state and self.serial is not None:
-            self._read_record()
+        if (self.serial is None
+                or self.printer.get_state_message()[1] != "ready"):
+            # Initial boot may precede Box readiness. Otherwise retain only
+            # an eligible notification, not one from an active print.
+            self.boot_notify = bool(state and (
+                self.printer.get_state_message()[1] == "startup"
+                or self._context() is not None))
+            return
+        if not state:
+            return
+        context = self._context()
+        if context is None:
+            return
+        now = self.reactor.monotonic()
+        if self.pending is not None:
+            # A new notification replaces the context, never the existing
+            # retry budget. Do not publish a response overtaken by this edge.
+            previous, deadline, attempt, cache_cleared = self.pending
+            self.pending = (context, deadline, attempt,
+                            cache_cleared and previous == context)
+            return
+        # A manual diagnostic may be in flight; retain one fresh scan.
+        self.pending = (context, now + SCAN_WINDOW, 0, False)
+        if not self.reading:
+            self.reactor.update_timer(self.timer, self.reactor.NOW)
 
-    def _read_record(self):
-        if self.serial is None:
-            return "transport unavailable"
-        if self.reading:
-            return "read already in progress"
+    def _query(self, timeout, attempts=1, background=False):
+        request = build_485_body(READER_ADDRESS, GET_RECORD,
+                                 header_byte=0xFF)
+        try:
+            if background:
+                admitted, response = self.serial.try_send_data_with_response(
+                    request, timeout)
+                if not admitted:
+                    return "bus busy", None
+            else:
+                response = self.serial.cmd_send_data_with_response(
+                    request, timeout=timeout, attempts=attempts)
+            if response is None:
+                return "no response", None
+            record = decode_record(response)
+            if record is None:
+                return "no recognized tag in reader cache", None
+            return "tag record received", record
+        except (OSError, RuntimeError, ValueError) as error:
+            logging.warning("Side RFID read failed: %s", error)
+            return "read failed (see klippy.log)", None
+
+    def _publish(self, record, context):
+        if context != self._context():
+            return False
+        self.printer.send_event("external_rfid_reader:record", record)
+        self.last_record = record["record_ascii"]
+        return True
+
+    def _poll(self, _eventtime):
+        if self.pending is None or self.serial is None:
+            return self.reactor.NEVER
+        request = self.pending
+        context, deadline, _attempt, cache_cleared = request
+        now = self.reactor.monotonic()
+        if context != self._context():
+            self.pending = None
+            return self.reactor.NEVER
+        if now >= deadline:
+            logging.info("Side RFID scan ended before another query: time limit")
+            self.pending = None
+            return self.reactor.NEVER
+        # Admission is atomic inside the existing bus queue, including open
+        # transaction sessions. Never queue a background scan behind them.
         generation = self.generation
         self.reading = True
         try:
-            request = build_485_body(READER_ADDRESS, GET_RECORD,
-                                     header_byte=0xFF)
-            response = self.serial.cmd_send_data_with_response(
-                request, timeout=REQUEST_TIMEOUT, attempts=REQUEST_ATTEMPTS)
-            if generation != self.generation:
-                return "transport disconnected"
-            if response is None:
-                return "no response"
-            record = decode_record(response)
-            if record is None:
-                return "no recognized tag in reader cache"
-            self.printer.send_event("external_rfid_reader:record", record)
-            return "tag record received"
-        except (OSError, RuntimeError, ValueError) as error:
-            logging.warning("Side RFID read failed: %s", error)
-            return "read failed (see klippy.log)"
+            message, record = self._query(
+                min(REQUEST_TIMEOUT, deadline - now), background=True)
         finally:
             self.reading = False
+        now = self.reactor.monotonic()
+        if self.pending is None:
+            return self.reactor.NEVER
+        if generation != self.generation:
+            # A new notification after reconnect has its own scan window.
+            return self.reactor.NOW
+        if message == "bus busy":
+            retry = now + RETRY_DELAYS[0]
+            if retry < deadline:
+                return retry
+            self.pending = None
+            logging.info("Side RFID scan ended: bus busy")
+            return self.reactor.NEVER
+        if (self.pending is request and now < deadline
+                and record is not None
+                and (cache_cleared or record["record_ascii"] != self.last_record)
+                and self._publish(record, context)):
+            self.pending = None
+            return self.reactor.NEVER
+        # A repeated cache record can precede the new tag. Retry without
+        # reapplying it or restarting a Spoolman lookup.
+        context, deadline, current_attempt, cleared = self.pending
+        # Only an actual unknown response in this scan establishes that the
+        # cache was empty; a timeout or another identical record does not.
+        if (self.pending is request
+                and message == "no recognized tag in reader cache"):
+            cleared = True
+        if (context != self._context() or current_attempt >= len(RETRY_DELAYS)
+                or now + RETRY_DELAYS[current_attempt] >= deadline):
+            if context == self._context():
+                outcome = ("unchanged cached record" if record is not None
+                           else message)
+                logging.info("Side RFID scan ended: %s", outcome)
+            self.pending = None
+            return self.reactor.NEVER
+        self.pending = (context, deadline, current_attempt + 1, cleared)
+        return now + RETRY_DELAYS[current_attempt]
 
     def cmd_RFID_READER_READ(self, gcmd):
-        gcmd.respond_info("Side RFID reader: %s" % (self._read_record(),))
+        context = self._context()
+        if self.serial is None:
+            message = "transport unavailable"
+        elif context is None:
+            message = "reader unavailable during current printer activity"
+        elif self.reading or self.pending is not None:
+            message = "read already in progress"
+        else:
+            generation = self.generation
+            self.reading = True
+            try:
+                message, record = self._query(REQUEST_TIMEOUT, REQUEST_ATTEMPTS)
+                if generation != self.generation or context != self._context():
+                    message = "printer state changed"
+                elif record is not None and self.pending is None:
+                    # Explicit diagnostic read may intentionally apply the
+                    # same tag again (unlike automatic duplicate cache reads).
+                    self._publish(record, context)
+            finally:
+                self.reading = False
+                if self.pending is not None:
+                    self.reactor.update_timer(self.timer, self.reactor.NOW)
+        gcmd.respond_info("Side RFID reader: %s" % (message,))
 
 
 def load_config(config):

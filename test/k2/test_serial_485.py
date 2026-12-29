@@ -689,6 +689,39 @@ class RequestTests(unittest.TestCase):
             self.result(pending)
         self.assertFalse(self.bus.get_status(0.)["connected"])
 
+    def test_idle_background_request_never_queues_during_session(self):
+        with self.bus.request_session() as session:
+            self.assertEqual(self.bus.try_send_data_with_response(self.body, .5),
+                             (False, None))
+            self.assertEqual(self.device.writes, [])
+            self.assertIsNotNone(session.cmd_send_data_with_response(self.body))
+        admitted, response = self.bus.try_send_data_with_response(self.body, .5)
+        self.assertTrue(admitted)
+        self.assertIsNotNone(response)
+        self.assertEqual(len(self.device.writes), 2)
+
+    def test_idle_background_request_does_not_disturb_foreign_queue(self):
+        self.device.on_write = None
+        active = self.submit()
+        self.assertTrue(self.device.written.wait(1.))
+        ordinary = self.submit()
+        self.assertEqual(self.bus.try_send_data_with_response(self.body, .5),
+                         (False, None))
+        with self.bus._request_cond:
+            self.assertEqual(list(self.bus._request_queue), [ordinary])
+        self.device.on_write = self.device.reply
+        self.device.reply(self.device.writes[0])
+        self.assertIsNotNone(self.result(active))
+        self.assertIsNotNone(self.result(ordinary))
+        self.assertEqual(len(self.device.writes), 2)
+
+    def test_idle_background_timeout_is_distinct_from_busy(self):
+        self.device.on_write = None
+        self.assertEqual(self.bus.try_send_data_with_response(self.body, .02),
+                         (True, None))
+        self.assertEqual(len(self.device.writes), 1)
+        self.assertEqual(self.bus.get_status(0.)['timeouts'], 1)
+
     def test_session_excludes_foreign_requests_even_with_priority(self):
         with self.bus.request_session() as session:
             with self.bus.priority_requests():
