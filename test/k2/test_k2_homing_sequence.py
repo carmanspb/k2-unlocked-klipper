@@ -304,6 +304,17 @@ class K2HomingTest(unittest.TestCase):
         self.z_align.start_prepare.assert_not_called()
         self.assertEqual(self.moves, [])
 
+    def test_attendance_requires_verified_clearance_even_if_prepared(self):
+        self.homed = "xy"
+        self.z_align.bottom_prepared.return_value = True
+        self.z_align.verified_service_clearance.return_value = False
+        self.sequence.ensure_service_clearance(require_verified=True)
+        self.z_align.prepare_xy_clearance.assert_called_once_with(
+            30., reuse=True)
+        self.z_align.verified_service_clearance.return_value = True
+        self.sequence.ensure_service_clearance(require_verified=True)
+        self.z_align.prepare_xy_clearance.assert_called_once()
+
     def test_repeated_service_reuses_bottom_until_z_home(self):
         self.homed = "xy"
         self.z_align.bottom_prepared.return_value = True

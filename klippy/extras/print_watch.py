@@ -215,7 +215,7 @@ class PrintWatch:
                  >= self.no_extrusion_park_z)
         )
 
-    def _idle_service_clearance(self, state):
+    def idle_service_clearance(self, state):
         axes = state["homed_axes"]
         if "x" not in axes or "y" not in axes:
             return False
@@ -276,7 +276,7 @@ class PrintWatch:
                 return "unavailable"
             if startup and (engine.pending or engine.resume_recovery):
                 return "unavailable"
-            return ("motion" if self._idle_service_clearance(head)
+            return ("motion" if self.idle_service_clearance(head)
                     else "unavailable")
         # A real pause must retain verified clearance relative to the print.
         if head["homed_axes"] != "xyz":
