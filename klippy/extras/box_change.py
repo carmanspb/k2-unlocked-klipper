@@ -938,7 +938,8 @@ class BoxChangeEngine:
                         # path, never become a hot unload on changed sensor.
                         self._op_step("unload")
                         self.box.physical_unload(
-                            allow_extruder_retract=partial_recovery_slot is None,
+                            allow_extruder_retract=(
+                                partial_recovery_slot is None),
                             fault_generation=fault_generation,
                             partial_recovery_slot=partial_recovery_slot,
                         )

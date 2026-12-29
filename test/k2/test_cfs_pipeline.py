@@ -476,7 +476,8 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertEqual(self.box.snapshot.loaded_slot, -1)
         self.assertFalse(self.box.snapshot.filament_detected)
         for call in self.printer.gcode.run_script_from_command.call_args_list:
-            self.assertTrue(call.args[0].startswith("SET_FILAMENT_SENSOR"), call)
+            self.assertTrue(
+                call.args[0].startswith("SET_FILAMENT_SENSOR"), call)
         self.assertFalse(self.box.get_status(0.)["partial_unload_available"])
         self.assertFalse(self.box.get_status(0.)["cfs_ready"])
 
@@ -518,7 +519,8 @@ class CFSPipelineTests(unittest.TestCase):
         self.box.snapshot = snapshot
         for state in ("printing", "paused"):
             self.printer.objects["print_stats"].state = state
-            self.assertFalse(self.box.get_status(0.)["partial_unload_available"])
+            self.assertFalse(
+                self.box.get_status(0.)["partial_unload_available"])
         self.assertEqual(self.controller.tracking_requests, [])
         self.assertEqual(self.controller.unload_requests, [])
 
