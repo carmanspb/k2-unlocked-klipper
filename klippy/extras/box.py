@@ -3510,7 +3510,7 @@ class Box:
         if not resolved:
             return None
         if self._runtime_slot_key(slot) == EXTERNAL_PROFILE_KEY:
-            if self.slot_print_edit_blocker(self.external_slot):
+            if self.external_rfid_context(self.reactor.monotonic()) is None:
                 return None
             profile["rfid_identified"] = True
         self._ensure_material(profile["material"], target)
@@ -3770,14 +3770,48 @@ class Box:
                 self.rfid_percent.pop(slot, None)
                 self._save_rfid_percentage(slot, None)
 
-    def _external_rfid_record(self, event):
-        blocker = self.slot_print_edit_blocker(self.external_slot)
-        if blocker:
-            self._info(self.gcode, "External spool RFID ignored: " + blocker)
+    def external_rfid_context(self, eventtime):
+        """Eligible scan context; changes invalidate an in-flight cache read."""
+        engine = self.change_engine
+        stats = self.printer.lookup_object("print_stats", None)
+        if (self.printer.is_shutdown()
+                or self.pause_resume.cancel_request_pending
+                or self.operation_depth or self.api.active is not None
+                or engine.running_operation() or engine.pending
+                or engine.resume_recovery):
+            return None
+        homing = self.printer.lookup_object("homing", None)
+        check = getattr(homing, "has_active_homing_session", None)
+        if callable(check) and check():
+            return None
+        if engine._is_print_active():
+            watch = self.printer.lookup_object("print_watch", None)
+            if (stats is None or stats.state != "paused" or watch is None
+                    or watch.no_extrusion_prompt_active
+                    or watch._paused_service(eventtime) != "motion"):
+                return None
+            phase = "paused"
+        else:
+            toolhead = self.printer.lookup_object("toolhead")
+            end, now, empty = toolhead.check_busy(eventtime)
+            if not empty or end > now:
+                return None
+            phase = "idle"
+        return (phase, getattr(stats, "print_start_time", None),
+                getattr(stats, "last_pause_time", None),
+                self.spoolman_generation,
+                self.spoolman_tokens.get(EXTERNAL_PROFILE_KEY, 0))
+
+    def _external_rfid_record(self, event, on_resolved):
+        if self.external_rfid_context(self.reactor.monotonic()) is None:
+            on_resolved("stale")
             return
-        self._apply_rfid_record(
-            EXTERNAL_PROFILE_KEY, event["record_ascii"], event["fields"]
+        accepted = self._apply_rfid_record(
+            EXTERNAL_PROFILE_KEY, event["record_ascii"], event["fields"],
+            on_resolved
         )
+        if not accepted:
+            on_resolved("invalid")
 
     def _request_spoolman_profile(
         self, slot, requested_id, record, fields, on_resolved=None
@@ -3787,6 +3821,10 @@ class Box:
         token = self.spoolman_tokens.get(slot_key, 0) + 1
         self.spoolman_tokens[slot_key] = token
         generation = self.spoolman_generation
+        external_context = None
+        if slot_key == EXTERNAL_PROFILE_KEY:
+            external_context = self.external_rfid_context(
+                self.reactor.monotonic())
         self._info(
             self.gcode,
             "%s: RFID spool ID %d, fetching from Spoolman"
@@ -3812,8 +3850,13 @@ class Box:
                     )
                     return "stale"
 
-                if (not self.is_valid_slot(display_slot)
-                        or self.slot_print_edit_blocker(display_slot)):
+                if not self.is_valid_slot(display_slot):
+                    return "stale"
+                if slot_key == EXTERNAL_PROFILE_KEY:
+                    if (external_context is None or external_context !=
+                            self.external_rfid_context(eventtime)):
+                        return "stale"
+                elif self.slot_print_edit_blocker(display_slot):
                     return "stale"
 
                 try:
@@ -3851,6 +3894,21 @@ class Box:
                         ),
                     )
                     return "applied" if applied is not None else "unmapped"
+                if (slot_key == EXTERNAL_PROFILE_KEY
+                        and self.change_engine._is_print_active()):
+                    # Spoolman links are unique: set_profile would otherwise
+                    # unlink this ID from a CFS slot assigned to the print.
+                    locked = self._print_locked_slots()
+                    candidates = (self.physical_slots if locked is None
+                                  else locked)
+                    if any(self.is_physical_slot(other)
+                           and self.profile(other)["spoolman_id"] == spool_id
+                           for other in candidates):
+                        self._warn(
+                            "Side RFID: Spoolman ID %d is assigned to "
+                            "the current print"
+                            % spool_id)
+                        return "locked"
                 vendor = filament.get("vendor")
                 vendor = vendor if isinstance(vendor, dict) else {}
                 reserve = self._clean_rfid(fields.get("reserve")).upper()
@@ -3881,7 +3939,9 @@ class Box:
                     self.gcode,
                     "%s: %s" % (self.slot_label(display_slot), message),
                 )
-                if self.snapshot.loaded_slot == display_slot:
+                if (self.snapshot.loaded_slot == display_slot and not (
+                        slot_key == EXTERNAL_PROFILE_KEY
+                        and self.change_engine._is_print_active())):
                     self.activate_spool(display_slot)
                 return "applied"
 

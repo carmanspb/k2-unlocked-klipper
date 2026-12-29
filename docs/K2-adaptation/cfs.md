@@ -45,11 +45,21 @@ A CFS unit is optional. To disable the reader, set `enabled: False` in an
 `[external_rfid_reader]` section in `printer-overrides.cfg`.
 
 Hold a tagged spool against the marked area on the side panel to scan it.
-`RFID_READER_READ` can fetch the reader's cached record for diagnostics.
-A successful scan uses the CFS material mapping and updates the spool holder
-profile even when filament is unloaded. The profile can be edited when the
-current print does not use the spool holder. The base K2 has no side-panel
-reader.
+The reader fetches on the notification and briefly retries a delayed cache
+record. It does not continuously poll the bus or query while printing or
+performing filament operations. A new scan can update the external profile
+while idle or during an ordinary settled pause; it does not remap print tools
+or change the recorded filament in the hotend.
+
+The reader returns cached records without a freshness identifier. An identical
+cached record is not applied again automatically unless the cache reports empty
+and then returns a record within the scan window. `RFID_READER_READ` can fetch
+and intentionally reapply a cached record for diagnostics when eligible.
+A notification during printing is ignored, not deferred. Whether the physical
+PA5 latch releases without a read needs printer qualification; if a subsequent
+presentation is not detected, use the diagnostic command after printing.
+A successful scan uses the CFS material mapping, even when filament is unloaded.
+The base K2 has no side-panel reader.
 
 ## Controller and profile contract
 

@@ -715,10 +715,15 @@ class Serial_485_Wrapper:
         queue.insert(index, pending)
 
     def _submit_request(
-            self, request, timeout, attempts, session=None, control=None):
+            self, request, timeout, attempts, session=None, control=None,
+            only_if_idle=False):
         with self._request_cond:
             if not self._accept_requests or self.printer.is_shutdown():
                 raise RuntimeError("serial485 transport is unavailable")
+            if only_if_idle and (self._active_request is not None
+                                 or self._request_queue
+                                 or self._request_session is not None):
+                return None
             self._ensure_request_worker()
             pending = _Serial485Request(
                 self._next_request_id(), request, timeout, attempts,
@@ -936,8 +941,8 @@ class Serial_485_Wrapper:
         self._stats["tx_bytes"] += len(wire_frame)
         return tx_end
 
-    def _send_data_with_response(
-            self, data, timeout=1.0, attempts=1, session=None):
+    def _prepare_and_submit(
+            self, data, timeout, attempts, session=None, only_if_idle=False):
         request = self._prepare_request(data)
         timeout = float(
             timeout if timeout is not None else self.default_timeout)
@@ -948,9 +953,25 @@ class Serial_485_Wrapper:
             raise ValueError("serial485 attempts must be >= 1")
         if session is None:
             session = self._session_callers.get(self._caller())
-        pending = self._submit_request(
-            request, timeout, attempts, session=session)
+        return self._submit_request(
+            request, timeout, attempts, session=session,
+            only_if_idle=only_if_idle)
+
+    def _send_data_with_response(
+            self, data, timeout=1.0, attempts=1, session=None):
+        pending = self._prepare_and_submit(data, timeout, attempts, session)
         return self._await_request_completion(pending)
+
+    def try_send_data_with_response(self, data, timeout):
+        """Offer one background request only when the bus queue is idle.
+
+        A false first return value means no transaction was queued. A true
+        value with no response means an admitted transaction timed out.
+        """
+        pending = self._prepare_and_submit(data, timeout, 1, only_if_idle=True)
+        if pending is None:
+            return False, None
+        return True, self._await_request_completion(pending)
 
     def cmd_send_data_with_response(self, data, timeout=1.0, attempts=1):
         return self._send_data_with_response(data, timeout, attempts)
