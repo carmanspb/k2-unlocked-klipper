@@ -370,7 +370,8 @@ class NozzleShakeTests(unittest.TestCase):
         fan = mock.Mock()
         fan.get_status.return_value = {'speed': .42}
         rig.printer.objects['fan'] = fan
-        rig.box.nozzle_clean = mock.Mock(side_effect=RuntimeError('wipe failed'))
+        rig.box.nozzle_clean = mock.Mock(
+            side_effect=RuntimeError('wipe failed'))
         with self.assertRaisesRegex(RuntimeError, 'wipe failed'):
             rig.box.flush_clean_snap(final_chunk=False)
         self.assertEqual(fan.fan.set_speed_from_command.call_args_list,
