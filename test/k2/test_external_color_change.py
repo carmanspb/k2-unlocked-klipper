@@ -19,6 +19,7 @@ class ExternalColorChangeTest(unittest.TestCase):
     def setUp(self):
         self.engine = BoxChangeEngine.__new__(BoxChangeEngine)
         self.engine.box = mock.Mock(external_slot=0)
+        self.engine.resume_recovery = None
         self.engine.pause_resume = SimpleNamespace(cancel_request_pending=False)
         self.engine._check_abort = mock.Mock()
         self.engine._prepare_startup_attendance = mock.Mock()

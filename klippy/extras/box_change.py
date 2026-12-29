@@ -981,6 +981,13 @@ class BoxChangeEngine:
             if self.box.is_valid_slot(slot)
             else "Filament ran out at the printhead"
         )
+        if not external and not any(
+                self.box._box_online(address) for address in self.box.drivers):
+            # Without an identified external path or an online CFS, do not
+            # attempt any runout feed. Keep the existing recovery owner.
+            return self._pause_runout(
+                gcmd, "Filament ran out; no online CFS source is available",
+                feed_tail=False)
         recovery = None
         if self.box.runout_swap_enabled:
             try:
@@ -3130,6 +3137,11 @@ class BoxChangeEngine:
 
     def _open_prompt(self, kind, tool, start=False):
         title, detail = FILAMENT_PROMPTS[kind]
+        recovery = self.resume_recovery
+        if (kind == "insert" and not start and recovery is not None
+                and recovery.target == self.box.external_slot
+                and recovery.reason.startswith("External spool ran out")):
+            detail = "Filament ran out. " + detail
         profile = getattr(self, "print_tools", {}).get(tool, {})
         if start:
             self.startup_service_temperature = self._extruder_target()
