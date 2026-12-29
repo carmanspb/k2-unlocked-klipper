@@ -2780,7 +2780,7 @@ class Box:
         end, now, empty = toolhead.check_busy(self.reactor.monotonic())
         if not empty or end > now:
             return []
-        return [
+        editable = [
             slot for slot in locked if self.is_physical_slot(slot)
             and self._box_online(self._address_slot(slot)[0])
             and self.snapshot.slot_mask & (1 << slot)
@@ -2790,6 +2790,36 @@ class Box:
             and slot not in self.rfid_busy
             and slot not in self.rfid_forced
         ]
+        if (self.external_slot in locked
+                and self._paused_external_profile_editable()):
+            editable.append(self.external_slot)
+        return editable
+
+    def _paused_external_profile_editable(self):
+        # The mapped external slot may describe the replacement, while the
+        # hotend and active spool still describe the consumed filament.
+        # Only allow the metadata save during the same settled service window.
+        if (self.printer.is_shutdown() or self.path_conflict is not None
+                or self.snapshot.filament_detected is None
+                or self.snapshot.filament_sensor_error
+                or self.api.active is not None):
+            return False
+        engine = self.change_engine
+        relevant = {engine.active_slot, self.snapshot.loaded_slot,
+                    self.path_owner}
+        if engine.pending is not None and engine.pending.print_context:
+            relevant.add(engine.pending.target)
+        if engine.resume_recovery is not None:
+            relevant.add(engine.resume_recovery.target)
+        if self.external_slot not in relevant:
+            return False
+        homing = self.printer.lookup_object("homing", None)
+        check = getattr(homing, "has_active_homing_session", None)
+        if callable(check) and check():
+            return False
+        watch = self.printer.lookup_object("print_watch", None)
+        return (watch is not None
+                and watch._paused_service(self.reactor.monotonic()) == "motion")
 
     def _check_slot_edit(self, gcmd, slot, allow_paused_save=False):
         if not gcmd.get_int("GUARD_PRINT", 0, minval=0, maxval=1):
