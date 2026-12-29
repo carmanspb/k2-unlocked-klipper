@@ -885,6 +885,7 @@ class CFSPipelineTests(unittest.TestCase):
         engine._cut_filament = motion.cut
         engine._wait_for_sensor = motion.sensor
         self.box.service_zone.service_move = motion.move
+        self.box.nozzle_clean = motion.wipe
         engine.select_slot(command, self.box.external_slot)
         self.assertEqual([c[0] for c in motion.mock_calls[:5]],
                          ['heat', 'park', 'wait', 'sensor', 'extrude'])
@@ -895,35 +896,31 @@ class CFSPipelineTests(unittest.TestCase):
         engine.unload(command)
         self.assertEqual([c[0] for c in motion.mock_calls], [
             'heat', 'park', 'wait', 'extrude', 'cut', 'park', 'extrude',
-            'move', 'move', 'move', 'sensor'])
-        self.assertEqual(motion.move.call_args_list, [
-            mock.call(x=self.box.wastebin_approach_x,
-                      velocity=self.box.clean_velocity),
-            mock.call(y=self.box.wastebin_approach_y,
-                      velocity=self.box.clean_velocity),
-            mock.call(x=150., y=150., velocity=self.box.travel_velocity)])
+            'extrude', 'extrude', 'sensor', 'wipe'])
+        self.assertEqual(
+            [call.args[1] for call in motion.extrude.call_args_list],
+            [-engine.retract_length, 2., -2., -125.])
+        motion.cut.assert_called_once_with(None)
+        motion.move.assert_not_called()
         self.assertFalse(motion.sensor.call_args.args[1])
 
-    def test_aborted_external_unload_does_not_center_or_prompt(self):
+    def test_aborted_external_unload_does_not_prompt(self):
         command = self.configure_hotend()
-        self.box.drivers.clear()
-        self.box.box_ids.clear()
         engine = self.box.change_engine
         engine._free_filament = mock.Mock()
         engine._check_abort = mock.Mock(
             side_effect=[None, RuntimeError('cancelled')])
         engine._wait_for_sensor = mock.Mock()
-        self.box.center_for_external_pull = mock.Mock()
         with self.assertRaisesRegex(RuntimeError, 'cancelled'):
             engine._unload_external(command, self.box.fault_generation)
         engine._free_filament.assert_called_once()
-        self.box.center_for_external_pull.assert_not_called()
         engine._wait_for_sensor.assert_not_called()
 
     def test_external_motion_exclusions(self):
         from extras.box_change import ChangeRequest
         command = self.configure_hotend()
         engine = self.box.change_engine
+        self.controller.sensor = True
         motion = mock.Mock()
         engine._start_heat = motion.heat
         engine._move_to_wastebin = motion.park
@@ -931,7 +928,6 @@ class CFSPipelineTests(unittest.TestCase):
         engine._relative_extrude = mock.Mock()
         engine._cutter_ready = lambda: False
         engine._wait_for_sensor = mock.Mock()
-        self.box.center_for_external_pull = mock.Mock()
         for case in ('fitted', 'printing', 'paused', 'sd', 'recovery'):
             with self.subTest(case=case):
                 if case != 'fitted':
@@ -949,13 +945,104 @@ class CFSPipelineTests(unittest.TestCase):
                 motion.reset_mock()
                 engine._load_external(command, None, self.box.fault_generation,
                                       request)
-                self.assertEqual([c[0] for c in motion.mock_calls],
-                                 ['heat', 'wait', 'park'])
+                expected = (['heat', 'park', 'wait'] if case == 'fitted'
+                            else ['heat', 'wait', 'park'])
+                self.assertEqual([c[0] for c in motion.mock_calls], expected)
                 motion.reset_mock()
                 engine._unload_external(command, self.box.fault_generation)
                 self.assertEqual([c[0] for c in motion.mock_calls],
-                                 ['heat', 'wait', 'park'])
-                self.box.center_for_external_pull.assert_not_called()
+                                 ['heat', 'park', 'wait', 'park'])
+
+    def test_external_unload_cut_and_tip_follow_raw_sensor(self):
+        command = self.configure_hotend()
+        engine = self.box.change_engine
+        motion = mock.Mock()
+        engine._start_heat_home_and_wait = motion.prepare
+        engine._move_to_wastebin = motion.park
+        engine._relative_extrude = motion.extrude
+        engine._cut_filament = motion.cut
+        engine._cutter_ready = lambda: True
+        self.box.retract_for_cut = motion.buffer
+        self.box.physical_unload = motion.rewind
+        for detected, cut, expected in (
+            (False, False, []),
+            (True, False, ['prepare', 'extrude', 'cut', 'park', 'extrude']),
+            (True, True, ['prepare', 'extrude', 'cut', 'park',
+                          'extrude', 'extrude', 'extrude']),
+        ):
+            with self.subTest(detected=detected, cut=cut):
+                motion.reset_mock()
+                self.controller.sensor = detected
+                motion.cut.return_value = cut
+                result = engine._free_filament(
+                    command, None, self.box.fault_generation,
+                    self.box.external_slot)
+                self.assertEqual(result, detected)
+                self.assertEqual([c[0] for c in motion.mock_calls], expected)
+        motion.buffer.assert_not_called()
+        motion.rewind.assert_not_called()
+
+    def test_external_unload_uses_model_chute_without_centering(self):
+        command = self.configure_hotend()
+        engine = self.box.change_engine
+        engine._start_heat = mock.Mock()
+        engine._wait_for_heat = mock.Mock()
+        engine._enter_service = mock.Mock()
+        engine._relative_extrude = mock.Mock()
+        engine._cutter_ready = lambda: True
+        self.box._clean_motion = lambda name: nullcontext()
+        zone = self.box.service_zone
+        for model, x, y, approach in (
+            ('Plus', 133., 378., 350.),
+            ('Pro', 124., 329., 300.),
+        ):
+            for fitted in (True, False):
+                with self.subTest(model=model, fitted=fitted):
+                    self.box.drivers = (
+                        {1: protocol.BoxDriver(self.controller, 1)}
+                        if fitted else {})
+                    self.box.wastebin_x, self.box.wastebin_y = x, y
+                    self.box.wastebin_approach_y = approach
+                    self.controller.sensor = True
+                    position = [100., 100., 5., 0.]
+                    zone.service_position.side_effect = lambda: position[:]
+                    def move(**kwargs):
+                        for axis, name in enumerate(('x', 'y')):
+                            if name in kwargs:
+                                position[axis] = kwargs[name]
+                    zone.service_move.side_effect = move
+                    zone.service_move.reset_mock()
+                    def cut(request):
+                        position[:2] = [10., 200.]
+                        return True
+                    engine._cut_filament = mock.Mock(side_effect=cut)
+                    def sensor(*args, **kwargs):
+                        self.assertEqual(position[:2], [x, y])
+                        self.controller.sensor = False
+                    engine._wait_for_sensor = mock.Mock(side_effect=sensor)
+                    self.assertTrue(engine._unload_external(
+                        command, self.box.fault_generation))
+                    self.assertEqual(position[:2], [x, y])
+                    self.assertEqual(zone.service_move.call_args_list, [
+                        mock.call(x=self.box.wastebin_approach_x, y=approach,
+                                  velocity=self.box.travel_velocity),
+                        mock.call(y=y, velocity=self.box.travel_velocity),
+                        mock.call(x=x, velocity=self.box.clean_velocity),
+                    ] * 2)
+
+    def test_external_unload_wait_failure_does_not_wipe(self):
+        command = self.configure_hotend()
+        self.controller.sensor = True
+        engine = self.box.change_engine
+        engine._free_filament = mock.Mock(return_value=True)
+        engine._wait_for_sensor = mock.Mock(side_effect=RuntimeError(
+            'sensor unavailable'))
+        self.box.nozzle_clean = mock.Mock()
+        with self.assertRaisesRegex(RuntimeError, 'sensor unavailable'):
+            engine.unload(command)
+        self.box.nozzle_clean.assert_not_called()
+        self.assertIn(mock.call("SET_STEPPER_ENABLE STEPPER=extruder ENABLE=1"),
+                      self.printer.gcode.run_script_from_command.mock_calls)
 
     def test_preflight_cancel_restores_only_previous_nozzle_setpoint(self):
         engine = self.box.change_engine
@@ -997,6 +1084,7 @@ class CFSPipelineTests(unittest.TestCase):
         engine._wait_for_heat = flow.wait
         engine._wait_for_sensor = flow.sensor
         flow.sensor.return_value = True
+        self.controller.sensor = True
         engine._relative_extrude = flow.feed
         target = self.box.external_slot
         request = ChangeRequest(target, None, True, False, manual_load=True)
@@ -1037,34 +1125,33 @@ class CFSPipelineTests(unittest.TestCase):
                               resume_attendance=True)
         self.assertEqual([c[0] for c in flow.mock_calls], [
             "heat", "clearance", "gcode", "park", "settle", "wait_heat",
-            "enable_sensor", "wait_sensor", "detected", "feed"])
+            "enable_sensor", "detected", "feed"])
         flow.gcode.assert_called_once_with("HOME_IF_NEEDED AXIS=XY")
-        flow.wait_sensor.assert_called_once()
+        flow.wait_sensor.assert_not_called()
         # Unconfirmed ordinary print startup keeps its existing ordering.
         flow.reset_mock()
         engine._load_external(command, request.source,
                               self.box.fault_generation, request)
         self.assertEqual([c[0] for c in flow.mock_calls], [
             "heat", "clearance", "gcode", "wait_heat", "park",
-            "enable_sensor", "wait_sensor", "detected", "feed"])
+            "enable_sensor", "detected", "feed"])
 
     def test_confirmed_external_retry_requires_fresh_sensor_before_feed(self):
+        from extras.box_change import UserStep
         for sensor in (False, None):
             with self.subTest(sensor=sensor):
                 command, engine, flow, request = (
                     self.setup_confirmed_external_load())
                 flow.detected.return_value = sensor
-                wait = flow.wait_sensor.side_effect
-                flow.wait_sensor.side_effect = lambda gcmd, detected, **kw: (
-                    wait(gcmd, detected, timeout=.05,
-                         fault_generation=kw["fault_generation"]))
-                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                with self.assertRaises(UserStep) as result:
                     engine._load_external(command, request.source,
                                           self.box.fault_generation, request,
                                           resume_attendance=True)
-                flow.detected.assert_called()
+                self.assertEqual(result.exception.prompt_kind, "insert")
+                self.assertEqual(request.last_step, "attendance")
+                flow.detected.assert_called_once_with()
                 flow.feed.assert_not_called()
-                flow.wait_sensor.assert_called_once()
+                flow.wait_sensor.assert_not_called()
 
     def test_confirmed_external_retry_abort_before_feed(self):
         for step in ("park", "settle", "wait_heat"):
@@ -1104,6 +1191,32 @@ class CFSPipelineTests(unittest.TestCase):
                                     within_resume=within_resume)
                 self.assertEqual(engine._load_external.call_args.kwargs,
                                  {"resume_attendance": expected})
+    def test_manual_load_checks_sensor_after_temperature_restore(self):
+        from extras.box_change import ChangeRequest
+        command = self.configure_hotend()
+        engine = self.box.change_engine
+        self.controller.sensor = False
+        engine._start_heat_home_and_wait = mock.Mock()
+        engine._move_to_wastebin = mock.Mock()
+        engine._start_heat = mock.Mock()
+        engine._relative_extrude = mock.Mock()
+        def wait_sensor(*args, **kwargs):
+            self.assertFalse(self.controller.sensor)
+            engine._relative_extrude.assert_not_called()
+            self.controller.sensor = True
+            return engine._wait_for_sensor.call_count == 1
+        engine._wait_for_sensor = mock.Mock(side_effect=wait_sensor)
+        def removed(*args, **kwargs):
+            self.controller.sensor = False
+        engine._wait_for_heat = mock.Mock(side_effect=removed)
+        request = ChangeRequest(self.box.external_slot, None, True, False,
+                                manual_load=True)
+        engine._load_external(command, None, self.box.fault_generation,
+                              request)
+        self.assertEqual(engine._wait_for_sensor.call_count, 2)
+        engine._wait_for_heat.assert_called_once()
+        engine._relative_extrude.assert_called_once()
+        self.assertTrue(self.controller.sensor)
 
     def test_external_only_sensor_requires_one_feed(self):
         command = self.configure_hotend()

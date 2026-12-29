@@ -4270,16 +4270,6 @@ class Box:
         zone.service_move(y=self.wastebin_approach_y,
                           velocity=self.clean_velocity)
 
-    def center_for_external_pull(self):
-        toolhead = self.printer.lookup_object("toolhead")
-        center = self.printer.lookup_object("prtouch").home_xy
-        zone = self._zone()
-        with self._clean_motion("_box_external_pull_limits"):
-            self._exit_chute(zone)
-            zone.service_move(x=center[0], y=center[1],
-                              velocity=self.travel_velocity)
-            toolhead.wait_moves()
-
     def nozzle_clean(self, scrub_pad=True, *, exit_chute=False, shake=False):
         toolhead = self.printer.lookup_object("toolhead")
         zone = self._zone()

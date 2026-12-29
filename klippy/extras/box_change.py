@@ -961,7 +961,9 @@ class BoxChangeEngine:
                 else:
                     # CFS empty plus a detected sensor is the external path.
                     heater_used = True
-                    self._unload_external(gcmd, fault_generation)
+                    wipe_after_unload = self._unload_external(
+                        gcmd, fault_generation
+                    ) and not self._is_print_active()
 
                 self._check_abort(fault_generation)
                 if heater_used and cool_nozzle:
@@ -2075,41 +2077,10 @@ class BoxChangeEngine:
         can_cut = not sensor_clear and self._cutter_ready()
         # The unload itself turns it back on once the path is clear.
         with self.box.printhead_sensor_off(after="leave"):
-            if not sensor_clear and (
-                request.retracted_source != source
-                or request.extruder_released_source != source
-            ):
-                self._start_heat_home_and_wait(
-                    gcmd,
-                    self._purge_temperature(source, None),
-                    fault_generation,
-                    request,
-                    park_at_chute=True,
-                    skip_park_if_hot=direct_cut and can_cut,
-                )
-            cut_completed = False
-            if (
-                can_cut and request.retracted_source != source
-                and self.box.filament_detected()
-            ):
-                request.last_step = "retract"
-                self._op_step("cut")
-                self.box.retract_for_cut(
-                    self.retract_length, fault_generation=fault_generation
-                )
-                request.retracted_source = source
-            if not sensor_clear and request.cut_source != source:
-                if can_cut:
-                    request.last_step = "cut"
-                    self._op_step("cut")
-                    self._check_abort(fault_generation)
-                    cut_completed = self._cut_filament(request)
-                request.cut_source = source
-            if not sensor_clear:
-                self._check_abort(fault_generation)
-                self._move_to_wastebin(request)
-                if cut_completed:
-                    self._shape_unload_tip(fault_generation)
+            self._prepare_unload(
+                gcmd, request, fault_generation, source, sensor_clear, can_cut,
+                direct_cut=direct_cut,
+            )
             request.last_step = "unload"
             self._op_step("unload")
             self._check_abort(fault_generation)
@@ -2121,6 +2092,55 @@ class BoxChangeEngine:
                     request, "extruder_released_source", source),
             )
             self._clear_active_spool(source)
+
+    def _prepare_unload(self, gcmd, request, fault_generation, source,
+                        sensor_clear, can_cut, *, direct_cut=False):
+        """Prepare the nozzle for unloading; transport follows separately."""
+        if sensor_clear:
+            return
+        if request is None or (
+            request.retracted_source != source
+            or request.extruder_released_source != source
+        ):
+            self._start_heat_home_and_wait(
+                gcmd,
+                self._purge_temperature(source, None),
+                fault_generation,
+                request,
+                park_at_chute=True,
+                skip_park_if_hot=direct_cut and can_cut,
+            )
+        cut_completed = False
+        if (can_cut and (request is None
+                        or request.retracted_source != source)
+                and self.box.filament_detected()):
+            if request is not None:
+                request.last_step = "retract"
+            self._op_step("cut")
+            if source == self.box.external_slot:
+                self._relative_extrude(
+                    "box_external_unload", -self.retract_length,
+                    self.box.retract_velocity,
+                )
+            else:
+                self.box.retract_for_cut(
+                    self.retract_length, fault_generation=fault_generation
+                )
+            if request is not None:
+                request.retracted_source = source
+        if request is None or request.cut_source != source:
+            if can_cut:
+                if request is not None:
+                    request.last_step = "cut"
+                self._op_step("cut")
+                self._check_abort(fault_generation)
+                cut_completed = self._cut_filament(request)
+            if request is not None:
+                request.cut_source = source
+        self._check_abort(fault_generation)
+        self._move_to_wastebin(request)
+        if cut_completed:
+            self._shape_unload_tip(fault_generation)
 
     def _shape_unload_tip(self, fault_generation):
         self.printer.lookup_object("toolhead").wait_moves()
@@ -2202,17 +2222,29 @@ class BoxChangeEngine:
 
     def _idle_external_service(self):
         return (
-            not self.box.drivers
-            and not self._is_print_active()
+            not self._is_print_active()
             and not self._is_print_file_command()
             and not self._is_print_paused()
             and self.resume_recovery is None
         )
 
-    def _free_filament(self, gcmd, request, fault_generation, source,
-                       park_at_chute=False):
-        """Retract, cut, and back the filament out of the extruder gears."""
+    def _free_filament(self, gcmd, request, fault_generation, source):
+        """Free normal External filament or a stranded CFS tail."""
         self._remember_hotend_filament(source)
+        if source == self.box.external_slot:
+            if not self.box.filament_detected():
+                return False
+            self._prepare_unload(
+                gcmd, request, fault_generation, source, False,
+                self._cutter_ready(),
+            )
+            self._check_abort(fault_generation)
+            self._relative_extrude(
+                "box_external_pull", -EXTERNAL_PULL_MM,
+                self.box.retract_velocity,
+            )
+            return True
+        # A stranded CFS tail follows the established manual recovery path.
         can_cut = self._cutter_ready()
         # A retry may start from a nozzle the pause cooled; the pull below
         # is an extruder move too.
@@ -2221,7 +2253,6 @@ class BoxChangeEngine:
             self._purge_temperature(source, None),
             fault_generation,
             request,
-            park_at_chute=park_at_chute,
         )
         self._op_step("cut")
         if request is None or request.retracted_source != source:
@@ -2274,14 +2305,9 @@ class BoxChangeEngine:
         else:
             source = self.box.external_slot
         with self.box.printhead_sensor_off():
-            manual = (not tail and self.pending is None
-                      and self._idle_external_service())
-            self._free_filament(gcmd, None, fault_generation, source,
-                                park_at_chute=manual)
-            if manual and self._idle_external_service():
-                self._check_abort(fault_generation)
-                self.box.center_for_external_pull()
-                self._check_abort(fault_generation)
+            prepared = self._free_filament(
+                gcmd, None, fault_generation, source)
+            self._check_abort(fault_generation)
             self._op_step("pull")
             self.gcode.run_script_from_command(
                 "SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0"
@@ -2305,6 +2331,7 @@ class BoxChangeEngine:
                 self.external_confirmed = False
                 self.box.clear_hotend_feed_pending(source)
                 self._clear_active_spool(source)
+            return bool(prepared) and not tail
 
     def _load_external(self, gcmd, source, fault_generation, request,
                        resume_attendance=False):
@@ -2336,15 +2363,22 @@ class BoxChangeEngine:
                     prompt_kind="insert",
                 )
         else:
-            temperature_changed = self._wait_for_sensor(
-                gcmd, True, timeout=EXTERNAL_WAIT,
-                fault_generation=fault_generation,
-            )
-            self._check_abort(fault_generation)
-            # Restore the planned feed temperature after manual service.
-            if temperature_changed is True:
-                self._start_heat(temperature)
-                self._wait_for_heat(gcmd, temperature, fault_generation)
+            while True:
+                self._op_step("insert")
+                temperature_changed = self._wait_for_sensor(
+                    gcmd, True, timeout=EXTERNAL_WAIT,
+                    fault_generation=fault_generation,
+                )
+                self._check_abort(fault_generation)
+                # The operator may change the nozzle target during attendance.
+                if temperature_changed is True:
+                    self._start_heat(temperature)
+                    self._wait_for_heat(gcmd, temperature, fault_generation)
+                self._check_abort(fault_generation)
+                # Standalone attendance advances on sensor arrival. If it was
+                # removed during reheating, offer the same insert wait again.
+                if self.box.filament_detected():
+                    break
         self._op_step("load", total_mm=EXTERNAL_FEED_MM)
         self._op_moving(
             0.0, EXTERNAL_FEED_MM, self.box.external_feed_velocity / 60.0
