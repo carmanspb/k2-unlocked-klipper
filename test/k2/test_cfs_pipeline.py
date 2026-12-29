@@ -480,6 +480,10 @@ class CFSPipelineTests(unittest.TestCase):
                 call.args[0].startswith("SET_FILAMENT_SENSOR"), call)
         self.assertFalse(self.box.get_status(0.)["partial_unload_available"])
         self.assertFalse(self.box.get_status(0.)["cfs_ready"])
+        for _ in range(2):
+            self.printer.reactor.now += box.IDLE_POLL
+            self.box.read_live_state(include_topology=False)
+        self.assertTrue(self.box.get_status(0.)["cfs_ready"])
 
     def test_overtravel_api_unload_uses_same_physical_operation(self):
         self.setup_overtravel()
@@ -549,6 +553,16 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertEqual(self.controller.tracking_requests, [False])
         self.assertEqual(self.controller.unload_requests, [])
         self.assertEqual(self.controller.stages, [])
+
+    def test_overtravel_unload_ack_without_verified_empty_fails(self):
+        self.setup_overtravel()
+        self.controller.drop_after_unload = True
+        with self.assertRaisesRegex(CommandError, "fresh CFS state"):
+            self.run_registered("BOX_UNLOAD")
+        self.assertEqual(self.controller.unload_requests, [1])
+        self.assertFalse(self.box.snapshot.data_ready)
+        self.assertIsNone(self.box.snapshot.loaded_slot)
+        self.assertFalse(self.box.get_status(0.)["cfs_ready"])
 
     def test_overtravel_stalled_retract_never_repositions(self):
         self.setup_overtravel()
