@@ -129,6 +129,14 @@ reports an error and can recover when the path stabilizes. Print admission
 and manual filament operations share this check. Homing, heating and
 cancellation remain independent.
 
+The sole exception is an idle, recoverable CFS overtravel fault with one
+verified partial loaded lane and no filament detected by the printhead.
+`box.partial_unload_available` lets clients offer the ordinary Unload for
+that loaded slot while `cfs_ready` is false. It does not admit load,
+printing, or RFID operations. Unload clears the controller fault and retracts
+using only the CFS transport, rechecking the inlet and printhead sensor before
+retraction. The normal startup check still confirms readiness afterwards.
+
 During a settled pause, the `paused_profile_editable_slots` status lists present
 untagged CFS slots whose assigned metadata can be edited. The ordinary
 `print_locked_slots` assignment list is unchanged, and clearing an assigned

@@ -849,7 +849,7 @@ class BoxChangeEngine:
 
     def unload(
         self, gcmd, manual=False, cfs_only=False, expected_slot=None,
-        cool_nozzle=True,
+        cool_nozzle=True, partial_recovery_slot=None,
     ):
         """Complete user-facing unload for physical or external filament.
 
@@ -862,6 +862,10 @@ class BoxChangeEngine:
             raise gcmd.error(
                 box_protocol.format_failed("Unload", exc)
             )
+        if (partial_recovery_slot is not None and
+                not self.box._partial_unload_path(live, partial_recovery_slot)):
+            raise gcmd.error("CFS partial path changed. Check the filament "
+                             "and try again.")
         if live.loaded_slot is None:
             raise gcmd.error("The loaded filament source is unknown")
         if expected_slot is not None and live.loaded_slot != expected_slot:
@@ -905,7 +909,8 @@ class BoxChangeEngine:
         wipe_after_unload = False
         self.pause_retract = None
         self.purge_retract_pending = False
-        self._remember_hotend_filament(live.loaded_slot)
+        if partial_recovery_slot is None:
+            self._remember_hotend_filament(live.loaded_slot)
         sensor = self.box.printhead_sensor_off() if physical else nullcontext()
         with sensor:
             try:
@@ -915,7 +920,8 @@ class BoxChangeEngine:
                 self._info(gcmd, "Unloading filament from %s." % label)
                 if physical:
                     source = live.loaded_slot
-                    if self.box.tail_loaded(live):
+                    if (partial_recovery_slot is None
+                            and self.box.tail_loaded(live)):
                         # The CFS cannot pull a tail back: purge it out, or
                         # with MANUAL=1 release it for the user to pull out.
                         heater_used = True
@@ -927,11 +933,14 @@ class BoxChangeEngine:
                             self._eject_tail(
                                 gcmd, None, source, fault_generation
                             )
-                    elif manual:
+                    elif manual or partial_recovery_slot is not None:
+                        # A startup fault recovery can only retract the CFS
+                        # path, never become a hot unload on changed sensor.
                         self._op_step("unload")
                         self.box.physical_unload(
-                            allow_extruder_retract=True,
+                            allow_extruder_retract=partial_recovery_slot is None,
                             fault_generation=fault_generation,
+                            partial_recovery_slot=partial_recovery_slot,
                         )
                     else:
                         heater_used = live.filament_detected is not False

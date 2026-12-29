@@ -472,7 +472,7 @@ class CFSAPITests(unittest.TestCase):
         unload = GCodeCommand(self.printer.gcode, 'BOX_UNLOAD', '', {}, False)
         self.box.cmd_unload(unload)
         self.engine.unload.assert_called_once_with(
-            unload, manual=False, cfs_only=False)
+            unload, manual=False, cfs_only=False, partial_recovery_slot=None)
 
     def test_paused_api_source_selection_keeps_existing_operation_guards(self):
         self.printer.objects["print_stats"].state = "paused"

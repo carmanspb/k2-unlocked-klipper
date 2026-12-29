@@ -1518,8 +1518,9 @@ class Box:
 
     def _unavailable_status(self):
         if not self.drivers_ready:
-            return self._startup_status()
-        return dict(cfs_ready=False, startup_phase="error",
+            return dict(self._startup_status(), partial_unload_available=False)
+        return dict(cfs_ready=False, partial_unload_available=False,
+                    startup_phase="error",
                     startup_error="Unable to read CFS status")
 
     def _empty_status(self):
@@ -1586,6 +1587,9 @@ class Box:
         slots = physical + [self._external_status(snap)]
         return {
             **self._startup_status(),
+            "partial_unload_available": (
+                self.api.active is None
+                and self.partial_unload_slot() is not None),
             "api_version": API_VERSION,
             "api_revision": API_REVISION,
             # Legacy, frozen at 1: print mapping follows
@@ -2312,6 +2316,66 @@ class Box:
             return self._startup_error or "CFS is initializing. Please wait."
         return None
 
+    def _partial_unload_path(self, snap, slot, cleared=False):
+        """One verified lane, not at the printhead, with no other busy unit."""
+        if (not self.drivers_ready or self.address_errors or not snap.data_ready
+                or snap.conflict or not self.is_physical_slot(slot)
+                or snap.loaded_slot != slot or snap.loaded_mask != 1 << slot
+                or snap.filament_detected is not False or snap.tracking
+                or self.tracking_owner is not None
+                or not snap.slot_mask & (1 << slot)
+                or snap.buffer_status != box_protocol.STATUS_OK
+                or snap.buffer_state not in (0, 1, 2)):
+            return False
+        address, local = self._address_slot(slot)
+        for unit in self.drivers:
+            if not self._box_online(unit) or unit not in self.box_ids:
+                return False
+            reply = self.box_replies.get(unit)
+            if reply is None:
+                return False
+            expected = (box_protocol.STATUS_OK, box_protocol.BOX_STATE_IDLE)
+            mask = 0
+            if unit == address:
+                mask = 1 << local
+                if not cleared:
+                    expected = (box_protocol.STATUS_OVERTRAVEL,
+                                box_protocol.BOX_STATE_ERROR)
+            if ((reply.status, reply.box_state) != expected
+                    or reply.downstream_mask != mask):
+                return False
+        return True
+
+    def partial_unload_slot(self):
+        """Advertise only the normal Unload for a recoverable startup fault."""
+        engine = self.change_engine
+        stats = self.printer.lookup_object("print_stats", None)
+        if (not self._startup_pending or not self._startup_error
+                or stats is None or self.printer.is_shutdown()
+                or self.operation_depth
+                or engine.running_operation() is not None
+                or engine.filament_prompt_open or engine.pending
+                or engine.resume_recovery or engine._is_print_active()
+                or engine._is_print_paused()
+                or self.pause_resume.cancel_request_pending):
+            return None
+        slot = self.snapshot.loaded_slot
+        if self._partial_unload_path(self.snapshot, slot):
+            return slot
+        return None
+
+    def _verify_partial_unload(self, slot, generation, cleared=False):
+        # Presence can be cached between polls; ask the actual inlet first.
+        driver, address, _local = self._driver_for_slot(slot)
+        self._require_reply(self._query_presence(address, driver),
+                            "recovery inlet query")
+        snap = self.read_live_state(include_topology=False)
+        self.check_operation_abort(generation)
+        if not self._partial_unload_path(snap, slot, cleared=cleared):
+            raise BoxError("CFS partial path changed. Check the filament "
+                           "and try again.")
+        return snap
+
     def require_cfs_ready(self):
         reason = self.startup_blocker()
         if reason:
@@ -2453,11 +2517,12 @@ class Box:
             # Any other exception from a G-code handler shuts Klipper down.
             raise error("Unable to start %s: %s" % (filename, exc))
 
-    def _require_manual_filament_operation(self, gcmd):
+    def _require_manual_filament_operation(self, gcmd, unload=False):
         try:
-            self.api.require_manual_operation()
+            recovery_slot = self.api.require_manual_operation(unload=unload)
             if self.api.active is not None:
                 raise APIError("busy", "A CFS request is already in progress")
+            return recovery_slot
         except APIError as exc:
             raise gcmd.error(str(exc))
 
@@ -2497,12 +2562,15 @@ class Box:
         self.activate_spool(slot)
 
     def cmd_unload(self, gcmd):
-        self._require_manual_filament_operation(gcmd)
+        recovery_slot = self._require_manual_filament_operation(
+            gcmd, unload=True)
         if "SLOT" in gcmd.get_command_parameters():
             raise gcmd.error("BOX_UNLOAD no longer accepts SLOT")
         manual = bool(gcmd.get_int("MANUAL", 0, minval=0, maxval=1))
         cfs_only = bool(gcmd.get_int("CFS_ONLY", 0, minval=0, maxval=1))
-        self.change_engine.unload(gcmd, manual=manual, cfs_only=cfs_only)
+        self.change_engine.unload(
+            gcmd, manual=manual, cfs_only=cfs_only,
+            partial_recovery_slot=recovery_slot)
 
     def cmd_confirm_external(self, gcmd):
         if self.change_engine._is_print_active():
@@ -6143,7 +6211,7 @@ class Box:
 
     def physical_unload(
         self, allow_extruder_retract=True, fault_generation=None,
-        extruder_released=None,
+        extruder_released=None, partial_recovery_slot=None,
     ):
         if fault_generation is None:
             fault_generation = self.fault_generation
@@ -6152,7 +6220,11 @@ class Box:
         retract_toolhead = None
         with self._operation(), self.printhead_sensor_off():
             try:
-                live = self.read_live_state(include_topology=False)
+                if partial_recovery_slot is None:
+                    live = self.read_live_state(include_topology=False)
+                else:
+                    live = self._verify_partial_unload(
+                        partial_recovery_slot, fault_generation)
                 self.check_operation_abort(fault_generation)
                 if live.loaded_slot in (-1, self.external_slot):
                     return
@@ -6250,6 +6322,10 @@ class Box:
                             UNLOAD_ESTIMATE_RATE,
                             estimated=True,
                         )
+                    if partial_recovery_slot is not None:
+                        self._verify_partial_unload(
+                            partial_recovery_slot, fault_generation,
+                            cleared=True)
                     try:
                         path_reply = driver.unload_path(
                             local, timeout=PATH_RETRACT_TIMEOUT
@@ -6267,7 +6343,8 @@ class Box:
                         stall_detail = box_protocol.motor_stall_detail(
                             address, motors
                         )
-                    if not stalled or attempt:
+                    if (not stalled or attempt
+                            or partial_recovery_slot is not None):
                         break
                     if not self.filament_retry_motion(
                         "%s stalled; moving the toolhead and trying again"
@@ -6329,6 +6406,12 @@ class Box:
                         % final.loaded_slot
                     )
                 self.check_operation_abort(fault_generation)
+                if partial_recovery_slot is not None:
+                    reply = self.box_replies.get(address)
+                    if (reply is None or reply.status != box_protocol.STATUS_OK
+                            or reply.box_state != box_protocol.BOX_STATE_IDLE
+                            or reply.downstream_mask != 0 or final.tracking):
+                        raise BoxError("CFS fault did not clear after unload")
                 self.snapshot = replace(
                     final, loaded_slot=-1, loaded_mask=0, tracking=False
                 )
