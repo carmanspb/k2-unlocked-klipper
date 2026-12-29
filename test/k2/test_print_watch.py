@@ -376,7 +376,8 @@ class PrintWatchTests(unittest.TestCase):
 
     def test_external_pause_requires_completed_lift_and_idle_path(self):
         objects = self.printer.objects
-        objects["pause_resume"].is_paused = True
+        pause = objects["pause_resume"] = PauseResume(config_for(
+            self.printer, "pause_resume", {}))
         objects["print_stats"].state = "paused"
         box = objects["box"] = mock.Mock(
             drivers_ready=True, drivers={}, operation_depth=0)
@@ -384,17 +385,20 @@ class PrintWatchTests(unittest.TestCase):
         box.change_engine.running_operation.return_value = None
         move = objects["gcode_move"] = mock.Mock()
         move.saved_states = {"PAUSE_STATE": {"last_position": [1, 2, 20]}}
-        move.last_position = [1, 2, 30]
         head = objects["toolhead"]
-        head.get_status.return_value = {"homed_axes": "xyz"}
+        position = [1., 2., 20., 0.]
+        head.get_status.return_value = {
+            "homed_axes": "xyz", "position": position}
+        pause.cmd_PAUSE(mock.Mock())
+        position[2] = 30.
         head.check_busy.return_value = (11., 10., True)
         ready = self.inspection._paused_service
         self.assertEqual(ready(0), "unavailable")
         head.check_busy.return_value = (11., 12., True)
         self.assertEqual(ready(0), "motion")
-        move.last_position[2] = 29
+        position[2] = 29
         self.assertEqual(ready(0), "unavailable")
-        move.last_position[2] = 30
+        position[2] = 30
         box.change_engine.pending = object()
         self.assertEqual(ready(0), "unavailable")
         engine = box.change_engine
@@ -404,9 +408,9 @@ class PrintWatchTests(unittest.TestCase):
         engine.filament_prompt_open = {"kind": "change", "start": False}
         engine.operation.state = "waiting"
         self.assertEqual(ready(0), "motion")
-        move.last_position[2] = 29
+        position[2] = 29
         self.assertEqual(ready(0), "unavailable")
-        move.last_position[2] = 30
+        position[2] = 30
         for state in ("running", "failed"):
             engine.operation.state = state
             self.assertEqual(ready(0), "unavailable")

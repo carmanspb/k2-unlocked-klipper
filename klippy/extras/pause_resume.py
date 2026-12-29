@@ -5,6 +5,7 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
 import logging
+import math
 
 
 class PauseResume:
@@ -17,6 +18,13 @@ class PauseResume:
         self.sd_paused = False
         self.pause_command_sent = False
         self.cancel_request_pending = False
+        self._service_reference = None
+        for event in ("homing:home_rails_begin", "homing:homing_move_begin",
+                      "toolhead:set_position", "stepper_enable:motor_off",
+                      "pause_resume:cancel_requested", "klippy:shutdown"):
+            self.printer.register_event_handler(event,
+                                                self._clear_service_reference)
+        self.printer.register_event_handler("klippy:ready", self._track_motors)
         self.printer.register_event_handler("klippy:connect",
                                             self.handle_connect)
         self.gcode.register_command("PAUSE", self.cmd_PAUSE,
@@ -36,6 +44,47 @@ class PauseResume:
                                    self._handle_resume_request)
     def handle_connect(self):
         self.v_sd = self.printer.lookup_object('virtual_sdcard', None)
+    def _clear_service_reference(self, *args):
+        self._service_reference = None
+
+    def _track_motors(self):
+        enables = self.printer.lookup_object("stepper_enable", None)
+        if enables is None:
+            return
+        for name in enables.get_steppers():
+            if name.startswith(("stepper_x", "stepper_y", "stepper_z")):
+                enables.lookup_enable(name).register_state_callback(
+                    self._service_motor_changed)
+
+    def _service_motor_changed(self, print_time, enabled):
+        if not enabled:
+            self._clear_service_reference()
+
+    def _capture_service_reference(self):
+        self._clear_service_reference()
+        move = self.printer.lookup_object("gcode_move", None)
+        head = self.printer.lookup_object("toolhead", None)
+        if move is None or head is None:
+            return
+        saved = move.saved_states.get("PAUSE_STATE")
+        state = head.get_status(self.printer.get_reactor().monotonic())
+        if (saved is not None and isinstance(state, dict)
+                and state.get("homed_axes") == "xyz"
+                and math.isfinite(state["position"][2])):
+            # SAVE_GCODE_STATE records mesh-transformed G-code coordinates.
+            # Also retain physical Z for subsequent machine-space service jogs.
+            self._service_reference = (saved, state["position"][2])
+
+    def has_service_clearance(self, head, minimum):
+        reference = self._service_reference
+        if reference is None or head.get("homed_axes") != "xyz":
+            return False
+        move = self.printer.lookup_object("gcode_move")
+        if move.saved_states.get("PAUSE_STATE") is not reference[0]:
+            return False
+        z = head["position"][2]
+        return math.isfinite(z) and z - reference[1] >= minimum
+
     def _handle_cancel_request(self, web_request):
         if self.cancel_request_pending:
             return
@@ -147,6 +196,7 @@ class PauseResume:
             return
         self.send_pause_command()
         self.gcode.run_script_from_command("SAVE_GCODE_STATE NAME=PAUSE_STATE")
+        self._capture_service_reference()
         self.is_paused = True
     def send_resume_command(self):
         if self.sd_paused:
@@ -165,6 +215,7 @@ class PauseResume:
             gcmd.respond_info("Print is not paused, resume aborted")
             return
         velocity = gcmd.get_float('VELOCITY', self.recover_velocity)
+        self._clear_service_reference()
         self.gcode.run_script_from_command(
             "RESTORE_GCODE_STATE NAME=PAUSE_STATE MOVE=1 MOVE_SPEED=%.4f"
             % (velocity))
@@ -185,6 +236,7 @@ class PauseResume:
         "Clears the current paused state without resuming the print")
     def cmd_CLEAR_PAUSE(self, gcmd):
         self.is_paused = self.pause_command_sent = False
+        self._clear_service_reference()
     cmd_CANCEL_PRINT_help = ("Cancel the current print")
     def cmd_CANCEL_PRINT(self, gcmd):
         if (self.is_sd_active() or self.sd_paused
