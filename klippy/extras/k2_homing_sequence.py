@@ -181,7 +181,7 @@ class K2Homing:
                         and stats.state in ("printing", "paused"))
                     or (sd is not None and sd.is_active()))
 
-    def ensure_service_clearance(self):
+    def ensure_service_clearance(self, require_verified=False):
         # HOME_IF_NEEDED is a no-op when XY is already referenced.
         if not self._standby() or self.homing.has_active_homing_session():
             return False
@@ -201,7 +201,9 @@ class K2Homing:
             align = self.printer.lookup_object("z_align", None)
             if align is None:
                 return False
-            if not align.bottom_prepared():
+            prepared = (align.verified_service_clearance(self.service_clearance)
+                        if require_verified else align.bottom_prepared())
+            if not prepared:
                 self._run_managed(toolhead, None, zone, homed, [], None,
                                   False, True)
         return True

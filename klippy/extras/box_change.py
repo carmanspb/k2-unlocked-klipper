@@ -3091,12 +3091,33 @@ class BoxChangeEngine:
                 return False
         if self.box.filament_detected():
             return False
+        self._prepare_startup_attendance()
+        sd.require_no_cancel()
         self.print_tools = {t["tool"]: t for t in metadata["tools"]}
         self.external_start_pending = True
         self.external_seen_empty = True
         self.external_confirmed = False
         self._open_prompt("insert", tool, start=True)
         return True
+
+    def _prepare_startup_attendance(self):
+        # The file has not started. Establish only XY and a verified bed
+        # gap; precise Z contact remains part of normal START_PRINT.
+        watch = self.printer.lookup_object("print_watch")
+        sequence = self.printer.lookup_object("k2_homing_sequence")
+        toolhead = self.printer.lookup_object("toolhead")
+        reactor = self.printer.get_reactor()
+        state = toolhead.get_status(reactor.monotonic())
+        if not watch.idle_service_clearance(state):
+            if not sequence.ensure_service_clearance(require_verified=True):
+                raise self.printer.command_error(
+                    "Cannot prepare filament service clearance")
+            self.gcode.run_script_from_command("HOME_IF_NEEDED AXIS=XY")
+        toolhead.wait_moves()
+        if not watch.idle_service_clearance(
+                toolhead.get_status(reactor.monotonic())):
+            raise self.printer.command_error(
+                "Cannot verify filament service clearance")
 
     def prompt_status(self, detected):
         prompt = self.filament_prompt_open

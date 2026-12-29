@@ -21,6 +21,7 @@ class ExternalColorChangeTest(unittest.TestCase):
         self.engine.box = mock.Mock(external_slot=0)
         self.engine.pause_resume = SimpleNamespace(cancel_request_pending=False)
         self.engine._check_abort = mock.Mock()
+        self.engine._prepare_startup_attendance = mock.Mock()
         self.engine._capture_service_origin = mock.Mock()
         self.engine._release_external = mock.Mock()
         self.engine._op_step = mock.Mock()
@@ -39,7 +40,8 @@ class ExternalColorChangeTest(unittest.TestCase):
         engine.tool_map = {0: 0, 1: 1}
         with TemporaryDirectory() as directory:
             path = Path(directory) / "colors.gcode"
-            sd = SimpleNamespace(file_position=0, file_path=lambda: path)
+            sd = SimpleNamespace(file_position=0, file_path=lambda: path,
+                                 require_no_cancel=mock.Mock())
             path.write_text("; T0\nSTART_PRINT\nT1\nT0\n")
             self.assertFalse(engine.wait_for_filament(sd))
             engine.tool_map = {0: 1, 1: 2}
@@ -67,7 +69,8 @@ class ExternalColorChangeTest(unittest.TestCase):
         large = "; thumbnail data " + "x" * (1024 * 1024) + "\n"
         with TemporaryDirectory() as directory:
             path = Path(directory) / "colors.gcode"
-            sd = SimpleNamespace(file_position=0, file_path=lambda: path)
+            sd = SimpleNamespace(file_position=0, file_path=lambda: path,
+                                 require_no_cancel=mock.Mock())
             for prefix, args, expected in (
                 ("", 'FILAMENT_SOURCE="EXTERNAL"', True),
                 ("", "filament_source='external'", True),
@@ -94,14 +97,57 @@ class ExternalColorChangeTest(unittest.TestCase):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "external.gcode"
             path.write_text("START_PRINT BED_TEMP=50\nT0\n")
-            sd = SimpleNamespace(file_position=0, file_path=lambda: path)
+            sd = SimpleNamespace(file_position=0, file_path=lambda: path,
+                                 require_no_cancel=mock.Mock())
             self.assertTrue(engine.wait_for_filament(sd))
             self.assertTrue(engine.prompt_status(False)["start"])
+            engine._prepare_startup_attendance.assert_called_once_with()
             engine.gcode.run_script_from_command.assert_not_called()
             engine.reset_print_recovery()
             self.assertFalse(engine.prompt_status(False))
             sd.file_position = 100
             self.assertFalse(engine.wait_for_filament(sd))
+
+    def test_startup_attendance_prepares_only_missing_clearance(self):
+        engine = self.engine
+        for initial in (False, True):
+            with self.subTest(initial=initial):
+                watch, sequence, head = (mock.Mock() for _ in range(3))
+                engine.printer = mock.Mock(command_error=CommandError)
+                engine.printer.lookup_object.side_effect = {
+                    "print_watch": watch, "k2_homing_sequence": sequence,
+                    "toolhead": head}.__getitem__
+                engine.gcode = mock.Mock()
+                watch.idle_service_clearance.side_effect = [initial, True]
+                BoxChangeEngine._prepare_startup_attendance(engine)
+                head.wait_moves.assert_called_once_with()
+                if initial:
+                    sequence.ensure_service_clearance.assert_not_called()
+                    engine.gcode.run_script_from_command.assert_not_called()
+                else:
+                    sequence.ensure_service_clearance.assert_called_once_with(
+                        require_verified=True)
+                    engine.gcode.run_script_from_command.assert_called_once_with(
+                        "HOME_IF_NEEDED AXIS=XY")
+                self.assertEqual(watch.idle_service_clearance.call_count, 2)
+
+    def test_startup_attendance_rejects_unverified_clearance(self):
+        engine = self.engine
+        watch, sequence, head = (mock.Mock() for _ in range(3))
+        engine.printer = mock.Mock(command_error=CommandError)
+        engine.printer.lookup_object.side_effect = {
+            "print_watch": watch, "k2_homing_sequence": sequence,
+            "toolhead": head}.__getitem__
+        engine.gcode = mock.Mock()
+        watch.idle_service_clearance.return_value = False
+        sequence.ensure_service_clearance.return_value = False
+        with self.assertRaisesRegex(CommandError, "Cannot prepare"):
+            BoxChangeEngine._prepare_startup_attendance(engine)
+        engine.gcode.run_script_from_command.assert_not_called()
+        sequence.ensure_service_clearance.return_value = True
+        with self.assertRaisesRegex(CommandError, "Cannot verify"):
+            BoxChangeEngine._prepare_startup_attendance(engine)
+        head.wait_moves.assert_called_once_with()
 
     def test_mixed_change_stops_only_after_unload_or_release(self):
         engine = self.engine

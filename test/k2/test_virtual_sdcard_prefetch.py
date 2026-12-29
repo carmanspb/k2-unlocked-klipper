@@ -124,6 +124,21 @@ class BedInspectionRetryTest(unittest.TestCase):
         sd.cmd_M24(mock.Mock())
         sd.reactor.register_timer.assert_called_once()
 
+    def test_cancel_during_preflight_clears_file_without_dispatch(self):
+        for failure in (False, True):
+            with self.subTest(failure=failure):
+                self.setUp()
+                sd = self.sd
+                sd.work_timer = None
+                sd._reset_file = mock.Mock()
+                sd._cancel_requested = mock.Mock(return_value=True)
+                result = CommandError("preflight interrupted") if failure else [True]
+                sd.printer.send_event.side_effect = [[], result]
+                sd.do_resume()
+                sd._reset_file.assert_called_once_with()
+                sd.reactor.register_timer.assert_not_called()
+                sd.gcode.run_script.assert_not_called()
+
     def test_last_command_is_dispatched_once_at_its_byte_position(self):
         for text in ("END_PRINT", "END_PRINT\n", "END_PRINT\r\n",
                      "END_PRINT\n; café", ";" + "a" * 8188 + "\nEND_PRINT"):
