@@ -119,13 +119,13 @@ class K2Homing:
     def cmd_G28(self, gcmd):
         self._home(gcmd)
 
-    cmd_HOME_FOR_PRINT_help = "Home missing XY and inspect the full Z rise"
+    cmd_HOME_FOR_PRINT_help = "Home missing axes while cooling for Z contact"
 
     def cmd_HOME_FOR_PRINT(self, gcmd):
         require_z_homing_allowed(self.printer, gcmd)
         self.gcode.run_script_from_command("M104 S0")
         self._home(gcmd, print_start=True)
-        # Profiles without bottom alignment may skip Z homing entirely.
+        # Already-homed printers still need to cool before PREPARE_PRINT_Z.
         self._wait_for_probe_temperature()
 
     def _wait_for_probe_temperature(self):
@@ -147,15 +147,10 @@ class K2Homing:
                 raise self._bed_inspection_error(error) from error
         standby = not cool_nozzle and self._standby()
         homed = toolhead.get_status(self.reactor.monotonic())["homed_axes"]
-        refresh_z = (print_start and "z" in homed
-                     and self.printer.lookup_object(
-                         "z_align", None) is not None)
         axes = [axis for axis in "yxz"
                 if gcmd.get(axis.upper(), None) is not None]
         if not axes:
             axes = [axis for axis in "yxz" if axis not in homed]
-        if refresh_z and "z" not in axes:
-            axes.append("z")
         if "z" in axes:
             require_z_homing_allowed(self.printer, gcmd)
             if not cool_nozzle:
@@ -170,7 +165,7 @@ class K2Homing:
             return
 
         self._run_managed(toolhead, probe, zone, homed, axes, inspection,
-                          cool_nozzle, standby, refresh_z, print_start)
+                          cool_nozzle, standby, print_start=print_start)
 
     def _standby(self):
         pause = self.printer.lookup_object("pause_resume", None)
@@ -209,7 +204,7 @@ class K2Homing:
         return True
 
     def _run_managed(self, toolhead, probe, zone, homed, axes, inspection,
-                     cool_nozzle, standby, refresh_z=False, print_start=False):
+                     cool_nozzle, standby, print_start=False):
         managed = self.printer.lookup_object("motor_control", None)
         if managed is not None:
             managed.wait_for_homing_ready()
@@ -227,11 +222,6 @@ class K2Homing:
                 # A motor release or protection recovery invalidates XY.
                 axes = list("yxz")
                 park = None
-            if refresh_z:
-                # Print start always inspects from the bottom. Preserve XY.
-                toolhead.wait_moves()
-                self.printer.lookup_object("z_align").invalidate_homing_state()
-                homed = homed.replace("z", "")
             self._run_sequence(toolhead, probe, zone, homed, axes,
                                inspection, cool_nozzle, standby, park)
             if owned:
@@ -302,6 +292,12 @@ class K2Homing:
         if "z" not in homed:
             self._contact_verified = False
         configured_align = self.printer.lookup_object("z_align", None)
+        # Inspect a known-Z rise only when the bed already has the gap.
+        # A later clearance or blow-off drop must not trigger a scan.
+        inspect_known_z = (
+            inspection is not None and configured_align is not None
+            and "z" in axes and "z" in homed
+            and toolhead.get_position()[2] > self.center_height)
         z_align = (configured_align
                    if "z" not in homed and (z_unknown or standby) else None)
         if not axes:
@@ -368,8 +364,17 @@ class K2Homing:
                             center_head()
                         configured_align.perform_blocking_rise(
                             travel_at=(self.center_height, center_after_scan))
+                elif (inspect_known_z
+                      and toolhead.get_position()[2] > self.center_height):
+                    with self._watch_rise(inspection) as finish:
+                        def center_after_scan():
+                            finish()
+                            center_head()
+                        configured_align.perform_known_z_rise(
+                            self.center_height,
+                            before_move=inspection.require_clear,
+                            center_head=center_after_scan)
                 else:
-                    # Repeat homes retain physical endstop protection only.
                     if toolhead.get_position()[2] > self.center_height:
                         configured_align.perform_known_z_rise(
                             self.center_height, center_head=center_head)

@@ -51,9 +51,12 @@ An explicit value still overrides it. Remove an older 25 mm override to
 avoid a separate stop. Update Klipper before installing profiles that omit
 this setting. Older Klipper versions default to 25 mm.
 
-Print start uses a full bottom-referenced rise even when Z is known.
-Manual repeat Z homing skips camera inspection and retains endstop
-monitoring. With blow-off enabled, repeat Z requests enough clearance
+Print start homes missing axes. If Z is already homed, it preserves the
+reference and skips bottom alignment; normal precise Z preparation follows.
+An explicit repeat Z home requests inspection only when the bed starts below
+the centering height (machine Z greater than that height). It keeps the Z
+reference for the approach and retains physical endstop monitoring. With
+blow-off enabled, repeat Z requests enough clearance
 to cross `blow_bed_start_z` (Z60) on the way back up. The fan starts
 when the monitored rise reaches that height without stopping. On both stock profiles, full and repeat homes keep blow-off
 running through the Z30 head move and the slower rise to Z10. Klipper
@@ -127,7 +130,7 @@ MCU trigger. Klipper reads the switches again at rest. A split result
 requires alignment. A transient hit, inconsistent samples, incomplete
 step counts or a protection error prevents XY travel. Step counts cannot
 detect physical slip or a stuck sensor. The short move leaves Z unhomed.
-Full Z homing and print-start inspection still require bottom preparation.
+Full Z homing from an unknown reference still requires bottom preparation.
 
 When XY is already homed, filament service, cutter calibration and wastebin
 travel check clearance even if the homing macro skips both axes. With known
