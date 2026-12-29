@@ -20,6 +20,7 @@ from .k2_homing_sequence import (
 )
 
 _SCRUB_ROUND_TRIPS = 3
+_STARTUP_PAD_CONTACT_MAX_DEVIATION = 3.0
 _PRE_TOUCH_SLOW_START = 15.0
 
 
@@ -1567,9 +1568,15 @@ class PRTouchEndstopWrapper:
             if prtouch_pad.plan(self, clearance, kin.limits) != line:
                 raise gcmd.error("Travel limits changed during the pad wipe.")
             wipe_z = z - self.scrub_depth
+            # Print startup cleans before establishing the precise Z frame.
+            # Only its nominal pad-contact window is wider; the measured
+            # wipe depth and mechanical travel checks remain unchanged.
+            max_deviation = (
+                _STARTUP_PAD_CONTACT_MAX_DEVIATION
+                if gcmd.get_command() == "PREPARE_PRINT_Z"
+                else self.home_contact_max_deviation)
             if not (self.z_position < wipe_z
-                    and abs(z - self.position_endstop)
-                    <= self.home_contact_max_deviation
+                    and abs(z - self.position_endstop) <= max_deviation
                     and z + self.sample_retract_dist <= clearance):
                 self._zone_manual_move(
                     [None, None, travel_z], self.lift_speed)
