@@ -734,6 +734,61 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertTrue(engine.resume_recovery.automatic)
         self.assertFalse(self.box.profile(0)['material'])
 
+    def test_external_runout_opens_native_attendance_with_reason(self):
+        for fitted in (False, True):
+            with self.subTest(fitted=fitted):
+                command = self.configure_hotend()
+                engine = self.box.change_engine
+                self.box.last_loaded_slot = self.box.external_slot
+                self.box.drivers = ({1: protocol.BoxDriver(self.controller, 1)}
+                                    if fitted else {})
+                self.controller.sensor = False
+                self.box.pause_resume.is_paused = True
+                with mock.patch.object(self.box, 'pause_print',
+                                       return_value=True), \
+                        mock.patch.object(engine, '_feed_runout_tail') as tail:
+                    engine.runout(command)
+                    tail.assert_called_once_with(command)
+                prompt = engine.prompt_status(False)
+                self.assertEqual(prompt['kind'], 'insert')
+                self.assertEqual(prompt['title'], 'Insert filament')
+                self.assertTrue(prompt['detail'].startswith(
+                    'Filament ran out. '))
+                self.assertFalse(prompt['ready'])
+                for action in (
+                        'prompt_begin Insert filament',
+                        'prompt_text ' + prompt['detail'],
+                        'prompt_button Continue print|RESUME|primary',
+                        'prompt_button Cancel print|CANCEL_PRINT|error',
+                        'prompt_show'):
+                    engine.gcode.respond_raw.assert_any_call(
+                        '// action:' + action)
+                self.assertEqual(engine.resume_recovery.target,
+                                 self.box.external_slot)
+                engine.clear_resume_recovery()
+
+    def test_runout_without_online_source_blocks_without_feed(self):
+        command = self.configure_hotend()
+        engine = self.box.change_engine
+        for slot in (-1, 0):
+            with self.subTest(slot=slot):
+                self.box.last_loaded_slot = slot
+                self.box.box_misses[1] = 100
+                self.box.pause_resume.is_paused = True
+                with mock.patch.object(self.box, 'pause_print',
+                                       return_value=True), \
+                        mock.patch.object(
+                            engine, '_feed_runout_tail') as tail, \
+                        mock.patch.object(self.box, 'runout_recovery') as read:
+                    self.assertFalse(engine.runout(command))
+                    tail.assert_not_called()
+                    read.assert_not_called()
+                self.assertTrue(engine.recovery_status()['blocked'])
+                self.assertIn('no online CFS',
+                              engine.recovery_status()['reason'])
+                self.assertIsNone(engine.filament_prompt_open)
+                engine.clear_resume_recovery()
+
     def test_external_preparation_does_not_create_cfs_runout_identity(self):
         stats = self.printer.objects['print_stats']
         stats.state, stats.print_start_time = 'printing', 100.
