@@ -784,6 +784,8 @@ class BoxChangeEngine:
 
         try:
             self._check_abort(fault_generation)
+            if within_resume:
+                self._close_accepted_external_prompt(request, live)
             if request.kind == "runout":
                 if request.runout_recovery:
                     if request.last_step != "restore":
@@ -1603,9 +1605,10 @@ class BoxChangeEngine:
         recovery = self.resume_recovery
         if recovery is None:
             return True
-        if self.filament_prompt_open and not self.prompt_status(
+        prompt = self.filament_prompt_open
+        if prompt and not self.prompt_status(
                 self.box.filament_detected())["ready"]:
-            raise gcmd.error(self.filament_prompt_open["detail"])
+            raise gcmd.error(prompt["detail"])
         if not retry or not recovery.automatic or recovery.target is None:
             raise gcmd.error(self.recovery_instruction())
         if not self._is_print_paused():
@@ -1655,8 +1658,37 @@ class BoxChangeEngine:
                 self.gcode.run_script_from_command(
                     "M104 S%g" % self.box.pause_standby_temperature
                 )
+                self._restore_external_attendance(prompt, recovery.target)
             raise
         return True
+
+    def _close_accepted_external_prompt(self, request, live):
+        # The resume owner has begun the operation with a fresh sensor
+        # snapshot. Heating and loading now own their operation status.
+        prompt = self.filament_prompt_open
+        if (request.target == self.box.external_slot and prompt
+                and not prompt["start"] and prompt["kind"] in (
+                    "insert", "change")
+                and self.prompt_status(live.filament_detected)["ready"]):
+            self._close_filament_prompt()
+
+    def _restore_external_attendance(self, previous, target):
+        # Do not restore an obsolete insert request on an unrelated failure.
+        # If the sensor is unavailable, preserve the original retry error.
+        request = self.pending
+        if (not previous or previous["start"]
+                or previous["kind"] not in ("insert", "change")
+                or target != self.box.external_slot
+                or self.filament_prompt_open or self.resume_recovery is None
+                or request is None or request.target != target):
+            return
+        detected, error = self.box.get_filament_sensor_state()
+        if error:
+            return
+        if detected is False:
+            self._show_filament_prompt(request, "insert")
+        elif detected is True and self.external_released:
+            self._show_filament_prompt(request, "change")
 
     def recovery_instruction(self):
         """Why RESUME is refused, and what it needs first."""
@@ -2274,18 +2306,28 @@ class BoxChangeEngine:
             self._move_to_wastebin(request)
         self.box.enable_filament_sensor()
         self._op_step("insert")
-        temperature_changed = self._wait_for_sensor(
-            gcmd,
-            True,
-            timeout=EXTERNAL_WAIT,
-            fault_generation=fault_generation,
-        )
-        self._check_abort(fault_generation)
-        # The operator may have changed the nozzle target during attendance.
-        # Restore the planned feed temperature before automatic extrusion.
-        if temperature_changed is True:
-            self._start_heat(temperature)
-            self._wait_for_heat(gcmd, temperature, fault_generation)
+        if request.print_context:
+            # The user confirmed the earlier prompt, but the sensor can
+            # change during reheating and service travel. Never feed until
+            # revalidated; a new wait must ask for attendance again.
+            self._check_abort(fault_generation)
+            if not self.box.filament_detected():
+                request.last_step = "attendance"
+                raise UserStep(
+                    "The External spool has no filament",
+                    INSERT_EXTERNAL_ACTION,
+                    prompt_kind="insert",
+                )
+        else:
+            temperature_changed = self._wait_for_sensor(
+                gcmd, True, timeout=EXTERNAL_WAIT,
+                fault_generation=fault_generation,
+            )
+            self._check_abort(fault_generation)
+            # Restore the planned feed temperature after manual service.
+            if temperature_changed is True:
+                self._start_heat(temperature)
+                self._wait_for_heat(gcmd, temperature, fault_generation)
         self._op_step("load", total_mm=EXTERNAL_FEED_MM)
         self._op_moving(
             0.0, EXTERNAL_FEED_MM, self.box.external_feed_velocity / 60.0
