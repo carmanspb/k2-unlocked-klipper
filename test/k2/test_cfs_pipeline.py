@@ -620,7 +620,8 @@ class CFSPipelineTests(unittest.TestCase):
                 self.box.pause_resume.is_paused = True
                 with mock.patch.object(self.box, 'pause_print',
                                        return_value=True), \
-                        mock.patch.object(engine, '_feed_runout_tail') as tail, \
+                        mock.patch.object(
+                            engine, '_feed_runout_tail') as tail, \
                         mock.patch.object(self.box, 'runout_recovery') as read:
                     self.assertFalse(engine.runout(command))
                     tail.assert_not_called()
