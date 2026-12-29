@@ -84,13 +84,13 @@ inspection immediately before moving the head to `home_xy`. Set
 The auxiliary fan starts independently at `[z_align]`'s `blow_bed_start_z`
 (60 mm on K2 Plus and Pro).
 
-On K2 profiles with bottom alignment, `HOME_FOR_PRINT` always establishes
-Z from the bottom, even when Z was already referenced. This gives Print Watch
-one full inspection window per print start. Known XY axes can be reused.
-A manual repeat `G28 Z` keeps the existing reference for the approach and
-uses physical endstop protection without opening a camera window. Precise
-preparation, pad cleaning and pause/resume travel do not start a second
-inspection. Missing Z still requires an initial home.
+On K2 profiles with bottom alignment, `HOME_FOR_PRINT` establishes Z
+from the bottom and requests inspection only if Z is unhomed. Known axes
+are reused without forcing a full descent. An explicit repeat `G28 Z`
+keeps the existing reference and requests inspection when the bed starts
+below the centering height. This covers only the available rise before
+centering, not a full sweep. Precise preparation, pad cleaning and
+pause/resume travel do not start a second inspection.
 
 `G28` requests that include Z turn off nozzle heating when the measured
 temperature or target exceeds `probe_max_temperature` (150 C by default).

@@ -5024,6 +5024,21 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             axis = rail.get_name().removeprefix("stepper_")
             self._xy_home_pass.pop(axis, None)
 
+    def _xy_homing_protection_message(self, axis, pass_number, name, fault,
+                                      driver_off):
+        stalled = bool(fault["frame_status"] & FRAME_STATUS_STALL)
+        label = "%s motor %sprotection fault" % (
+            name.upper(), "reported a stall and " if stalled else "")
+        message = "XY homing stopped: %s%s before %s homing pass %d." % (
+            format_fault_detail(label, fault),
+            "; driver is off" if driver_off else "", axis.upper(), pass_number)
+        # A reported stall or tracking fault suggests blocked movement but
+        # does not establish its cause or a physical axis on CoreXY.
+        if stalled or fault["error_code"] & (1 << 8):
+            message += (" Check for toolhead obstruction or binding"
+                        " before retrying.")
+        return message
+
     def _guard_xy_homing_move(self, hmove):
         if hmove is None:
             return
@@ -5074,14 +5089,16 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                for name in ("x", "y")})
         for name in ("x", "y"):
             state = controls[name]
-            if (not state["controller_enabled"]
-                    or not state["driver_enabled"]):
-                raise self.printer.command_error(
-                    "%s motor driver is off before %s homing pass %d"
-                    % (name.upper(), axis.upper(), pass_number))
+            driver_off = (not state["controller_enabled"]
+                          or not state["driver_enabled"])
             if protections[name]["has_error"]:
                 raise self.printer.command_error(
-                    "%s motor protection fault before %s homing pass %d"
+                    self._xy_homing_protection_message(
+                        axis, pass_number, name, protections[name],
+                        driver_off))
+            if driver_off:
+                raise self.printer.command_error(
+                    "%s motor driver is off before %s homing pass %d"
                     % (name.upper(), axis.upper(), pass_number))
         # First X contact follows Y contact; a Y stall may still be latched.
         # A second contact may retain the first contact's stall on either
