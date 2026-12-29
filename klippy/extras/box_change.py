@@ -3091,7 +3091,8 @@ class BoxChangeEngine:
                 return False
         if self.box.filament_detected():
             return False
-        self._prepare_startup_attendance()
+        sd.require_no_cancel()
+        self._prepare_startup_attendance(sd)
         sd.require_no_cancel()
         self.print_tools = {t["tool"]: t for t in metadata["tools"]}
         self.external_start_pending = True
@@ -3100,7 +3101,7 @@ class BoxChangeEngine:
         self._open_prompt("insert", tool, start=True)
         return True
 
-    def _prepare_startup_attendance(self):
+    def _prepare_startup_attendance(self, sd):
         # The file has not started. Establish only XY and a verified bed
         # gap; precise Z contact remains part of normal START_PRINT.
         watch = self.printer.lookup_object("print_watch")
@@ -3118,6 +3119,19 @@ class BoxChangeEngine:
                 toolhead.get_status(reactor.monotonic())):
             raise self.printer.command_error(
                 "Cannot verify filament service clearance")
+        sd.require_no_cancel()
+        center = self.printer.lookup_object("prtouch").home_xy
+        position = toolhead.get_position()
+        if any(abs(actual - target) > .01 for actual, target in
+               zip(position[:2], center)):
+            zone = self.printer.lookup_object("extended_zone_transform")
+            sequence._move(toolhead, zone, [*center, None],
+                           sequence.xy_service_speed)
+            sd.require_no_cancel()
+            if not watch.idle_service_clearance(
+                    toolhead.get_status(reactor.monotonic())):
+                raise self.printer.command_error(
+                    "Cannot verify filament service clearance")
 
     def prompt_status(self, detected):
         prompt = self.filament_prompt_open
