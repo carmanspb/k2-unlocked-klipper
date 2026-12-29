@@ -166,6 +166,7 @@ CLEAN_SHAKE_VELOCITY = 400.0
 DEFAULT_FILAMENT_RETRY_MOVES = "Y350, X300, Y50, X50"
 
 SNAP_RETRACT_MM = 1.2
+SNAP_WIPE_FAN_SPEED = 30.0 / 255.0
 
 CUT_SAFE_Z = 2.0
 CUT_LIMIT_VELOCITY = 800
@@ -767,7 +768,7 @@ class Box:
             "snap_fan_speed", 1.0, minval=0.0, maxval=1.0
         )
         self.snap_fan_dwell_ms = config.getint(
-            "snap_fan_dwell_ms", 2000, minval=0
+            "snap_fan_dwell_ms", 5000, minval=0
         )
         self.pre_cut_x = config.getfloat("pre_cut_pos_x", 10.0)
         self.cut_x = config.getfloat("cut_pos_x", None)
@@ -4235,12 +4236,13 @@ class Box:
         fan = self.printer.lookup_object("fan")
         saved = fan.get_status(self.reactor.monotonic())["speed"]
         restore = saved if restore is None else restore
-        setter = fan.fan.set_speed_from_command
+        def set_speed(value):
+            fan.fan.set_speed_from_command(max(0.0, min(float(value), 1.0)))
         try:
-            setter(max(0.0, min(float(speed), 1.0)))
-            yield
+            set_speed(speed)
+            yield set_speed
         finally:
-            setter(max(0.0, min(float(restore), 1.0)))
+            set_speed(restore)
 
     def _zone(self):
         return self.service_zone
@@ -4402,7 +4404,7 @@ class Box:
         try:
             with self.part_fan_override(
                 self.snap_fan_speed, restore=fan_after
-            ):
+            ) as set_fan_speed:
                 self.gcode.run_script_from_command(
                     "G4 P%d" % dwell
                 )
@@ -4412,6 +4414,11 @@ class Box:
                     % (SNAP_RETRACT_MM, self.retract_velocity)
                 )
                 toolhead.wait_moves()
+                # Cool the blob at full speed, then lower the airflow for
+                # release across the scraper. The fan guard restores the
+                # caller's requested speed after the wipe (including full
+                # cooling before a lower final print temperature).
+                set_fan_speed(min(self.snap_fan_speed, SNAP_WIPE_FAN_SPEED))
                 # Automatic shaking belongs only to the final purge chunk.
                 self.nozzle_clean(
                     scrub_pad=final_chunk or (

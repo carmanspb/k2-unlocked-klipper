@@ -322,6 +322,63 @@ class NozzleShakeTests(unittest.TestCase):
         if canceled:
             raise RuntimeError('canceled')
 
+    def test_purge_cooling_reduces_fan_before_real_wipe_and_restores(self):
+        for model in MODELS:
+            for final_chunk, fan_after in ((False, 0.), (True, 1.),
+                                           (True, None)):
+                with self.subTest(model=model, final=final_chunk,
+                                  restore=fan_after):
+                    rig = self.rig(model)
+                    rig.position[:2] = [rig.box.wastebin_x,
+                                        rig.box.wastebin_y]
+                    events = []
+                    speed = .37
+                    def set_speed(value):
+                        nonlocal speed
+                        speed = value
+                        events.append(('fan', value))
+                    rig.printer.objects['fan'] = SimpleNamespace(
+                        get_status=lambda _now: {'speed': speed},
+                        fan=SimpleNamespace(set_speed_from_command=set_speed))
+                    def run(script):
+                        if script.startswith(('G4 ', 'G1 E-')):
+                            events.append(('gcode', script, speed))
+                        rig.run(script)
+                    rig.printer.gcode.run_script_from_command.side_effect = run
+                    downstream = rig.zone.next_transform
+                    def move(target, velocity):
+                        events.append(('motion', speed))
+                        rig.move(target, velocity)
+                    downstream.move.side_effect = move
+                    rig.box.flush_clean_snap(final_chunk=final_chunk,
+                                             fan_after=fan_after)
+                    self.assertEqual(events[:4], [
+                        ('fan', 1.), ('gcode', 'G4 P5000', 1.),
+                        ('gcode', 'G1 E-1.2 F3000', 1.),
+                        ('fan', 30. / 255.),
+                    ])
+                    self.assertTrue(rig.moves)
+                    self.assertTrue(all(e == ('motion', 30. / 255.)
+                                        for e in events[4:-1]))
+                    self.assertEqual(events[-1], ('fan', .37 if
+                                                  fan_after is None else
+                                                  fan_after))
+
+    def test_custom_cooling_and_failure_restore(self):
+        rig = self.rig(snap_fan_speed=.05, snap_fan_dwell_ms=123,
+                       intermediate_release_dwell_ms=456)
+        fan = mock.Mock()
+        fan.get_status.return_value = {'speed': .42}
+        rig.printer.objects['fan'] = fan
+        rig.box.nozzle_clean = mock.Mock(side_effect=RuntimeError('wipe failed'))
+        with self.assertRaisesRegex(RuntimeError, 'wipe failed'):
+            rig.box.flush_clean_snap(final_chunk=False)
+        self.assertEqual(fan.fan.set_speed_from_command.call_args_list,
+                         [mock.call(.05), mock.call(.05), mock.call(.42)])
+        rig.printer.gcode.run_script_from_command.assert_any_call('G4 P456')
+        rig.printer.gcode.run_script_from_command.assert_called_with(
+            'RESTORE_GCODE_STATE NAME=_box_snap_clean MOVE=0')
+
     def test_only_the_final_purge_chunk_shakes(self):
         rig = self.rig(clean_shake=True, snap_fan_dwell_ms=0)
         rig.box.part_fan_override = mock.MagicMock()
