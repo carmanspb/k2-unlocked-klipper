@@ -181,6 +181,151 @@ class CFSAPITests(unittest.TestCase):
                                       self.api.profile, edit)
         self.assertEqual(self.box.profile(0)["color"], "#654321")
 
+    def _external_pause(self):
+        from extras.print_watch import load_config
+        from test_thermal_supervision import config_for
+        objects = self.printer.objects
+        objects["webhooks"] = mock.Mock()
+        watch = objects["print_watch"] = load_config(
+            config_for(self.printer, "print_watch", {}))
+        objects["print_stats"].state = "paused"
+        objects["print_stats"].print_start_time = 50.
+        objects["print_stats"].info_current_layer = 2
+        self.box.pause_resume.is_paused = True
+        head = objects["toolhead"]
+        head.get_status.return_value = {
+            "homed_axes": "xyz", "position": [10., 20., 30., 0.]}
+        head.check_busy.return_value = (0., 100., True)
+        objects["gcode_move"] = SimpleNamespace(
+            saved_states={"PAUSE_STATE": {"last_position": [1, 2, 20]}},
+            last_position=[10, 20, 30])
+        ext = self.box.external_slot
+        self.engine.mapping_filename = "mapped.gcode"
+        self.engine.tool_map = {0: ext, 1: 0}
+        self.engine.active_tool, self.engine.active_slot = 0, ext
+        self.engine.parsed_epoch = 50.
+        self.engine.temp_print = [215, 225]
+        self.box.snapshot = lifecycle.box.BoxSnapshot(
+            data_ready=True, loaded_slot=ext, slot_mask=1,
+            filament_detected=True)
+        return ext, watch
+
+    def _external_profile_edit(self):
+        current = self.api.profile(dict(api_version=1, slot="external"))
+        return dict(api_version=1, slot="external",
+                    topology=current["topology"],
+                    if_revision=current["revision"],
+                    changes={"material": "PETG", "color": "#654321",
+                             "target_temp": 245})
+
+    def test_settled_external_profile_save_preserves_active_identity(self):
+        slot, watch = self._external_pause()
+        self.box.set_profile(slot, dict(
+            material="PLA", color="#112233", spoolman_id=17))
+        self.box.set_hotend_filament(slot, 215)
+        old = self.box.hotend_filament()
+        self.box.last_loaded_slot = slot
+        self.box._set_active_spool = mock.Mock()
+        self.assertEqual(watch._paused_service(0.), "motion")
+        self.assertEqual(self.box.get_status(0.)[
+            "paused_profile_editable_slots"], [0, slot])
+        saved = self.api.profile(self._external_profile_edit())["profile"]
+        self.assertEqual(saved["material"], "PETG")
+        self.assertEqual(saved["target_temperature"], 245)
+        self.assertEqual(self.box.profile(slot)["spoolman_id"], 17)
+        self.assertEqual(self.engine._effective_temp(slot), 215)
+        self.assertEqual(self.box.hotend_filament(), old)
+        self.assertEqual(self.box.last_loaded_slot, slot)
+        self.assertEqual(self.engine.tool_map, {0: slot, 1: 0})
+        self.box._set_active_spool.assert_not_called()
+
+        command = GCodeCommand(self.printer.gcode, "", "", {
+            "SLOT": str(slot), "GUARD_PRINT": "1",
+            "MATERIAL": "PETG", "COLOR": "123456", "SPOOLMAN_ID": "18",
+        }, False)
+        self.box.cmd_slot_set(command)
+        self.assertEqual(self.box.profile(slot)["spoolman_id"], 18)
+        self.assertEqual(self.box.hotend_filament(), old)
+        self.box._set_active_spool.assert_not_called()
+        with self.assertRaisesRegex(CommandError, "assigned"):
+            self.box.cmd_slot_clear(command)
+        self.assertEqual(self.box.get_status(0.)["print_locked_slots"],
+                         [0, slot])
+
+    def test_external_profile_save_requires_current_settled_service(self):
+        slot, watch = self._external_pause()
+        objects = self.printer.objects
+        engine = self.engine
+        pause = self.box.pause_resume
+        busy = objects["toolhead"].check_busy
+        for label, obj, attr, invalid in (
+            ("printing", objects["print_stats"], "state", "printing"),
+            ("unsettled", pause, "is_paused", False),
+            ("cancel", pause, "cancel_request_pending", True),
+            ("motion", busy, "return_value", (101., 100., False)),
+            ("operation", self.box, "operation_depth", 1),
+            ("unhomed", objects["toolhead"].get_status, "return_value",
+             {"homed_axes": "xy"}),
+            ("no clearance", objects["gcode_move"], "last_position",
+             [10, 20, 21]),
+            ("bed blocked", watch, "blocked", True),
+            ("sensor unavailable", self.box, "snapshot",
+             lifecycle.box.BoxSnapshot(
+                 data_ready=True, loaded_slot=slot, slot_mask=1)),
+            ("path conflict", self.box, "path_conflict", ([1], "conflict")),
+            ("shutdown", self.printer, "shutdown", "fault"),
+        ):
+            with self.subTest(label=label), mock.patch.object(
+                    obj, attr, invalid):
+                self.assertNotIn(slot,
+                                 self.box._paused_profile_editable_slots())
+                edit = self._external_profile_edit()
+                self.assert_error("busy" if label == "operation"
+                                  else "print_slot_locked",
+                                  self.api.profile, edit)
+        # A mapped future spool is not the current or recovery target.
+        engine.active_slot = 0
+        self.box.snapshot = lifecycle.box.BoxSnapshot(
+            data_ready=True, loaded_slot=0, slot_mask=1,
+            filament_detected=True)
+        self.assertNotIn(slot, self.box._paused_profile_editable_slots())
+        self.assert_error("print_slot_locked", self.api.profile,
+                          self._external_profile_edit())
+
+    def test_external_replacement_target_is_editable_only_while_waiting(self):
+        from extras.box_change import ChangeRequest, ResumeRecovery
+        slot, watch = self._external_pause()
+        engine = self.engine
+        engine.active_slot = 0
+        engine.tool_map = {0: 0}
+        self.box.snapshot = lifecycle.box.BoxSnapshot(
+            data_ready=True, loaded_slot=-1, filament_detected=False)
+        engine.resume_recovery = ResumeRecovery(slot, "replace", True,
+                                                 "Insert filament")
+        engine.filament_prompt_open = {"kind": "insert", "start": False}
+        self.assertEqual(watch._paused_service(0.), "motion")
+        self.assertEqual(self.box._paused_profile_editable_slots(), [slot])
+        engine.pending = ChangeRequest(slot, 0, True, True,
+                                       last_step="attendance")
+        engine.operation = SimpleNamespace(state="waiting")
+        self.assertEqual(watch._paused_service(0.), "motion")
+        self.assertEqual(self.box._paused_profile_editable_slots(), [slot])
+        self.assertEqual(self.api.profile(self._external_profile_edit())[
+            "profile"]["material"], "PETG")
+        engine.operation.state = "running"
+        self.assertNotIn(slot, self.box._paused_profile_editable_slots())
+        self.assert_error("busy", self.api.profile,
+                          self._external_profile_edit())
+
+    def test_initial_external_insert_save_stays_unlocked(self):
+        slot = self.box.external_slot
+        self.engine.filament_prompt_open = {"kind": "insert", "start": True}
+        self.engine.external_start_pending = True
+        self.assertEqual(self.box._print_locked_slots(), [])
+        self.assertEqual(self.box._paused_profile_editable_slots(), [])
+        self.assertEqual(self.api.profile(self._external_profile_edit())[
+            "profile"]["material"], "PETG")
+
     def test_paused_runout_reserves_the_recovery_slot_on_another_unit(self):
         self.box.drivers[4] = mock.Mock()
         self.box.box_ids[4] = bytes(range(12, 24))

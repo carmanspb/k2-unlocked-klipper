@@ -44,6 +44,7 @@ class ExternalColorChangeTest(unittest.TestCase):
                                  require_no_cancel=mock.Mock())
             path.write_text("; T0\nSTART_PRINT\nT1\nT0\n")
             self.assertFalse(engine.wait_for_filament(sd))
+            engine._prepare_startup_attendance.assert_not_called()
             engine.tool_map = {0: 1, 1: 2}
             path.write_text("START_PRINT FILAMENT_SOURCE=EXTERNAL\nT1\n")
             self.assertTrue(engine.wait_for_filament(sd))
@@ -57,6 +58,9 @@ class ExternalColorChangeTest(unittest.TestCase):
             self.assertFalse(engine.wait_for_filament(sd))
             self.assertFalse(engine.prompt_status(True))
             engine.gcode.respond_raw.assert_called_with("// action:prompt_end")
+            engine._prepare_startup_attendance.reset_mock()
+            self.assertFalse(engine.wait_for_filament(sd))
+            engine._prepare_startup_attendance.assert_not_called()
 
     def test_start_source_precedence_with_physical_map(self):
         engine = self.engine
@@ -101,7 +105,7 @@ class ExternalColorChangeTest(unittest.TestCase):
                                  require_no_cancel=mock.Mock())
             self.assertTrue(engine.wait_for_filament(sd))
             self.assertTrue(engine.prompt_status(False)["start"])
-            engine._prepare_startup_attendance.assert_called_once_with()
+            engine._prepare_startup_attendance.assert_called_once_with(sd)
             engine.gcode.run_script_from_command.assert_not_called()
             engine.reset_print_recovery()
             self.assertFalse(engine.prompt_status(False))
@@ -110,30 +114,48 @@ class ExternalColorChangeTest(unittest.TestCase):
 
     def test_startup_attendance_prepares_only_missing_clearance(self):
         engine = self.engine
-        for initial in (False, True):
-            with self.subTest(initial=initial):
-                watch, sequence, head = (mock.Mock() for _ in range(3))
-                engine.printer = mock.Mock(command_error=CommandError)
-                engine.printer.lookup_object.side_effect = {
-                    "print_watch": watch, "k2_homing_sequence": sequence,
-                    "toolhead": head}.__getitem__
-                engine.gcode = mock.Mock()
-                watch.idle_service_clearance.side_effect = [initial, True]
-                BoxChangeEngine._prepare_startup_attendance(engine)
-                head.wait_moves.assert_called_once_with()
-                if initial:
-                    sequence.ensure_service_clearance.assert_not_called()
-                    engine.gcode.run_script_from_command.assert_not_called()
-                else:
-                    sequence.ensure_service_clearance.assert_called_once_with(
-                        require_verified=True)
-                    run = engine.gcode.run_script_from_command
-                    run.assert_called_once_with("HOME_IF_NEEDED AXIS=XY")
-                self.assertEqual(watch.idle_service_clearance.call_count, 2)
+        for center in ((175., 175.), (150., 150.)):
+            for initial, at_center in ((False, True), (True, True),
+                                       (True, False)):
+                with self.subTest(center=center, initial=initial,
+                                  at_center=at_center):
+                    watch, sequence, head, zone = (
+                        mock.Mock() for _ in range(4))
+                    sd = mock.Mock()
+                    engine.printer = mock.Mock(command_error=CommandError)
+                    engine.printer.lookup_object.side_effect = {
+                        "print_watch": watch, "k2_homing_sequence": sequence,
+                        "toolhead": head, "extended_zone_transform": zone,
+                        "prtouch": SimpleNamespace(home_xy=center),
+                    }.__getitem__
+                    engine.gcode = mock.Mock()
+                    watch.idle_service_clearance.side_effect = (
+                        [initial, True] if at_center else [initial, True, True])
+                    head.get_position.return_value = [
+                        *(center if at_center else (30., 40.)), 20., 0.]
+                    BoxChangeEngine._prepare_startup_attendance(engine, sd)
+                    head.wait_moves.assert_called_once_with()
+                    if initial:
+                        sequence.ensure_service_clearance.assert_not_called()
+                        engine.gcode.run_script_from_command.assert_not_called()
+                    else:
+                        clearance = sequence.ensure_service_clearance
+                        clearance.assert_called_once_with(require_verified=True)
+                        run = engine.gcode.run_script_from_command
+                        run.assert_called_once_with("HOME_IF_NEEDED AXIS=XY")
+                    if at_center:
+                        sequence._move.assert_not_called()
+                    else:
+                        sequence._move.assert_called_once_with(
+                            head, zone, [*center, None],
+                            sequence.xy_service_speed)
+                    self.assertEqual(watch.idle_service_clearance.call_count,
+                                     2 if at_center else 3)
 
     def test_startup_attendance_rejects_unverified_clearance(self):
         engine = self.engine
         watch, sequence, head = (mock.Mock() for _ in range(3))
+        sd = mock.Mock()
         engine.printer = mock.Mock(command_error=CommandError)
         engine.printer.lookup_object.side_effect = {
             "print_watch": watch, "k2_homing_sequence": sequence,
@@ -142,12 +164,42 @@ class ExternalColorChangeTest(unittest.TestCase):
         watch.idle_service_clearance.return_value = False
         sequence.ensure_service_clearance.return_value = False
         with self.assertRaisesRegex(CommandError, "Cannot prepare"):
-            BoxChangeEngine._prepare_startup_attendance(engine)
+            BoxChangeEngine._prepare_startup_attendance(engine, sd)
         engine.gcode.run_script_from_command.assert_not_called()
         sequence.ensure_service_clearance.return_value = True
         with self.assertRaisesRegex(CommandError, "Cannot verify"):
-            BoxChangeEngine._prepare_startup_attendance(engine)
+            BoxChangeEngine._prepare_startup_attendance(engine, sd)
         head.wait_moves.assert_called_once_with()
+        sequence._move.assert_not_called()
+
+    def test_startup_cancel_after_center_does_not_publish_prompt(self):
+        engine = self.engine
+        engine.filament_prompt_open = None
+        engine.gcode = mock.Mock()
+        engine.box.drivers = {}
+        engine.box.filament_detected.return_value = False
+        engine.tool_map = {}
+        engine._prepare_startup_attendance = (
+            BoxChangeEngine._prepare_startup_attendance.__get__(engine))
+        watch, sequence, head, zone = (mock.Mock() for _ in range(4))
+        engine.printer = mock.Mock(command_error=CommandError)
+        engine.printer.lookup_object.side_effect = {
+            "print_watch": watch, "k2_homing_sequence": sequence,
+            "toolhead": head, "extended_zone_transform": zone,
+            "prtouch": SimpleNamespace(home_xy=(175., 175.)),
+        }.__getitem__
+        watch.idle_service_clearance.return_value = True
+        head.get_position.return_value = [30., 40., 20., 0.]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "external.gcode"
+            path.write_text("START_PRINT FILAMENT_SOURCE=EXTERNAL\nT0\n")
+            sd = SimpleNamespace(file_position=0, file_path=lambda: path,
+                                 require_no_cancel=mock.Mock(side_effect=[
+                                     None, None, CommandError("Cancelled")]))
+            with self.assertRaisesRegex(CommandError, "Cancelled"):
+                engine.wait_for_filament(sd)
+        sequence._move.assert_called_once()
+        self.assertIsNone(engine.filament_prompt_open)
 
     def test_mixed_change_stops_only_after_unload_or_release(self):
         engine = self.engine
