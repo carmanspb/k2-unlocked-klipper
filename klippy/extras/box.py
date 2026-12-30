@@ -4871,12 +4871,95 @@ class Box:
     def release_tail(self, slot):
         """Idle the tail's box so its hub feeds nothing in behind the tail."""
         with self._operation():
-            self._release_box(self._address_slot(slot)[0])
+            if not self._release_box(self._address_slot(slot)[0]):
+                raise BoxError("Unable to confirm CFS tail feed is idle")
+
+    @contextmanager
+    def tail_ejection_feed(self, slot, fault_generation):
+        """Temporarily cooperate with the old, empty CFS lane only."""
+        with self._operation():
+            driver, address, local = self._driver_for_slot(slot)
+            connection = self._connection_generation
+            bit = 1 << local
+            armed = False
+
+            def check_connection():
+                self.check_operation_abort(fault_generation)
+                if (connection != self._connection_generation
+                        or self.drivers.get(address) is not driver):
+                    raise BoxError("CFS changed during tail ejection")
+
+            def inlet_mask():
+                check_connection()
+                reply = self._require_reply(
+                    self._query_presence(address, driver),
+                    "check tail inlet")
+                check_connection()
+                if reply.value is None:
+                    raise BoxError("CFS tail inlet state is unknown")
+                return reply.value
+
+            def check_feed():
+                check_connection()
+                if armed and inlet_mask() & bit:
+                    raise BoxError("CFS tail inlet was refilled during purge")
+                for unit, unit_driver in sorted(self.drivers.items()):
+                    reply = self._query_box_snapshot(unit, unit_driver, False)
+                    check_connection()
+                    if unit != address:
+                        if (reply is not None and reply is not _DRAINING
+                                and reply.downstream_mask):
+                            raise BoxError("Another CFS occupied the tail path")
+                        continue
+                    if reply is _DRAINING:
+                        raise BoxError("CFS tail feed state is unverified")
+                    reply = self._require_reply(
+                        reply, "verify tail feed",
+                        allowed=(box_protocol.STATUS_OK,
+                                 box_protocol.STATUS_RUNOUT))
+                    if (reply.downstream_mask not in (0, bit)
+                            or reply.box_state == box_protocol.BOX_STATE_ERROR):
+                        raise BoxError(
+                            "CFS tail feed path changed during purge")
+
+            try:
+                check_connection()
+                if self.filament_detected():
+                    live = self.read_live_state(include_topology=False)
+                    check_connection()
+                    if live.filament_detected is not False and (
+                            live.loaded_slot != slot or self.tail_slot != slot
+                            or live.filament_detected is not True):
+                        raise BoxError("CFS tail path changed before purge")
+                    # A refilled inlet must not feed a replacement behind
+                    # the uncleared tail.
+                    if (live.filament_detected is True
+                            and not inlet_mask() & bit
+                            and self.filament_detected()):
+                        # PRINT for the original empty lane lets its drive
+                        # cooperate while the toolhead draws out the tail.
+                        # Do not create a new steady-print tracking owner.
+                        self._require_reply(
+                            driver.set_tracking(local, timeout=1.0),
+                            "enable CFS tail feed")
+                        armed = True
+                yield check_feed
+                check_connection()
+                self.finish_tail(slot)
+            except BaseException:
+                # A lost acknowledgement can still have changed the box
+                # mode. Always attempt to idle the same connected unit.
+                if (connection != self._connection_generation
+                        or self.drivers.get(address) is not driver
+                        or not self._release_box(address)):
+                    _klog("Unable to confirm CFS tail feed stopped",
+                          level=logging.warning)
+                raise
 
     def finish_tail(self, slot):
         """The tail has left the printhead; its path is empty."""
         with self._operation():
-            self._release_box(self._address_slot(slot)[0])
+            self.release_tail(slot)
             live = self.read_live_state(include_topology=False)
             if live.filament_detected is not False:
                 raise BoxError("The printhead sensor still detects filament")

@@ -1,6 +1,7 @@
 # Service motion-state restoration must not silently fail.
 # Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
+from contextlib import contextmanager
 from pathlib import Path
 import sys
 import unittest
@@ -13,6 +14,14 @@ from test_managed_homing import EventPrinter
 
 
 class NozzleCleanCommandTests(unittest.TestCase):
+    def _mock_tail_feed(self, engine):
+        @contextmanager
+        def feed(slot, generation):
+            yield lambda: None
+            engine.box.finish_tail(slot)
+
+        engine.box.tail_ejection_feed = feed
+
     def test_tail_stays_at_chute_until_last_feed(self):
         from extras import box_change
 
@@ -21,6 +30,7 @@ class NozzleCleanCommandTests(unittest.TestCase):
         engine.box.filament_detected.side_effect = [True, True, False]
         engine.box.printhead_sensor_off = mock.MagicMock()
         engine.box.part_fan_override = mock.MagicMock()
+        self._mock_tail_feed(engine)
         engine.purge_speed = 20.
         engine._purge_moves = box_change.BoxChangeEngine._purge_moves.__get__(
             engine)
@@ -40,6 +50,7 @@ class NozzleCleanCommandTests(unittest.TestCase):
         engine.box.filament_detected.return_value = True
         engine.box.printhead_sensor_off = mock.MagicMock()
         engine.box.part_fan_override = mock.MagicMock()
+        self._mock_tail_feed(engine)
         engine.purge_speed = 20.
         engine._purge_moves = box_change.BoxChangeEngine._purge_moves.__get__(
             engine)
@@ -67,6 +78,7 @@ class NozzleCleanCommandTests(unittest.TestCase):
         engine.box.filament_detected.side_effect = [True, True, False]
         engine.box.printhead_sensor_off = mock.MagicMock()
         engine.box.part_fan_override = mock.MagicMock()
+        self._mock_tail_feed(engine)
         engine.purge_speed = 20.
         engine._purge_moves = box_change.BoxChangeEngine._purge_moves.__get__(
             engine)
@@ -87,6 +99,7 @@ class NozzleCleanCommandTests(unittest.TestCase):
         engine.box.filament_detected.return_value = True
         engine.box.printhead_sensor_off = mock.MagicMock()
         engine.box.part_fan_override = mock.MagicMock()
+        self._mock_tail_feed(engine)
         engine.purge_speed = 20.
         engine._purge_moves = box_change.BoxChangeEngine._purge_moves.__get__(
             engine)

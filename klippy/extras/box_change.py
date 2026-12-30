@@ -2179,8 +2179,10 @@ class BoxChangeEngine:
             self._op_step("unload")
             feedrate = self.purge_speed / FILAMENT_AREA * 60.0
             clog_epoch = self.box.clog_event_count
-            with activity(self.printer, 'flushing_leftover_filament',
-                          foreground=True), self.box.part_fan_override(0.0):
+            with (activity(self.printer, 'flushing_leftover_filament',
+                           foreground=True), self.box.part_fan_override(0.0),
+                  self.box.tail_ejection_feed(
+                      source, fault_generation) as check_feed):
                 self.gcode.run_script_from_command(
                     "SAVE_GCODE_STATE NAME=box_tail_eject"
                 )
@@ -2199,6 +2201,7 @@ class BoxChangeEngine:
                                 "after the allowed tail ejection distance; "
                                 "unload again to pull it out by hand"
                             )
+                        check_feed()
                         amount = min(PURGE_CHUNK_MM, remaining)
                         purged = self._purge_moves(
                             amount,
@@ -2210,6 +2213,7 @@ class BoxChangeEngine:
                         )
                         remaining -= amount
                     # The end still has to pass the extruder gears.
+                    check_feed()
                     self._purge_moves(
                         EXTERNAL_FEED_MM + SNAP_RETRACT_MM,
                         feedrate,
@@ -2221,7 +2225,6 @@ class BoxChangeEngine:
                     self.gcode.run_script_from_command(
                         "RESTORE_GCODE_STATE NAME=box_tail_eject MOVE=0"
                     )
-            self.box.finish_tail(source)
 
     def _idle_external_service(self):
         return (
