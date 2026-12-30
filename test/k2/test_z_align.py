@@ -816,6 +816,65 @@ class ZRiseTests(unittest.TestCase):
         kin.clear_homing_state.assert_called_with('z')
         self.assertEqual((kin.max_z_velocity, kin.max_z_accel), (20., 50.))
 
+    def test_failed_rise_retry_requires_fresh_mcu_bottom_alignment(self):
+        for failure in ('debris', 'safety trigger'):
+            with self.subTest(failure=failure):
+                self.setUp()
+                align = self.align
+                align._bottom_anchor = [123, 456]
+                align._logical_z_applied = True
+                align.printer.objects['homing'] = mock.Mock()
+                align.printer.objects['motor_control'].is_ready = True
+                align._enable_z_align_steppers = mock.Mock(return_value=12.)
+                align._timer = object()
+                align._main_mcu = mock.Mock()
+                align._main_mcu.get_constant_float.return_value = 120000000.
+                align.fast_drop_speed = 30.
+                align.settle_drop_speed = 10.
+                align.mcu_rising_dist = 5.
+                align.safe_dist = 40.
+                align.mcu_filter_count = 10
+                align.timeout = 45.
+                align._z_align_query_cmd = mock.Mock()
+                align._restore_z_stepper_pins = mock.Mock()
+                move = mock.Mock(triggered_endstops=())
+
+                def run(*args, **kwargs):
+                    if failure == 'debris':
+                        # The managed homing abort arrives during drip motion.
+                        align.abort_internal('debris')
+                        raise RuntimeError('debris')
+                    move.triggered_endstops = ('stepper_z',)
+
+                move.homing_move.side_effect = run
+                with mock.patch('extras.homing.HomingMove', return_value=move):
+                    with self.assertRaisesRegex(
+                            RuntimeError, 'debris|safety stop'):
+                        align.perform_blocking_rise()
+                # The managed session performs abort cleanup for a real trip.
+                align.abort_internal('safety stop')
+                kin = align._toolhead.get_kinematics()
+                kin.clear_homing_state.assert_called_with('z')
+                self.assertIsNone(align._bottom_anchor)
+                self.assertIsNone(align._prepared_zmax)
+                self.assertIsNone(align._target_z)
+                self.assertFalse(align._logical_z_applied)
+                self.assertFalse(align.bottom_prepared())
+                self.assertTrue(align.start_prepare())
+                self.assertEqual(align._state, 'mcu_start')
+                align._start_mcu_z_align_attempt()
+                align._z_align_query_cmd.send.assert_called_once()
+                command, = align._z_align_query_cmd.send.call_args.args
+                self.assertEqual(command[:2], [align._oidz, 1])
+                self.assertFalse(align.bottom_prepared())
+                align._z_align_status = {'flag': 1, 'deltaError1': 0}
+                align._poll_mcu_z_align(100.)
+                self.assertTrue(align.bottom_prepared())
+                reference = align.wait_prepare_complete()
+                self.assertEqual(reference['prepared_zmax'], 350.)
+                self.assertFalse(reference['z_known'])
+                self.assertIsNone(align._bottom_anchor)
+
     def test_native_rise_monitor_keeps_measured_halt_not_destination(self):
         # Use HomingMove, not a mocked return value: the previous ordinary
         # homing path rewrote a safety-triggered bed rise to its destination.
