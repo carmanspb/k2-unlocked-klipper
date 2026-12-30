@@ -64,6 +64,32 @@ class ZAlignTests(unittest.TestCase):
         t.get_kinematics().max_z_velocity = 10.
         return a
 
+    def test_cancelled_bottom_preparation_requires_fresh_xy_checks(self):
+        a = self.setup_clearance([(1, 1), (1, 1)])
+        a._state = "prepared"
+        a._prepared_zmax = 350.
+        a.abort_internal("cancel", cancelled_at_rest=True)
+        a._z_align_force_stop_cmd.send.assert_called_once()
+        self.assertEqual(a._state, "idle")
+        self.assertIsNone(a._prepared_zmax)
+        a._toolhead.get_kinematics().clear_homing_state.assert_called_with("z")
+        a.prepare_xy_clearance(10., reuse=True)
+        self.assertEqual(a._bottom_guard.read.call_count, 2)
+        a._toolhead.set_position.assert_not_called()
+
+    def test_fault_and_incomplete_alignment_still_block_xy(self):
+        for state, cancelled in (("prepared", False), ("mcu_wait", True),
+                                 ("blocking_rise", True), ("error", True)):
+            with self.subTest(state=state):
+                a = self.setup_clearance([(1, 1), (1, 1)])
+                a._state = state
+                a._prepared_zmax = 350.
+                a.abort_internal("cancel", cancelled_at_rest=cancelled)
+                self.assertEqual(a._state, "error")
+                with self.assertRaisesRegex(Exception, "Cannot verify bed"):
+                    a.prepare_xy_clearance(10.)
+                a._bottom_guard.read.assert_not_called()
+
     def test_all_switches_blocked_skip_descent(self):
         for state in ((1,), (1, 1)):
             a = self.setup_clearance([state, state])
@@ -73,6 +99,23 @@ class ZAlignTests(unittest.TestCase):
             a._toolhead.set_position.assert_not_called()
             a.start_prepare.assert_not_called()
             self.assertEqual(a._state, 'idle')
+
+    def test_cached_clearance_requires_verified_unchanged_counters(self):
+        for switches in ((1,), (1, 1)):
+            a = self.setup_clearance([switches, switches])
+            a.printer.objects["motor_control"].is_ready = True
+            for stepper in a._z_steppers():
+                stepper.get_mcu_position.return_value = 0
+            a.prepare_xy_clearance(10.)
+            a._bottom_guard.read.reset_mock()
+            a._z_protection_active.reset_mock()
+            self.assertTrue(a.verified_service_clearance(10.))
+            a._bottom_guard.read.assert_not_called()
+            a._z_protection_active.assert_not_called()
+            a._z_steppers()[0].get_mcu_position.return_value = 9876
+            self.assertFalse(a.verified_service_clearance(10.))
+            a._handle_motor_off()
+            self.assertFalse(a.verified_service_clearance(10.))
 
     def test_split_switches_require_alignment_before_xy(self):
         for state in ((0, 1), (1, 0)):
@@ -209,6 +252,28 @@ class ZHomingIntegrationTests(unittest.TestCase):
         self.align = mock.Mock()
         self.printer.objects['z_align'] = self.align
         self.align.needs_prep.return_value = True
+
+    def test_cancelled_print_does_not_reuse_a_prepared_reference(self):
+        fixture = ZAlignTests()
+        fixture.setUp()
+        a = fixture.setup_clearance([(1, 1), (1, 1)])
+        self.printer.objects["z_align"] = a
+        self.phoming._start_managed_homing_session("XYZ")
+        a._state = "prepared"
+        a._prepared_zmax = 350.
+        result = self.phoming.request_homing_abort(
+            "print cancelled", cancelled_print=True)
+        self.assertFalse(result["cleanup_pending"])
+        self.assertTrue(result["z_align_aborted"])
+        self.assertEqual(a._state, "idle")
+        self.assertFalse(a.bottom_prepared())
+        a._z_protection_active.return_value = True
+        with self.assertRaisesRegex(Exception, "Cannot verify bed"):
+            a.prepare_xy_clearance(10.)
+        a._bottom_guard.read.assert_not_called()
+        a._z_protection_active.return_value = False
+        a.prepare_xy_clearance(10.)
+        self.assertEqual(a._bottom_guard.read.call_count, 2)
 
     def test_g28_prepares_and_rises_before_final_z_home(self):
         calls = []

@@ -58,7 +58,8 @@ class K2HomingTest(unittest.TestCase):
         self.z_align.blow_bed_start_z = 60.
         self.z_align.bottom_prepared.return_value = False
         self.z_align.perform_known_z_rise.side_effect = (
-            lambda height, center_head: center_head())
+            lambda height, center_head, before_move=None: (
+                before_move() if before_move else None, center_head()))
         self.z_align.perform_blocking_rise.side_effect = (
             lambda travel_at: travel_at[1]())
         gcode = printer.objects["gcode"] = mock.Mock()
@@ -100,6 +101,18 @@ class K2HomingTest(unittest.TestCase):
             self.sequence.cmd_HOME_FOR_PRINT(command)
         else:
             self.sequence.cmd_G28(command)
+
+    def test_only_print_cancellation_marks_prepared_abort_recoverable(self):
+        self.printer.objects["motor_control"] = mock.Mock()
+        self.native._session_active = True
+        for error, expected in ((gcode.PrintCancelled("cancel"), True),
+                                (RuntimeError("cancel"), False)):
+            self.z_align.wait_prepare_complete.side_effect = error
+            with self.assertRaises(type(error)):
+                self.home(print_start=True)
+            call = self.native.request_homing_abort.call_args
+            self.assertEqual(call.kwargs.get("cancelled_print", False),
+                             expected)
 
     def test_contact_homing_rejects_invalid_temperature_before_motion(self):
         for temperature, target in ((float('nan'), 0.),
@@ -206,25 +219,63 @@ class K2HomingTest(unittest.TestCase):
             "TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=150 "))
         self.assertLess(self.moves.index("X"), first_contact - 1)
 
-    def test_print_home_refreshes_known_z_and_inspects_once(self):
+    def test_print_home_reuses_known_z_without_extra_motion_or_inspection(self):
         self.homed = "xyz"
         hooks = self.printer.objects["webhooks"] = mock.Mock()
         watch = self.printer.objects["print_watch"] = PrintWatch(
             config_for(self.printer, "print_watch", {}))
+        for center, height in ((175., 2.), (150., 150.), (175., 340.)):
+            with self.subTest(center=center, height=height):
+                self.probe.home_xy = (center, center)
+                self.toolhead.get_position.return_value[2] = height
+                self.moves.clear()
+                self.home(print_start=True)
+                self.assertEqual(self.moves, [
+                    "M104 S0", "TEMPERATURE_WAIT SENSOR=extruder "
+                    "MAXIMUM=150 ACTIVITY=cooling_nozzle_to_probe"])
+                self.assertEqual(self.toolhead.get_position()[2], height)
+        self.z_align.invalidate_homing_state.assert_not_called()
+        self.z_align.start_prepare.assert_not_called()
+        self.z_align.perform_blocking_rise.assert_not_called()
+        self.z_align.perform_known_z_rise.assert_not_called()
+        hooks.call_remote_method.assert_not_called()
+        self.assertFalse(watch.active)
+
+    def test_print_home_only_homes_missing_xy_when_z_known(self):
+        self.homed = "z"
+        hooks = self.printer.objects["webhooks"] = mock.Mock()
+        self.printer.objects["print_watch"] = PrintWatch(
+            config_for(self.printer, "print_watch", {}))
         self.home(print_start=True)
-        self.z_align.invalidate_homing_state.assert_called_once_with()
+        self.assertIn("X", self.moves)
+        self.assertIn("Y", self.moves)
+        self.assertNotIn("Z", self.moves)
+        self.z_align.invalidate_homing_state.assert_not_called()
+        self.z_align.start_prepare.assert_not_called()
+        self.z_align.perform_blocking_rise.assert_not_called()
+        self.z_align.perform_known_z_rise.assert_not_called()
+        hooks.call_remote_method.assert_not_called()
+
+    def test_print_home_inspects_after_xy_only_preparation(self):
+        hooks = self.printer.objects["webhooks"] = mock.Mock()
+        watch = self.printer.objects["print_watch"] = PrintWatch(
+            config_for(self.printer, "print_watch", {}))
+        self.home("XY")
+        self.assertEqual(set(self.homed), set("xy"))
+        hooks.call_remote_method.assert_not_called()
+        self.moves.clear()
+        self.home(print_start=True)
+        self.z_align.invalidate_homing_state.assert_not_called()
         self.z_align.start_prepare.assert_called_once_with()
         self.z_align.perform_blocking_rise.assert_called_once_with(
             travel_at=(30., mock.ANY))
-        self.z_align.perform_known_z_rise.assert_not_called()
         self.assertEqual(hooks.call_remote_method.call_args_list, [
             mock.call("print_watch.bed_rise_start"),
             mock.call("print_watch.bed_rise_end")])
         self.assertFalse(watch.active)
         self.assertNotIn("X", self.moves)
         self.assertNotIn("Y", self.moves)
-        self.assertTrue(self.moves[self.moves.index("Z") - 1].startswith(
-            "TEMPERATURE_WAIT "))
+        self.assertIn("Z", self.moves)
 
     def test_print_home_without_alignment_reuses_known_axes(self):
         self.homed = "xyz"
@@ -264,7 +315,7 @@ class K2HomingTest(unittest.TestCase):
 
     def test_idle_xy_waits_for_clearance_and_leaves_z_unhomed(self):
         self.z_align.prepare_xy_clearance.side_effect = (
-            lambda gap: self.moves.append(("CLEARANCE", gap)))
+            lambda gap, reuse: self.moves.append(("CLEARANCE", gap)))
         self.home("XY")
         self.assertEqual(self.moves[:2], [("CLEARANCE", 30.), "Y"])
         self.z_align.start_prepare.assert_not_called()
@@ -275,7 +326,8 @@ class K2HomingTest(unittest.TestCase):
         self.sequence.rise_center_z = 35.
         self.sequence.service_clearance = 12.
         self.home("XY")
-        self.z_align.prepare_xy_clearance.assert_called_once_with(35.)
+        self.z_align.prepare_xy_clearance.assert_called_once_with(
+            35., reuse=True)
 
     def test_idle_bottom_failure_prevents_head_motion(self):
         self.z_align.prepare_xy_clearance.side_effect = RuntimeError("fault")
@@ -291,6 +343,17 @@ class K2HomingTest(unittest.TestCase):
         self.z_align.start_prepare.assert_not_called()
         self.assertEqual(self.moves, [])
 
+    def test_attendance_requires_verified_clearance_even_if_prepared(self):
+        self.homed = "xy"
+        self.z_align.bottom_prepared.return_value = True
+        self.z_align.verified_service_clearance.return_value = False
+        self.sequence.ensure_service_clearance(require_verified=True)
+        self.z_align.prepare_xy_clearance.assert_called_once_with(
+            30., reuse=True)
+        self.z_align.verified_service_clearance.return_value = True
+        self.sequence.ensure_service_clearance(require_verified=True)
+        self.z_align.prepare_xy_clearance.assert_called_once()
+
     def test_repeated_service_reuses_bottom_until_z_home(self):
         self.homed = "xy"
         self.z_align.bottom_prepared.return_value = True
@@ -299,6 +362,34 @@ class K2HomingTest(unittest.TestCase):
         self.z_align.start_prepare.assert_not_called()
         self.home("Z")
         self.z_align.perform_blocking_rise.assert_called_once()
+
+    def test_tilt_enables_absolute_clearance_only_while_applied(self):
+        self.homed = "xyz"
+        status = SimpleNamespace(applied=True)
+        self.printer.objects["z_tilt"] = SimpleNamespace(z_status=status)
+        self.sequence.ensure_service_clearance()
+        self.sequence.ensure_service_clearance()
+        self.assertEqual(self.moves, [(None, None, 5.)])
+        self.home("XY")
+        self.assertNotIn((None, None, 30.), self.moves)
+        status.applied = False
+        self.sequence.ensure_service_clearance()
+        self.assertEqual(self.moves[-1], (None, None, 10.))
+
+    def test_single_z_requires_contact_and_loses_trust_on_release(self):
+        self.home()
+        self.moves.clear()
+        self.sequence.ensure_service_clearance()
+        self.assertEqual(self.moves, [])
+        self.sequence._z_enable_changed(1., False)
+        self.sequence.ensure_service_clearance()
+        self.assertEqual(self.moves, [(None, None, 10.)])
+
+    def test_dual_z_contact_alone_does_not_allow_low_travel(self):
+        self.sequence.single_z = False
+        self.home()
+        self.sequence.ensure_service_clearance()
+        self.assertEqual(self.moves[-1], (None, None, 10.))
 
     def test_service_preserves_existing_gap(self):
         self.homed = "xyz"
@@ -555,23 +646,78 @@ class K2HomingTest(unittest.TestCase):
                 self.assertEqual(calls[-1], mock.call([None, None, 5.], 5.))
                 self.z_align.start_prepare.assert_not_called()
 
-    def test_repeat_z_home_skips_camera_at_any_height(self):
+    def test_repeat_z_home_inspects_only_existing_rise_above_cutoff(self):
         self.homed = "xyz"
-        inspection = self.printer.objects["print_watch"] = mock.Mock()
-        inspection.blocked = False
+        hooks = self.printer.objects["webhooks"] = mock.Mock()
+        watch = self.printer.objects["print_watch"] = PrintWatch(
+            config_for(self.printer, "print_watch", {}))
         for height in (2., 30., 60., 150., 340.):
             with self.subTest(height=height):
                 self.toolhead.get_position.return_value[2] = height
                 self.moves.clear()
+                hooks.call_remote_method.reset_mock()
                 self.home("Z")
-                self.z_align.perform_known_z_rise.assert_called_once_with(
-                    30., center_head=mock.ANY)
+                if height > self.sequence.center_height:
+                    self.z_align.perform_known_z_rise.assert_called_once_with(
+                        30., before_move=watch.require_clear,
+                        center_head=mock.ANY)
+                    self.assertEqual(hooks.call_remote_method.call_args_list, [
+                        mock.call("print_watch.bed_rise_start"),
+                        mock.call("print_watch.bed_rise_end")])
+                else:
+                    self.z_align.perform_known_z_rise.assert_called_once_with(
+                        30., center_head=mock.ANY)
+                    hooks.call_remote_method.assert_not_called()
                 self.z_align.perform_known_z_rise.reset_mock()
+                self.assertFalse(watch.active)
                 self.assertIn("Z", self.moves)
-        inspection.start_bed_rise.assert_not_called()
-        inspection.end_bed_rise.assert_not_called()
         self.z_align.start_prepare.assert_not_called()
         self.z_align.invalidate_homing_state.assert_not_called()
+
+    def test_known_z_skips_inspection_if_cleaning_ends_at_cutoff(self):
+        self.homed = "xyz"
+        self.toolhead.get_position.return_value[2] = 150.
+        hooks = self.printer.objects["webhooks"] = mock.Mock()
+        watch = self.printer.objects["print_watch"] = PrintWatch(
+            config_for(self.printer, "print_watch", {}))
+
+        def run(script):
+            self.run_script(script)
+            if script == "NOZZLE_CLEAN RETURN=0":
+                self.toolhead.get_position.return_value[2] = (
+                    self.sequence.center_height)
+
+        self.printer.objects["gcode"].run_script_from_command.side_effect = run
+        self.home("Z")
+        hooks.call_remote_method.assert_not_called()
+        self.z_align.perform_known_z_rise.assert_not_called()
+        self.assertFalse(watch.active)
+        self.assertIn("Z", self.moves)
+
+    def test_known_z_debris_blocks_center_and_contact(self):
+        self.homed = "xyz"
+        self.toolhead.get_position.return_value[2] = 150.
+        self.printer.objects["webhooks"] = mock.Mock()
+        self.printer.objects["homing"] = self.native
+        watch = self.printer.objects["print_watch"] = PrintWatch(
+            config_for(self.printer, "print_watch", {}))
+        report = mock.Mock()
+
+        def rise(height, center_head, before_move):
+            self.assertTrue(watch.rising)
+            before_move()
+            watch._handle_debris(report)
+            center_head()
+
+        self.z_align.perform_known_z_rise.side_effect = rise
+        with self.assertRaisesRegex(gcode.SilentCommandError, "Bed debris"):
+            self.home("Z")
+        report.send.assert_called_once_with(
+            {"accepted": True, "stop_requested": True})
+        self.assertFalse(watch.active)
+        self.assertTrue(watch.blocked)
+        self.assertNotIn((175., 175., None), self.moves)
+        self.assertNotIn("Z", self.moves)
 
     def test_repeat_z_mechanical_failure_prevents_center_and_contact(self):
         self.homed = "xyz"
@@ -681,11 +827,12 @@ class K2HomingTest(unittest.TestCase):
         self.assertNotIn("X", self.moves)
         self.assertIn("NOZZLE_CLEAN RETURN=0", self.moves)
 
-    def test_print_refresh_debris_blocks_center_and_requests_retry(self):
-        self.homed = "xyz"
+    def test_unhomed_print_debris_blocks_center_and_requests_retry(self):
+        self.homed = "xy"
         self.printer.objects["webhooks"] = mock.Mock()
         self.printer.objects["homing"] = self.native
-        self.printer.objects["virtual_sdcard"] = mock.Mock()
+        self.printer.objects["virtual_sdcard"] = mock.Mock(
+            retrying_bed_inspection=False)
         watch = self.printer.objects["print_watch"] = PrintWatch(
             config_for(self.printer, "print_watch", {}))
         report = mock.Mock()
@@ -705,8 +852,8 @@ class K2HomingTest(unittest.TestCase):
         self.assertNotIn((175., 175., None), self.moves)
         self.assertNotIn("Z", self.moves)
 
-    def test_print_refresh_unavailable_camera_service_remains_optional(self):
-        self.homed = "xyz"
+    def test_unhomed_print_unavailable_camera_service_remains_optional(self):
+        self.homed = "xy"
         self.toolhead.get_position.return_value[2] = 150.
         hooks = self.printer.objects["webhooks"] = mock.Mock()
         hooks.call_remote_method.side_effect = RuntimeError("no listener")

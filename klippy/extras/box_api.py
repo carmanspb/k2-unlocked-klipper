@@ -116,7 +116,7 @@ class CFSAPI:
             )
         return value
 
-    def require_manual_operation(self):
+    def require_manual_operation(self, unload=False, slot=None):
         """Shared readiness gate for API and G-code filament controls."""
         if self.printer.is_shutdown():
             raise APIError(
@@ -128,6 +128,12 @@ class CFSAPI:
                 "The printer is still checking the CFS. Wait for the slots to "
                 "appear.",
             )
+        reason = self.box.startup_blocker()
+        recovery_slot = (self.box.partial_unload_slot()
+                         if reason and unload else None)
+        if reason and (recovery_slot is None
+                       or slot is not None and slot != recovery_slot):
+            raise APIError("not_ready", reason)
         stats = self.printer.lookup_object("print_stats", None)
         if stats is not None and stats.state == "printing":
             raise APIError(
@@ -150,6 +156,7 @@ class CFSAPI:
                 "The CFS is busy. Wait for the current operation to finish and "
                 "try again.",
             )
+        return recovery_slot
 
     def info(self, request=None):
         if request:
@@ -232,9 +239,12 @@ class CFSAPI:
                     raise APIError("invalid_profile", "Use an RGB hex color")
             normalized[key] = value.upper() if key == "material" else value
         with self.gcode.get_mutex():
-            if slot == self.box.external_slot:
+            stats = self.printer.lookup_object("print_stats", None)
+            if (slot == self.box.external_slot
+                    or (stats is not None and stats.state == "paused")):
                 blocker = self.box.slot_print_edit_blocker(slot)
-                if blocker:
+                if (blocker and slot not in
+                        self.box._paused_profile_editable_slots()):
                     raise APIError("print_slot_locked", blocker)
             if request.get("if_revision") != self._profile(slot)["revision"]:
                 raise APIError("profile_conflict", "Stored profile changed")
@@ -298,7 +308,8 @@ class CFSAPI:
         slot = self._slot(request.get("slot"), loaded=kind == "unload")
         if kind == "rfid_refresh" and not self.box.is_physical_slot(slot):
             raise APIError("invalid_slot", "RFID requires a physical slot")
-        self.require_manual_operation()
+        recovery_slot = self.require_manual_operation(
+            unload=kind == "unload", slot=slot)
         temperature = request.get("temperature")
         if temperature is not None:
             if kind == "rfid_refresh":
@@ -328,6 +339,7 @@ class CFSAPI:
             "progress": None,
             "context": self._topology(),
             "slot": slot,
+            "partial_recovery_slot": recovery_slot,
             "native_before": None,
             "fault_generation": self.box.fault_generation,
         }
@@ -376,7 +388,11 @@ class CFSAPI:
                 if record["state"] != "accepted":
                     return
                 self._context(record)
-                self.require_manual_operation()
+                recovery_slot = self.require_manual_operation(
+                    unload=record["request"]["operation"] == "unload",
+                    slot=record["slot"])
+                if recovery_slot != record.get("partial_recovery_slot"):
+                    raise APIError("stale_path", "CFS recovery path changed")
                 record.update(state="running", started=True)
                 record["native_before"] = self.box.change_engine.operation
                 kind = record["request"]["operation"]
@@ -430,7 +446,9 @@ class CFSAPI:
                     command, record["slot"], flush=True
                 )
             else:
-                result = engine.unload(command, expected_slot=record["slot"])
+                result = engine.unload(
+                    command, expected_slot=record["slot"],
+                    partial_recovery_slot=record.get("partial_recovery_slot"))
             self._context(record)
             if result is False:
                 status = engine.operation_status(self.reactor.monotonic())

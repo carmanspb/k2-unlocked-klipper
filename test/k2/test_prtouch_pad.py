@@ -73,7 +73,8 @@ class PadTests(unittest.TestCase):
         printer.gcode.create_gcode_command.side_effect = self.command
         printer.gcode.run_script_from_command.side_effect = self.run_script
         printer.objects['k2_homing_sequence'] = mock.Mock(
-            clearance=5., travel_clearance=30., xy_service_speed=120.,
+            clearance=5., travel_clearance=30., center_height=30.,
+            xy_service_speed=120.,
             z_service_speed=5., probe_max_temperature=150.)
         printer.objects['k2_print_warmup'] = mock.Mock(
             max_chamber_target=60., warmup=mock.Mock(
@@ -168,6 +169,9 @@ class PadTests(unittest.TestCase):
         box.travel_velocity = 1800.
 
         def run(line):
+            if line.startswith('M190 '):
+                reactor = self.probe.reactor
+                reactor.pause(reactor.monotonic() + 1.)
             if line == 'BOX_GO_TO_WASTEBIN':
                 zone = self.probe._extended_zone
                 zone.manual_move(
@@ -351,6 +355,19 @@ class PadTests(unittest.TestCase):
                     30., blow_off=False)
                 self.assertEqual(len(self.contacts), 1)
 
+    def test_trusted_pad_return_keeps_fast_rise_above_center_height(self):
+        self.build(175, 'right')
+        self.route_cleaning()
+        self.position[2] = 175.
+        self.printer.objects['k2_homing_sequence'].travel_clearance = 5.
+        align = self.printer.objects['z_align'] = mock.Mock()
+        align.perform_known_z_rise.side_effect = (
+            lambda height, blow_off: self.move([None, None, height], 10.))
+        self.invoke()
+        align.perform_known_z_rise.assert_called_once_with(
+            30., blow_off=False)
+        self.assertEqual(self.position[2], 5.)
+
     def test_failed_chamber_return_prevents_pad_and_final_contact(self):
         self.build(175, 'right')
         self.route_cleaning()
@@ -509,6 +526,61 @@ class PadTests(unittest.TestCase):
         self.invoke()
         self.assertEqual(self.contacts, [(198., self.pad_y)])
         self.assertEqual({stroke[1] for stroke in self.strokes()}, {194., 202.})
+
+    def test_startup_pad_allows_larger_provisional_contact_deviation(self):
+        for center in (175, 150):
+            for contact_z, clearance, accepted in (
+                    (-1.545, 5., True), (-2.3825, 5., True),
+                    (-2.94, 5., True), (-3., 5., False),
+                    (3., 5., True), (3.001, 6., False),
+                    (2.9, 4.8, False)):
+                with self.subTest(center=center, contact_z=contact_z,
+                                  clearance=clearance):
+                    self.build(center)
+                    self.route_cleaning()
+                    sequence = self.printer.objects['k2_homing_sequence']
+                    sequence.clearance = clearance
+
+                    def contact(*args):
+                        result = self.contact(*args)
+                        self.position[2] = result[2] = contact_z
+                        return result
+
+                    self.probe.probing_move.side_effect = contact
+                    if accepted:
+                        self.invoke()
+                        self.assertEqual(len(self.strokes()), 7)
+                        self.assertAlmostEqual(
+                            self.moves[self.contact_move_index][2],
+                            contact_z - self.probe.scrub_depth)
+                        self.assertIn('final', self.events)
+                    else:
+                        with self.assertRaisesRegex(
+                                CommandError, 'pad contact is out of range'):
+                            self.invoke()
+                        self.assertFalse(self.strokes())
+                        self.assertNotIn('final', self.events)
+                    self.assertEqual(self.probe.home_contact_max_deviation,
+                                     1.5)
+
+    def test_other_pad_wipes_keep_the_precise_contact_deviation(self):
+        for center in (175, 150):
+            for command in ('PRTOUCH_SCRUB', 'PREPARE_Z', 'HOME_Z_PRECISE'):
+                with self.subTest(center=center, command=command):
+                    self.build(center)
+                    self.route_cleaning()
+
+                    def contact(*args):
+                        result = self.contact(*args)
+                        self.position[2] = result[2] = -1.545
+                        return result
+
+                    self.probe.probing_move.side_effect = contact
+                    with self.assertRaisesRegex(
+                            CommandError, 'pad contact is out of range'):
+                        self.invoke(command)
+                    self.assertFalse(self.strokes())
+                    self.assertNotIn('final', self.events)
 
     def test_height_and_motion_faults_prevent_wipe_and_final_contact(self):
         for fault in ('height', 'limits', 'probe', 'temperature', 'motion'):

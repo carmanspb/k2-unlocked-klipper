@@ -51,9 +51,12 @@ An explicit value still overrides it. Remove an older 25 mm override to
 avoid a separate stop. Update Klipper before installing profiles that omit
 this setting. Older Klipper versions default to 25 mm.
 
-Print start uses a full bottom-referenced rise even when Z is known.
-Manual repeat Z homing skips camera inspection and retains endstop
-monitoring. With blow-off enabled, repeat Z requests enough clearance
+Print start homes missing axes. If Z is already homed, it preserves the
+reference and skips bottom alignment; normal precise Z preparation follows.
+An explicit repeat Z home requests inspection only when the bed starts below
+the centering height (machine Z greater than that height). It keeps the Z
+reference for the approach and retains physical endstop monitoring. With
+blow-off enabled, repeat Z requests enough clearance
 to cross `blow_bed_start_z` (Z60) on the way back up. The fan starts
 when the monitored rise reaches that height without stopping. On both stock profiles, full and repeat homes keep blow-off
 running through the Z30 head move and the slower rise to Z10. Klipper
@@ -73,11 +76,11 @@ The MCU runs bottom switch alignment separately.
 | Slower rise and staged approach before probing | `z_align.rise_slow_speed` | 10 | 5 |
 | Short homing clearance | `stepper_z.homing_speed` | 5 | 5 |
 
-XY homing and precise Z preparation request `rise_center_z` (Z30),
+Before Z is trusted, XY homing and precise Z preparation request `rise_center_z` (Z30),
 subject to the configured minimum `clearance`. A larger gap is preserved
 until the head is in position. Chamber heating can park at half travel.
 After automatic pad cleaning the bed clears the pad at probe lift speed,
-then goes to Z30 for the trip to center. The default probe hop does not
+then travels to center at Z30 before trust or Z5 after trust. The default probe hop does not
 add to that height. An explicit `Z_HOP` overrides this behavior.
 
 Set `rise_end_z` to the desired endpoint (Z10 on both models). Klipper
@@ -127,13 +130,26 @@ MCU trigger. Klipper reads the switches again at rest. A split result
 requires alignment. A transient hit, inconsistent samples, incomplete
 step counts or a protection error prevents XY travel. Step counts cannot
 detect physical slip or a stuck sensor. The short move leaves Z unhomed.
-Full Z homing and print-start inspection still require bottom preparation.
+Full Z homing from an unknown reference still requires bottom preparation.
 
 When XY is already homed, filament service, cutter calibration and wastebin
 travel check clearance even if the homing macro skips both axes. With known
-Z they keep at least 10 mm of machine Z or the configured clearance if larger.
-With unknown Z, service uses the guarded XY drop. It checks both switch
-samples again before reusing clearance. Reuse requires the same requested
+Z but no verified correction they use the service minimum (normally Z10).
+
+With homed Z, dual-Z printers require applied Z tilt correction. Single-Z
+printers without tilt require a completed contact home since motor release.
+Routine XY homing, probe positioning and idle service then use the configured
+`clearance` (normally Z5) as an absolute machine minimum. Existing larger
+gaps are preserved for travel. This supersedes `service_clearance` after
+verification. Set `clearance` higher for machines needing a larger minimum.
+After contact, `HOME_Z_PRECISE` retracts directly to the same configured
+clearance as `G28` (default Z5). A trusted service move can then cross
+the bed without another Z move.
+Bottom alignment alone does not establish nozzle zero. Full print inspection,
+blow-off, staged rises and standalone wipes retain their own protections.
+
+With unknown Z, service and standby XY homing use the guarded drop.
+Both check the switch samples again before reusing clearance. Reuse requires the same requested
 gap and unchanged step counts on every Z motor. Motor release, failed
 clearance checks and Z reference invalidation discard the saved gap.
 Print and pause routines keep their own clearance rules. Nested cleaning

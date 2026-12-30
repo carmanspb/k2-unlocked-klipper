@@ -41,7 +41,7 @@ class AutoAddressManager:
     def set_known_addresses(self, known_ids):
         self._known_input = dict(known_ids)
 
-    def enumerate(self, client, pause=None):
+    def enumerate(self, client, pause=None, on_verified=None):
         """Find boxes without deriving topology from the requested count."""
         errors = []
         known = dict(self._known_input)
@@ -117,6 +117,8 @@ class AutoAddressManager:
             occupied.add(address)
             self._remember(known, address, uniid)
             online[address] = uniid
+            if on_verified is not None:
+                on_verified(address)
 
         # Discovery returns one unaddressed box at a time. Each successful
         # assignment removes it from discovery, so target_count remains a
@@ -170,6 +172,8 @@ class AutoAddressManager:
             )
             self._remember(known, target, uniid)
             online[target] = uniid
+            if on_verified is not None:
+                on_verified(target)
             occupied.add(target)
 
         result = AutoAddressResult(

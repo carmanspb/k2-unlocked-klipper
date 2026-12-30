@@ -51,11 +51,14 @@ class NozzleCleanCommandTests(unittest.TestCase):
         box.snap_fan_dwell_ms = 3000
         box.intermediate_release_dwell_ms = None
         box.retract_velocity = 3000.
-        box.scrub_between_purge_chunks = True
+        box.scrub_between_purge_chunks = False
 
         box.flush_clean_snap(final_chunk=False)
         box.service_zone.service_move.assert_not_called()
         box.flush_clean_snap(final_chunk=True)
+        self.assertEqual([call.args[1] for call in
+                          box._wipe_chute_and_brush.call_args_list],
+                         [False, True])
         self.assertEqual(box.service_zone.service_move.call_args_list, [
             mock.call(x=153., velocity=12000.),
             mock.call(y=299., velocity=12000.),

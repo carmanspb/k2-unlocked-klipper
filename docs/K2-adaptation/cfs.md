@@ -17,6 +17,26 @@ Restart Klipper to apply catalog changes.
 The [shared CFS API](cfs-api.md) exposes versioned requests and bounded
 results for Moonraker clients without duplicating native execution.
 
+## External spool without a CFS
+
+The printhead switch reports filament at the sensor before the gears feed
+it. Use `box.filament_detected` for presence and `box.external_primed` for
+confirmed nozzle preparation. The latter is null when a CFS is fitted or
+status is unavailable. Removal clears confirmation.
+
+Load uses the usual external feed and purge steps even when the switch
+is already active. A completed load does not feed again on another tap.
+After a restart, filament still at the switch is unconfirmed. Print start
+keeps the existing purge policy for that case. A new insertion after an
+empty sensor also receives the external feed step.
+
+With no CFS fitted, manual Load and Unload start heating, establish
+clearance and home XY if needed, then park at the purge chute while the
+nozzle heats. Load finishes at the rear. On Unload, after retraction,
+the head clears the scraper and moves to the configured center
+(`prtouch.home_xy`) before asking you to pull out the filament.
+Print changes, pauses and recovery keep their own positioning.
+
 ## Side-panel RFID reader
 
 The K2 Plus and K2 Pro profiles enable the side-panel reader. Both use the
@@ -25,11 +45,21 @@ A CFS unit is optional. To disable the reader, set `enabled: False` in an
 `[external_rfid_reader]` section in `printer-overrides.cfg`.
 
 Hold a tagged spool against the marked area on the side panel to scan it.
-`RFID_READER_READ` can fetch the reader's cached record for diagnostics.
-A successful scan uses the CFS material mapping and updates the spool holder
-profile even when filament is unloaded. The profile can be edited when the
-current print does not use the spool holder. The base K2 has no side-panel
-reader.
+The reader fetches on the notification and briefly retries a delayed cache
+record. It does not continuously poll the bus or query while printing or
+performing filament operations. A new scan can update the external profile
+while idle or during an ordinary settled pause; it does not remap print tools
+or change the recorded filament in the hotend.
+
+The reader returns cached records without a freshness identifier. An identical
+cached record is not applied again automatically unless the cache reports empty
+and then returns a record within the scan window. `RFID_READER_READ` can fetch
+and intentionally reapply a cached record for diagnostics when eligible.
+A notification during printing is ignored, not deferred. Whether the physical
+PA5 latch releases without a read needs printer qualification; if a subsequent
+presentation is not detected, use the diagnostic command after printing.
+A successful scan uses the CFS material mapping, even when filament is unloaded.
+The base K2 has no side-panel reader.
 
 ## Controller and profile contract
 
@@ -83,8 +113,38 @@ do not replace it with another printer's runtime file. Profiles follow box
 identity rather than transient address. The external spool has a stable stored
 identity even when its displayed slot changes with online topology.
 
-Readiness is published after enumeration and RFID initialization. Disconnect
-invalidates operations, stops polling and cancels deferred runout. A new
+Clients can display verified CFS addresses during discovery and fill in
+slots as inlet readings arrive. `driver_ready` means enumeration and RFID
+initialization finished. `data_ready` describes the current sensor snapshot.
+Use `box.cfs_ready` to decide when to offer printing and filament operations.
+The `startup_phase` field reports `discovering`, `initializing`, `ready` or
+`error`. Show `startup_error` when present.
+
+A successful discovery with no controllers permits external spool use
+immediately. A connected controller can report idle before automatic
+preloading begins. Klipper checks for consistent, verified paths and spool
+presence across two idle polling intervals. A conflict, missing response
+or change in the readings restarts this check. A persistent conflict
+reports an error and can recover when the path stabilizes. Print admission
+and manual filament operations share this check. Homing, heating and
+cancellation remain independent.
+
+The sole exception is an idle, recoverable CFS overtravel fault with one
+verified partial loaded lane and no filament detected by the printhead.
+`box.partial_unload_available` lets clients offer the ordinary Unload for
+that loaded slot while `cfs_ready` is false. It does not admit load,
+printing, or RFID operations. Unload clears the controller fault and retracts
+using only the CFS transport, rechecking the inlet and printhead sensor before
+retraction. The normal startup check still confirms readiness afterwards.
+
+During a settled pause, the `paused_profile_editable_slots` status lists present
+untagged CFS slots whose assigned metadata can be edited. It also lists the
+current or replacement External slot when the settled service capability
+permits motion. The ordinary `print_locked_slots` assignment list is unchanged,
+and clearing an assigned slot remains blocked. A stale or unavailable snapshot
+returns an empty editable list. This is not permission to remap tools or move filament.
+
+Disconnect invalidates operations, stops polling and cancels deferred runout. A new
 connection refreshes identity reservations from the persisted store. Results
 from an earlier connection cannot restore readiness after disconnect.
 

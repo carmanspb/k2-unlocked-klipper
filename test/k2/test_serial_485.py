@@ -1,12 +1,15 @@
 # Tests for the K2 RS-485 transport without printer hardware.
 # Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
+import errno
 import importlib.util
 import logging
 from pathlib import Path
 import queue
+import struct
 import sys
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -96,6 +99,7 @@ class SerialDevice:
     def __init__(self):
         self.rx = queue.Queue()
         self.writes = []
+        self.write_times = []
         self.closed = False
         self.written = threading.Event()
         self.on_write = self.reply
@@ -107,7 +111,7 @@ class SerialDevice:
         pass
 
     def fileno(self):
-        raise OSError("fake serial device")
+        raise OSError(errno.ENOTTY, "fake serial device")
 
     def read(self, count):
         try:
@@ -124,6 +128,7 @@ class SerialDevice:
 
     def write(self, wire):
         self.writes.append(wire)
+        self.write_times.append(time.monotonic())
         if self.on_write is not None:
             self.on_write(wire)
         self.written.set()
@@ -141,22 +146,168 @@ class FramingTests(unittest.TestCase):
     def setUp(self):
         self.bus = transport.Serial_485_Wrapper(Config(Printer()))
 
-    def test_belt_request_waits_for_bus_silence(self):
+    def test_waits_for_bus_silence_rechecking_new_rx(self):
         self.bus._last_bus_activity = 1.
-        with mock.patch.object(transport.time, "monotonic",
-                               side_effect=[1., 1.01]):
-            with mock.patch.object(self.bus._stop_request_worker,
-                                   "wait") as wait:
-                self.bus._wait_for_bus_idle(0x21)
-        wait.assert_called_once()
-        self.assertAlmostEqual(
-            wait.call_args.args[0], transport.BELT_BUS_IDLE)
+        clock = [1.]
 
-    def test_non_belt_request_skips_bus_silence(self):
+        def wait(duration):
+            clock[0] += duration
+            if len(waits.call_args_list) == 1:
+                self.bus._mark_bus_activity(clock[0] - .001)
+
+        with mock.patch.object(transport.time, "monotonic",
+                               side_effect=lambda: clock[0]):
+            with mock.patch.object(self.bus._stop_request_worker, "wait",
+                                   side_effect=wait) as waits:
+                self.bus._wait_for_bus_idle()
+        self.assertEqual(waits.call_count, 2)
+        self.assertAlmostEqual(waits.call_args_list[0].args[0],
+                               transport.BUS_IDLE)
+        self.assertAlmostEqual(clock[0], 1. + 2 * transport.BUS_IDLE - .001)
+
+    def test_busy_bus_is_bounded_without_a_write(self):
         self.bus._last_bus_activity = 1.
-        with mock.patch.object(self.bus._stop_request_worker, "wait") as wait:
-            self.bus._wait_for_bus_idle(0x81)
-        wait.assert_not_called()
+        clock = [1.]
+
+        def wait(duration):
+            clock[0] += duration
+            self.bus._mark_bus_activity(clock[0])
+
+        with mock.patch.object(transport.time, "monotonic",
+                               side_effect=lambda: clock[0]):
+            with mock.patch.object(self.bus._stop_request_worker, "wait",
+                                   side_effect=wait):
+                with self.assertRaisesRegex(RuntimeError, "bus stayed busy"):
+                    self.bus._wait_for_bus_idle()
+        self.assertAlmostEqual(clock[0], 1. + transport.BUS_IDLE_TIMEOUT)
+        self.assertEqual(self.bus._stats["timeouts"], 1)
+
+    def test_wait_for_idle_stops_without_sending(self):
+        self.bus._last_bus_activity = 1.
+        self.bus._request_stop_error = RuntimeError("disconnect")
+        with mock.patch.object(transport.time, "monotonic", return_value=1.):
+            with mock.patch.object(self.bus._stop_request_worker, "wait",
+                                   side_effect=lambda *_:
+                                   self.bus._stop_request_worker.set()):
+                with self.assertRaisesRegex(RuntimeError, "disconnect"):
+                    self.bus._wait_for_bus_idle()
+
+    def test_activity_timestamp_never_moves_backwards(self):
+        self.bus._mark_bus_activity(2.)
+        self.bus._mark_bus_activity(1.)
+        self.assertEqual(self.bus._last_bus_activity, 2.)
+
+    def test_tx_accounting_is_wire_time_not_flush(self):
+        serial = self.bus._serial = mock.Mock()
+        wire = transport.build_485_frame(1, 0x0a, bytes(range(100)))
+        serial.write.return_value = len(wire)
+        with mock.patch.object(transport.time, "monotonic", return_value=1.):
+            self.bus._write_frame(wire)
+        serial.flush.assert_not_called()
+        self.assertAlmostEqual(self.bus._last_bus_activity,
+                               1. + len(wire) * 10. / self.bus.baud)
+        self.assertEqual(self.bus._stats["tx_bytes"], len(wire))
+
+    def test_tx_empty_uses_actual_uart_and_never_shortens_estimate(self):
+        serial = self.bus._serial = mock.Mock()
+        serial.fileno.return_value = 7
+        self.bus._last_bus_activity = 2.
+        line_status = [struct.pack("I", 0),
+                       struct.pack("I", transport.TIOCSER_TEMT)]
+        with mock.patch.object(transport.time, "monotonic", return_value=1.):
+            with mock.patch.object(transport.fcntl, "ioctl",
+                                   side_effect=line_status) as ioctl:
+                with mock.patch.object(self.bus._stop_request_worker,
+                                       "wait") as wait:
+                    self.bus._wait_tx_empty()
+        self.assertEqual(ioctl.call_count, 2)
+        ioctl.assert_called_with(7, transport.TIOCSERGETLSR,
+                                 struct.pack("I", 0))
+        wait.assert_called_once()
+        self.assertEqual(self.bus._last_bus_activity, 2.)
+
+    def test_tx_empty_unsupported_uses_wire_estimate(self):
+        serial = self.bus._serial = mock.Mock()
+        serial.fileno.return_value = 7
+        self.bus._last_bus_activity = 2.
+        for code in (errno.ENOTTY, errno.EOPNOTSUPP):
+            with self.subTest(errno=code):
+                with mock.patch.object(transport.fcntl, "ioctl",
+                                       side_effect=OSError(
+                                           code, "unsupported")):
+                    self.bus._wait_tx_empty()
+                self.assertEqual(self.bus._last_bus_activity, 2.)
+
+    def test_tx_empty_is_bounded(self):
+        serial = self.bus._serial = mock.Mock()
+        serial.fileno.return_value = 7
+        clock = [1.]
+
+        def wait(duration):
+            clock[0] += duration
+
+        with mock.patch.object(transport.time, "monotonic",
+                               side_effect=lambda: clock[0]):
+            with mock.patch.object(transport.fcntl, "ioctl",
+                                   return_value=struct.pack("I", 0)):
+                with mock.patch.object(self.bus._stop_request_worker, "wait",
+                                       side_effect=wait):
+                    with self.assertRaisesRegex(
+                            RuntimeError, "transmitter stayed busy"):
+                        self.bus._wait_tx_empty()
+        self.assertAlmostEqual(clock[0], 1. + transport.TX_EMPTY_LIMIT)
+
+    def test_tx_empty_stop_does_not_poll_again(self):
+        serial = self.bus._serial = mock.Mock()
+        serial.fileno.return_value = 7
+        self.bus._request_stop_error = RuntimeError("disconnect")
+        with mock.patch.object(transport.fcntl, "ioctl",
+                               return_value=struct.pack("I", 0)) as ioctl:
+            with mock.patch.object(self.bus._stop_request_worker, "wait",
+                                   side_effect=lambda *_:
+                                   self.bus._stop_request_worker.set()):
+                with self.assertRaisesRegex(RuntimeError, "disconnect"):
+                    self.bus._wait_tx_empty()
+        ioctl.assert_called_once()
+
+    def test_response_timeout_starts_after_estimated_wire_end(self):
+        # With the UART queued, a 258-byte request takes ~11.2 ms at
+        # 230400 baud. A reply one ms after transmission is valid even
+        # when the caller only grants a five-ms response timeout.
+        maximum = transport.build_485_body(
+            1, 0x0a, bytes(transport.PACK_LEN_MAX - transport.PACK_LEN_MIN))
+        request = self.bus._prepare_request(maximum)
+        wire_time = self.bus._wire_time(len(request["wire"]))
+        self.assertEqual(len(request["wire"]), 258)
+        serial = self.bus._serial = mock.Mock()
+        serial.write.return_value = 258
+        self.bus._ensure_connected = mock.Mock()
+        self.bus._wait_for_bus_idle = mock.Mock()
+        response = transport.build_485_frame(1, 0x0a)
+        clock = [1.]
+
+        def wait_response(addr, func, timeout):
+            self.assertEqual((addr, func), (1, 0x0a))
+            # A real write is asynchronous; simulate the receiver's arrival
+            # independently of the host's response deadline.
+            arrival = 1. + wire_time + .001
+            deadline = clock[0] + timeout
+            clock[0] = min(arrival, deadline)
+            return response if arrival <= deadline else None
+
+        pending = transport._Serial485Request(
+            1, request, .005, 1, Completion())
+        with mock.patch.object(transport.time, "monotonic",
+                               side_effect=lambda: clock[0]):
+            with mock.patch.object(self.bus, "_wait_for_response",
+                                   side_effect=wait_response) as wait:
+                with mock.patch.object(self.bus, "_wait_tx_empty") as drain:
+                    self.bus._process_request(pending)
+        self.assertEqual(pending.response, response)
+        wait.assert_called_once()
+        self.assertAlmostEqual(wait.call_args.args[2], wire_time + .005)
+        drain.assert_not_called()
+        serial.write.assert_called_once()
 
     def test_captured_motor_frames(self):
         for mode, captured in (
@@ -283,6 +434,192 @@ class RequestTests(unittest.TestCase):
         self.device.on_write = lambda wire: self.device.rx.put(reply)
         self.assertEqual(self.bus.cmd_send_data_with_response(body), reply)
 
+    def test_bus_wide_idle_with_sustained_mixed_requests(self):
+        checked = []
+
+        def check_and_reply(wire):
+            with self.bus._rx_cond:
+                prior = self.bus._last_bus_activity
+            elapsed = self.device.write_times[-1] - prior
+            self.assertGreaterEqual(elapsed, transport.BUS_IDLE)
+            checked.append(wire[1])
+            self.device.reply(wire)
+
+        self.device.on_write = check_and_reply
+        for model, motors, belts in (
+                ("plus", (0x81, 0x82, 0x83, 0x84), (0x21, 0x22)),
+                ("pro", (0x81, 0x82), ())):
+            for units in range(5):
+                with self.subTest(model=model, cfs_units=units):
+                    traffic = ([(addr, 0x0a) for addr in range(1, units + 1)]
+                               + [(addr, 0x0c) for addr in motors]
+                               + [(addr, 0) for addr in belts])
+                    for address, func in traffic * 2:
+                        response = self.bus.cmd_send_data_with_response(
+                            transport.build_485_body(address, func),
+                            timeout=.1)
+                        self.assertEqual(response[1], address)
+                        self.assertEqual(response[4], func)
+        self.assertGreater(len(checked), 100)
+
+    def test_cfs_assignment_reserves_duplicate_reply_wire_time(self):
+        sys.path.insert(0, str(ROOT / "klippy"))
+        try:
+            from extras.box_protocol import AutoAddressClient
+        finally:
+            sys.path.remove(str(ROOT / "klippy"))
+
+        id1, id2 = bytes(range(1, 13)), bytes(range(2, 14))
+        first = transport.build_485_frame(1, 0xa0, b"\x01\x00" + id1)
+        second = transport.build_485_frame(2, 0xa0, b"\x01\x00" + id2)
+        client = AutoAddressClient(self.bus)
+        self.device.on_write = lambda wire: self.device.rx.put(first)
+        with mock.patch.object(self.bus, "_wire_time",
+                               wraps=self.bus._wire_time) as wire_time:
+            self.assertEqual(client.assign(id1, 1).uniid, id1)
+            wire_time.assert_any_call(2 * len(first))
+        reserved = self.bus._last_bus_activity
+        idle = self.bus._wait_for_bus_idle
+
+        def enter_idle():
+            # The two duplicate replies arrive after the first assignment
+            # returned, but before the second broadcast can be sent.
+            self.device.rx.put(first * 2)
+            with self.bus._rx_cond:
+                if not self.bus._rx_cond.wait_for(
+                        lambda: len(self.bus._rx_frames) == 2, timeout=1.):
+                    raise RuntimeError("assignment replies not observed")
+            idle()
+
+        self.device.on_write = lambda wire: self.device.rx.put(second)
+        with mock.patch.object(self.bus, "_wait_for_bus_idle",
+                               side_effect=enter_idle):
+            self.assertEqual(client.assign(id2, 2).uniid, id2)
+        self.assertGreaterEqual(self.device.write_times[-1] - reserved,
+                                transport.BUS_IDLE)
+        self.assertEqual(self.bus._stats["rx_stale_dropped"], 2)
+
+    def test_very_late_assignment_reply_cannot_verify_wrong_identity(self):
+        sys.path.insert(0, str(ROOT / "klippy"))
+        try:
+            from extras.box_protocol import AutoAddressClient, ProtocolError
+        finally:
+            sys.path.remove(str(ROOT / "klippy"))
+
+        # This reply arrives after the next request is already on the wire:
+        # generic broadcast matching cannot distinguish it. The existing
+        # CFS decoder must still reject both a wrong address and wrong ID.
+        id1, id2 = bytes(range(1, 13)), bytes(range(2, 14))
+        client = AutoAddressClient(self.bus)
+        for stale, error in (
+                (transport.build_485_frame(1, 0xa0, b"\x01\x00" + id1),
+                 "unexpected address"),
+                (transport.build_485_frame(2, 0xa0, b"\x01\x00" + id1),
+                 "UniID does not match")):
+            with self.subTest(error=error):
+                self.device.on_write = lambda wire: self.device.rx.put(stale)
+                with self.assertRaisesRegex(ProtocolError, error):
+                    client.assign(id2, 2)
+
+    def test_max_frame_short_timeout_respects_wire_time_before_retry(self):
+        self.device.on_write = None
+        payload = bytes(transport.PACK_LEN_MAX - transport.PACK_LEN_MIN)
+        maximum = transport.build_485_body(1, 0x0a, payload)
+        # SerialDevice.fileno raises ENOTTY: no hardware TEMT available.
+        self.assertIsNone(self.bus.cmd_send_data_with_response(
+            maximum, timeout=.002, attempts=2))
+        self.assertEqual(len(self.device.writes), 2)
+        wire_len = len(self.device.writes[0])
+        self.assertEqual(wire_len, 258)
+        gap = self.device.write_times[1] - self.device.write_times[0]
+        self.assertGreaterEqual(gap, self.bus._wire_time(wire_len)
+                                + transport.BUS_IDLE)
+        self.assertTrue(self.bus.get_status(0.)["connected"])
+
+    def test_late_reply_extends_idle_and_is_not_next_response(self):
+        stale = transport.build_485_frame(1, 0x0a, b"\x07")
+        fresh = transport.build_485_frame(1, 0x0a, b"\x08")
+        self.device.on_write = None
+        with mock.patch.object(self.device, "fileno", return_value=7):
+            with mock.patch.object(transport.fcntl, "ioctl",
+                                   return_value=struct.pack(
+                                       "I", transport.TIOCSER_TEMT)):
+                self.assertIsNone(self.bus.cmd_send_data_with_response(
+                    self.body, timeout=.01))
+
+        marked = threading.Event()
+        late_at = []
+        mark = self.bus._mark_bus_activity
+        idle = self.bus._wait_for_bus_idle
+
+        def record(when):
+            mark(when)
+            if not marked.is_set():
+                late_at.append(when)
+                marked.set()
+
+        def enter_idle():
+            # A delayed reply to the timed-out transaction arrives while
+            # the next request has not yet been allowed to write.
+            self.device.rx.put(stale)
+            if not marked.wait(1.):
+                raise RuntimeError("late reply not observed by reader")
+            with self.bus._rx_cond:
+                if not self.bus._rx_cond.wait_for(
+                        lambda: stale in self.bus._rx_frames, timeout=1.):
+                    raise RuntimeError("late reply was not queued")
+            idle()
+
+        self.device.on_write = lambda wire: self.device.rx.put(fresh)
+        with mock.patch.object(self.bus, "_mark_bus_activity",
+                               side_effect=record):
+            with mock.patch.object(self.bus, "_wait_for_bus_idle",
+                                   side_effect=enter_idle):
+                self.assertEqual(self.bus.cmd_send_data_with_response(
+                    self.body), fresh)
+        self.assertEqual(len(self.device.writes), 2)
+        self.assertGreaterEqual(self.device.write_times[-1] - late_at[0],
+                                transport.BUS_IDLE)
+        self.assertGreaterEqual(self.bus._stats["rx_stale_dropped"], 1)
+
+    def test_busy_bus_worker_fails_without_sending(self):
+        self.bus._mark_bus_activity(
+            time.monotonic() + 2 * transport.BUS_IDLE_TIMEOUT)
+        with self.assertRaisesRegex(RuntimeError, "bus stayed busy"):
+            self.bus.cmd_send_data_with_response(self.body, attempts=2)
+        self.assertEqual(self.device.writes, [])
+        self.assertTrue(self.bus.get_status(0.)["connected"])
+
+    def test_busy_transmitter_after_timeout_disconnects(self):
+        self.device.on_write = None
+        with mock.patch.object(self.device, "fileno", return_value=7):
+            with mock.patch.object(transport.fcntl, "ioctl",
+                                   return_value=struct.pack("I", 0)):
+                with self.assertRaisesRegex(
+                        RuntimeError, "transmitter stayed busy"):
+                    self.bus.cmd_send_data_with_response(self.body, timeout=.01)
+        self.assertFalse(self.bus.get_status(0.)["connected"])
+        self.assertEqual(self.bus._stats["send_errors"], 1)
+        self.assertEqual(len(self.device.writes), 1)
+
+    def test_disconnection_during_idle_wait_does_not_send(self):
+        self.bus._mark_bus_activity(time.monotonic() + .03)
+        started = threading.Event()
+        idle = self.bus._wait_for_bus_idle
+
+        def entered():
+            started.set()
+            idle()
+
+        with mock.patch.object(self.bus, "_wait_for_bus_idle",
+                               side_effect=entered):
+            pending = self.submit()
+            self.assertTrue(started.wait(1.))
+            self.bus._handle_disconnect()
+            with self.assertRaisesRegex(RuntimeError, "disconnected"):
+                self.result(pending)
+        self.assertEqual(self.device.writes, [])
+
     def test_timeout_does_not_retry_without_explicit_request(self):
         self.device.on_write = None
         self.assertIsNone(self.bus.cmd_send_data_with_response(
@@ -351,6 +688,41 @@ class RequestTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "reader_error"):
             self.result(pending)
         self.assertFalse(self.bus.get_status(0.)["connected"])
+
+    def test_idle_background_request_never_queues_during_session(self):
+        with self.bus.request_session() as session:
+            self.assertEqual(
+                self.bus.try_send_data_with_response(self.body, .5),
+                (False, None))
+            self.assertEqual(self.device.writes, [])
+            self.assertIsNotNone(session.cmd_send_data_with_response(self.body))
+        admitted, response = self.bus.try_send_data_with_response(self.body, .5)
+        self.assertTrue(admitted)
+        self.assertIsNotNone(response)
+        self.assertEqual(len(self.device.writes), 2)
+
+    def test_idle_background_request_does_not_disturb_foreign_queue(self):
+        self.device.on_write = None
+        active = self.submit()
+        self.assertTrue(self.device.written.wait(1.))
+        ordinary = self.submit()
+        self.assertEqual(
+            self.bus.try_send_data_with_response(self.body, .5),
+            (False, None))
+        with self.bus._request_cond:
+            self.assertEqual(list(self.bus._request_queue), [ordinary])
+        self.device.on_write = self.device.reply
+        self.device.reply(self.device.writes[0])
+        self.assertIsNotNone(self.result(active))
+        self.assertIsNotNone(self.result(ordinary))
+        self.assertEqual(len(self.device.writes), 2)
+
+    def test_idle_background_timeout_is_distinct_from_busy(self):
+        self.device.on_write = None
+        self.assertEqual(self.bus.try_send_data_with_response(self.body, .02),
+                         (True, None))
+        self.assertEqual(len(self.device.writes), 1)
+        self.assertEqual(self.bus.get_status(0.)['timeouts'], 1)
 
     def test_session_excludes_foreign_requests_even_with_priority(self):
         with self.bus.request_session() as session:

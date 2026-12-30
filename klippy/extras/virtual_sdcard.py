@@ -213,9 +213,10 @@ class VirtualSD:
             return True
         if not self.cmd_from_sd or self.dispatch_line is None:
             return False
-        # Also allow slicers to issue the chamber wait independently.
+        # Slicers may issue warmup commands outside START_PRINT.
         line = self.dispatch_line.split(";", 1)[0].strip()
-        return bool(re.match(r"^(?:N\d+\s*)?M191(?=\s|S|$)",
+        return bool(re.match(r"^(?:N\d+\s*)?(?:M191(?=\s|S|$)"
+                             r"|(?:PRINT_WARMUP|WAIT_FOR_CHAMBER)(?=\s|$))",
                              line, re.IGNORECASE))
 
     def retry_bed_inspection(self):
@@ -234,6 +235,20 @@ class VirtualSD:
             raise self.gcode.error("Select a file before resuming")
         if self.work_timer is not None:
             raise self.gcode.error("SD busy")
+        self.printer.send_event("virtual_sdcard:before_start")
+        try:
+            waiting = any(self.printer.send_event(
+                "virtual_sdcard:preflight", self) or ())
+        except Exception as exc:
+            if self._cancel_requested():
+                self._reset_file()
+                return
+            raise self.gcode.error("Unable to check print startup: %s" % exc)
+        if self._cancel_requested() and waiting:
+            self._reset_file()
+            return
+        if waiting:
+            return
         # An admitted load/start command may have yielded during AIO.
         # Finish handing over to the SD worker, but dispatch no G-code if
         # cancellation arrived. The queued CANCEL_PRINT owns final cleanup.
@@ -283,6 +298,7 @@ class VirtualSD:
         self.require_no_cancel()
         if self.work_timer is not None:
             raise gcmd.error("SD busy")
+        self.printer.send_event("virtual_sdcard:before_start")
         calibrate = self.requested_calibration(gcmd)
         self._reset_file()
         filename = gcmd.get("FILENAME")

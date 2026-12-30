@@ -119,9 +119,22 @@ class PurgePolicyTest(unittest.TestCase):
         length, _ = engine._chute_purge_plan(0, 1, True, request)
         self.assertAlmostEqual(length * FILAMENT_AREA, 37.5)
 
-    def test_external_spool_is_unconfirmed_after_restart(self):
+    def test_external_start_and_reload_compare_hotend_history(self):
         self.previous = {'slot': 3, 'material': 'PLA', 'color': 'RED'}
+        for pending in (False, True):
+            self.pending = pending
+            for material, color, expected in (
+                    ('PLA', 'RED', 25.), ('PLA', 'BLUE', 70.),
+                    ('PETG', 'RED', 110.), ('PLA', '', 110.)):
+                with self.subTest(pending=pending, material=material,
+                                  color=color):
+                    self.identities[3] = (material, color)
+                    self.assertEqual(self.length(3, 3), expected)
+
+    def test_external_start_without_history_needs_full_purge(self):
         self.assertEqual(self.length(3, 3), 110.)
+
+    def test_confirmed_loaded_external_gets_short_purge(self):
         self.engine.external_confirmed = True
         self.assertEqual(self.length(3, 3), 20.)
 

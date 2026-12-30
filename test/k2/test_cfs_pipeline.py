@@ -2,6 +2,7 @@
 # Copyright (C) 2026  219259732+carmanspb@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 import struct
 import sys
@@ -12,6 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'klippy'))
 from extras import box, box_gcode, box_protocol as protocol
+from extras.box_change import ChangeRequest
 from extras.serial_485 import build_485_frame
 from gcode import CommandError, Coord, GCodeCommand, GCodeDispatch
 import test_cfs_lifecycle as lifecycle
@@ -208,9 +210,16 @@ class CFSPipelineTests(unittest.TestCase):
 
         with mock.patch.object(driver, 'query_buffer', interleave):
             with self.assertRaisesRegex(box.BoxError, 'state changed'):
-                self.box.read_live_state(include_topology=False, strict=False)
-        self.assertEqual(self.box.snapshot.loaded_slot, -1)
-        self.assertFalse(self.box.snapshot.filament_detected)
+                self.box.read_live_state(
+                    include_topology=False, strict=False, retry=False)
+            self.assertEqual(self.box.snapshot.loaded_slot, -1)
+            self.assertFalse(self.box.snapshot.filament_detected)
+            # An operation reads again instead.
+            observed.clear()
+            self.controller.path_present = self.controller.sensor = True
+            live = self.box.read_live_state(include_topology=False)
+        self.assertEqual(live.loaded_slot, -1)
+        self.assertIs(self.box.snapshot, live)
 
     def test_disconnected_read_keeps_unknown_snapshot(self):
         del self.box.read_live_state
@@ -427,6 +436,162 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertFalse(self.box.drivers_ready)
         self.assertEqual(self.controller.tracking_requests, [False])
 
+    def setup_overtravel(self):
+        controller = self.controller
+        controller.path_present = True
+        controller.state_status = protocol.STATUS_OVERTRAVEL
+        self.box.rfid_presence[1] = 1
+        self.box._begin_startup()
+        del self.box.read_live_state
+        original = controller.cmd_send_data_with_response
+
+        def exchange(request, timeout):
+            address, command, payload = request[0], request[3], request[4:]
+            if command == protocol.CMD_BOX_STATE and controller.state_status:
+                return build_485_frame(
+                    address, command, bytes((32, 55, 0, 4, 1, 1)),
+                    header_byte=controller.state_status)
+            if command == protocol.CMD_BUFFER:
+                return build_485_frame(address, command, b"\x00")
+            if command == protocol.CMD_TRACKING and payload[0] == 0:
+                controller.state_status = 0
+            return original(request, timeout)
+
+        controller.cmd_send_data_with_response = exchange
+        self.box.read_live_state(include_topology=False)
+        self.assertFalse(self.box.get_status(0.)["cfs_ready"])
+
+    def test_overtravel_admits_only_unload_and_verifies_hardware(self):
+        self.setup_overtravel()
+        self.assertTrue(self.box.get_status(0.)["partial_unload_available"])
+        self.assertEqual(self.box.api.require_manual_operation(unload=True), 0)
+        with self.assertRaisesRegex(box.APIError, "OVERTRAVEL"):
+            self.box.api.require_manual_operation()
+        with self.assertRaisesRegex(box.APIError, "OVERTRAVEL"):
+            self.box.api.require_manual_operation(unload=True, slot=1)
+        self.printer.gcode.run_script_from_command.reset_mock()
+        self.run_registered("BOX_UNLOAD")
+        self.assertEqual(self.controller.unload_requests, [1])
+        self.assertEqual(self.controller.tracking_requests, [False])
+        self.assertEqual(self.controller.stages, [])
+        self.assertEqual(self.box.snapshot.loaded_slot, -1)
+        self.assertFalse(self.box.snapshot.filament_detected)
+        for call in self.printer.gcode.run_script_from_command.call_args_list:
+            self.assertTrue(
+                call.args[0].startswith("SET_FILAMENT_SENSOR"), call)
+        self.assertFalse(self.box.get_status(0.)["partial_unload_available"])
+        self.assertFalse(self.box.get_status(0.)["cfs_ready"])
+        for _ in range(2):
+            self.printer.reactor.now += box.IDLE_POLL
+            self.box.read_live_state(include_topology=False)
+        self.assertTrue(self.box.get_status(0.)["cfs_ready"])
+
+    def test_overtravel_api_unload_uses_same_physical_operation(self):
+        self.setup_overtravel()
+        api = self.box.api
+        info = api.info()
+        request = dict(api_version=1, request_id=info["next_request_id"],
+                       topology=info["topology"], operation="unload",
+                       slot="loaded")
+        self.printer.gcode.create_gcode_command.return_value = mock.Mock(
+            error=CommandError)
+        self.printer.reactor.callbacks.clear()
+        response = api.submit(request)
+        self.assertEqual(response["operation"]["state"], "accepted")
+        self.assertFalse(self.box.get_status(0.)["partial_unload_available"])
+        self.printer.reactor.callbacks.pop(0)(100.)
+        result = api.result(dict(api_version=1,
+                                 request_id=request["request_id"]))
+        self.assertEqual(result["operation"]["state"], "succeeded", result)
+        self.assertEqual(self.controller.unload_requests, [1])
+        self.assertEqual(self.box.snapshot.loaded_slot, -1)
+
+    def test_overtravel_rejects_unsafe_cached_path(self):
+        self.setup_overtravel()
+        snapshot = self.box.snapshot
+        for changes in (dict(filament_detected=True),
+                        dict(filament_detected=None),
+                        dict(loaded_slot=None), dict(loaded_mask=3),
+                        dict(slot_mask=0), dict(buffer_state=3),
+                        dict(tracking=True), dict(data_ready=False),
+                        dict(conflict="multiple paths")):
+            with self.subTest(changes=changes):
+                self.box.snapshot = replace(snapshot, **changes)
+                self.assertFalse(self.box.get_status(0.)[
+                    "partial_unload_available"])
+                with self.assertRaisesRegex(box.APIError, "OVERTRAVEL"):
+                    self.box.api.require_manual_operation(unload=True)
+        self.box.snapshot = snapshot
+        for state in ("printing", "paused"):
+            self.printer.objects["print_stats"].state = state
+            self.assertFalse(
+                self.box.get_status(0.)["partial_unload_available"])
+        self.assertEqual(self.controller.tracking_requests, [])
+        self.assertEqual(self.controller.unload_requests, [])
+
+    def test_overtravel_changed_sensor_never_feeds_or_heats(self):
+        self.setup_overtravel()
+        self.controller.sensor = True
+        with self.assertRaisesRegex(CommandError, "partial path changed"):
+            self.run_registered("BOX_UNLOAD")
+        self.assertEqual(self.controller.unload_requests, [])
+        self.assertEqual(self.controller.tracking_requests, [])
+        self.assertEqual(self.controller.stages, [])
+
+    def test_overtravel_sensor_arrives_after_clear_no_retract(self):
+        self.setup_overtravel()
+        original = self.controller.cmd_send_data_with_response
+
+        def exchange(request, timeout):
+            result = original(request, timeout)
+            if request[3] == protocol.CMD_TRACKING:
+                self.controller.sensor = True
+            return result
+
+        self.controller.cmd_send_data_with_response = exchange
+        with self.assertRaisesRegex(CommandError, "partial path changed"):
+            self.run_registered("BOX_UNLOAD")
+        self.assertEqual(self.controller.tracking_requests, [False])
+        self.assertEqual(self.controller.unload_requests, [])
+        self.assertEqual(self.controller.stages, [])
+
+    def test_overtravel_unload_ack_without_verified_empty_fails(self):
+        self.setup_overtravel()
+        self.controller.drop_after_unload = True
+        with self.assertRaisesRegex(CommandError, "fresh CFS state"):
+            self.run_registered("BOX_UNLOAD")
+        self.assertEqual(self.controller.unload_requests, [1])
+        self.assertFalse(self.box.snapshot.data_ready)
+        self.assertIsNone(self.box.snapshot.loaded_slot)
+        self.assertFalse(self.box.get_status(0.)["cfs_ready"])
+
+    def test_overtravel_sensor_changes_during_final_status_round_trips(self):
+        self.setup_overtravel()
+        original = self.controller.cmd_send_data_with_response
+
+        def exchange(request, timeout):
+            result = original(request, timeout)
+            if (request[3] == protocol.CMD_BUFFER
+                    and self.controller.tracking_requests):
+                self.controller.sensor = True
+            return result
+
+        self.controller.cmd_send_data_with_response = exchange
+        with self.assertRaisesRegex(CommandError, "partial path changed"):
+            self.run_registered("BOX_UNLOAD")
+        self.assertEqual(self.controller.tracking_requests, [False])
+        self.assertEqual(self.controller.unload_requests, [])
+
+    def test_overtravel_stalled_retract_never_repositions(self):
+        self.setup_overtravel()
+        self.controller.unload_status = protocol.STATUS_UNLOAD_MOTOR_BLOCKED
+        with mock.patch.object(self.box, "_stalled_motors", return_value=[]), \
+                mock.patch.object(self.box, "filament_retry_motion") as retry:
+            with self.assertRaises(CommandError):
+                self.run_registered("BOX_UNLOAD")
+            retry.assert_not_called()
+        self.assertEqual(self.controller.unload_requests, [1])
+
     def test_unload_requires_sensor_and_path_clear_before_success(self):
         self.box.physical_load(0)
         self.box.physical_unload(allow_extruder_retract=False)
@@ -481,6 +646,158 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertEqual(self.box.runout_origin, 0)
         self.assertTrue(snapshot.filament_detected)
 
+    def test_runout_matches_consumed_source_across_refill_and_live_edits(self):
+        command = self.configure_hotend()
+        stats = self.printer.objects['print_stats']
+        stats.state, stats.print_start_time = 'printing', 100.
+        profile = dict(material='PLA', color='#111111')
+        other = dict(material='ABS', color='#222222')
+        self.box.set_profile(0, profile)
+        self.box.set_profile(1, profile)
+        self.box.set_profile(2, other)
+        self.box.change_engine.change(command, 0, flush=True)
+        self.assertEqual(self.box.hotend_filament()['slot'], 0)
+        owner = self.box.tracking_owner
+        self.assertIsNotNone(owner)
+
+        self.box.snapshot = replace(self.box.snapshot, path_box=1,
+                                    status_code=protocol.STATUS_RUNOUT,
+                                    slot_mask=0b111)
+        self.box.read_live_state = lambda **kw: self.box.snapshot
+        self.assertEqual(self.box.runout_recovery()['target_slot'], 1)
+        # The actual presence event must continue clearing a new insertion.
+        self.box.rfid_presence[1] = 0b111
+        self.box._reconcile_presence(1, 0b110)
+        self.box._reconcile_presence(1, 0b111)
+        self.assertFalse(self.box.profile(0)['material'])
+        self.assertEqual(self.box.runout_recovery()['target_slot'], 1)
+        self.box.set_profile(0, other)
+        # Never match the new, different spool at the source to slot 2.
+        self.assertEqual(self.box.runout_recovery()['target_slot'], 1)
+
+        # A candidate insertion clears its profile, so it no longer matches.
+        self.box._reconcile_presence(1, 0b101)
+        self.box._reconcile_presence(1, 0b111)
+        self.assertFalse(self.box.runout_recovery()['recoverable'])
+        self.box.set_profile(1, other)
+        self.assertFalse(self.box.runout_recovery()['recoverable'])
+        self.box.set_profile(1, profile)
+        self.assertEqual(self.box.runout_recovery()['target_slot'], 1)
+
+        # Verify live candidate selection across all four CFS units, without
+        # accepting an absent matching slot or inventing a source identity.
+        for count in range(1, 5):
+            with self.subTest(cfs_count=count):
+                address = count
+                if address not in self.box.drivers:
+                    self.box.drivers[address] = protocol.BoxDriver(
+                        self.controller, address)
+                    self.box.box_ids[address] = bytes([address] * 12)
+                target = (address - 1) * 4 + 1
+                self.box.set_profile(target, profile)
+                self.box.snapshot = replace(
+                    self.box.snapshot, slot_mask=(1 << 0) | (1 << target))
+                self.assertEqual(
+                    self.box.runout_recovery()['target_slot'], target)
+        self.box.snapshot = replace(self.box.snapshot, slot_mask=1)
+        self.assertFalse(self.box.runout_recovery()['recoverable'])
+
+        # Neither a subsequent tracking owner nor a fresh print may inherit
+        # this consumed-source history, even when the slot number is reused.
+        self.box.snapshot = replace(self.box.snapshot, slot_mask=0b111)
+        self.box._set_tracking_owner(1, 0, renew=True)
+        self.assertFalse(self.box.runout_recovery()['recoverable'])
+        stats.print_start_time = 200.
+        self.assertFalse(self.box.runout_recovery()['recoverable'])
+        self.box._reset_runout_defer()
+        self.assertIsNone(self.box._runout_print_source)
+
+    def test_runout_without_matching_candidate_keeps_same_slot_resume(self):
+        command = self.configure_hotend()
+        stats = self.printer.objects['print_stats']
+        stats.state, stats.print_start_time = 'printing', 100.
+        self.box.set_profile(0, dict(material='PLA', color='#111111'))
+        self.box.change_engine.change(command, 0, flush=True)
+        self.box.snapshot = replace(self.box.snapshot, path_box=1,
+                                    status_code=protocol.STATUS_RUNOUT,
+                                    slot_mask=0)
+        self.box.read_live_state = lambda **kw: self.box.snapshot
+        self.box.rfid_presence[1] = 1
+        self.box._reconcile_presence(1, 0)
+        self.box._reconcile_presence(1, 1)
+        self.box.snapshot = replace(self.box.snapshot, slot_mask=1)
+        engine = self.box.change_engine
+        with mock.patch.object(self.box, 'pause_print', return_value=True), \
+                mock.patch.object(engine, '_feed_runout_tail'):
+            self.assertFalse(engine.runout(command))
+        self.assertEqual(engine.resume_recovery.target, 0)
+        self.assertTrue(engine.resume_recovery.automatic)
+        self.assertFalse(self.box.profile(0)['material'])
+
+    def test_external_runout_opens_native_attendance_with_reason(self):
+        for fitted in (False, True):
+            with self.subTest(fitted=fitted):
+                command = self.configure_hotend()
+                engine = self.box.change_engine
+                self.box.last_loaded_slot = self.box.external_slot
+                self.box.drivers = ({1: protocol.BoxDriver(self.controller, 1)}
+                                    if fitted else {})
+                self.controller.sensor = False
+                self.box.pause_resume.is_paused = True
+                with mock.patch.object(self.box, 'pause_print',
+                                       return_value=True), \
+                        mock.patch.object(engine, '_feed_runout_tail') as tail:
+                    engine.runout(command)
+                    tail.assert_called_once_with(command)
+                prompt = engine.prompt_status(False)
+                self.assertEqual(prompt['kind'], 'insert')
+                self.assertEqual(prompt['title'], 'Insert filament')
+                self.assertTrue(prompt['detail'].startswith(
+                    'Filament ran out. '))
+                self.assertFalse(prompt['ready'])
+                for action in (
+                        'prompt_begin Insert filament',
+                        'prompt_text ' + prompt['detail'],
+                        'prompt_button Continue print|RESUME|primary',
+                        'prompt_button Cancel print|CANCEL_PRINT|error',
+                        'prompt_show'):
+                    engine.gcode.respond_raw.assert_any_call(
+                        '// action:' + action)
+                self.assertEqual(engine.resume_recovery.target,
+                                 self.box.external_slot)
+                engine.clear_resume_recovery()
+
+    def test_runout_without_online_source_blocks_without_feed(self):
+        command = self.configure_hotend()
+        engine = self.box.change_engine
+        for slot in (-1, 0):
+            with self.subTest(slot=slot):
+                self.box.last_loaded_slot = slot
+                self.box.box_misses[1] = 100
+                self.box.pause_resume.is_paused = True
+                with mock.patch.object(self.box, 'pause_print',
+                                       return_value=True), \
+                        mock.patch.object(
+                            engine, '_feed_runout_tail') as tail, \
+                        mock.patch.object(self.box, 'runout_recovery') as read:
+                    self.assertFalse(engine.runout(command))
+                    tail.assert_not_called()
+                    read.assert_not_called()
+                self.assertTrue(engine.recovery_status()['blocked'])
+                self.assertIn('no online CFS',
+                              engine.recovery_status()['reason'])
+                self.assertIsNone(engine.filament_prompt_open)
+                engine.clear_resume_recovery()
+
+    def test_external_preparation_does_not_create_cfs_runout_identity(self):
+        stats = self.printer.objects['print_stats']
+        stats.state, stats.print_start_time = 'printing', 100.
+        self.box.drivers = {}
+        self.box.set_hotend_filament(self.box.external_slot, 220,
+                                     prepared=True)
+        self.assertIsNone(self.box._runout_print_source)
+        self.assertFalse(self.box.runout_recovery()['recoverable'])
+
     def test_missing_steady_feed_progress_pauses_and_blocks_resume(self):
         self.box.physical_load(0)
         del self.box.read_live_state
@@ -510,8 +827,9 @@ class CFSPipelineTests(unittest.TestCase):
         command.error = RuntimeError
         engine = self.box.change_engine
         self.controller.stage6_status = protocol.STATUS_BUFFER_NOT_FULL
-        with self.assertRaisesRegex(RuntimeError, 'Heater off'):
+        with self.assertRaisesRegex(RuntimeError, 'Nozzle heater off') as err:
             engine.change(command, 0, flush=False)
+        self.assertNotIn('[CFS]', str(err.exception))
         pending = engine.pending
         self.assertEqual(pending.target, 0)
         self.assertEqual(pending.last_step, 'load')
@@ -550,6 +868,402 @@ class CFSPipelineTests(unittest.TestCase):
         command = mock.Mock()
         command.error = RuntimeError
         return command
+
+    def test_manual_external_motion(self):
+        command = self.configure_hotend()
+        self.box.drivers.clear()
+        self.box.box_ids.clear()
+        self.controller.sensor = True
+        engine = self.box.change_engine
+        self.printer.objects['prtouch'] = SimpleNamespace(home_xy=(150., 150.))
+        motion = mock.Mock()
+        engine._start_heat = motion.heat
+        engine._move_to_wastebin = motion.park
+        engine._wait_for_heat = motion.wait
+        engine._relative_extrude = motion.extrude
+        engine._cutter_ready = lambda: True
+        engine._cut_filament = motion.cut
+        engine._wait_for_sensor = motion.sensor
+        self.box.service_zone.service_move = motion.move
+        self.box.nozzle_clean = motion.wipe
+        engine.select_slot(command, self.box.external_slot)
+        self.assertEqual([c[0] for c in motion.mock_calls[:5]],
+                         ['heat', 'park', 'wait', 'sensor', 'extrude'])
+        self.assertNotIn(mock.call.move(x=150., y=150.,
+                                       velocity=self.box.travel_velocity),
+                         motion.mock_calls)
+        motion.reset_mock()
+        engine.unload(command)
+        self.assertEqual([c[0] for c in motion.mock_calls], [
+            'heat', 'park', 'wait', 'extrude', 'cut', 'park', 'extrude',
+            'extrude', 'extrude', 'sensor', 'wipe'])
+        self.assertEqual(
+            [call.args[1] for call in motion.extrude.call_args_list],
+            [-engine.retract_length, 2., -2., -125.])
+        motion.cut.assert_called_once_with(None)
+        motion.move.assert_not_called()
+        self.assertFalse(motion.sensor.call_args.args[1])
+
+    def test_aborted_external_unload_does_not_prompt(self):
+        command = self.configure_hotend()
+        engine = self.box.change_engine
+        engine._free_filament = mock.Mock()
+        engine._check_abort = mock.Mock(
+            side_effect=[None, RuntimeError('cancelled')])
+        engine._wait_for_sensor = mock.Mock()
+        with self.assertRaisesRegex(RuntimeError, 'cancelled'):
+            engine._unload_external(command, self.box.fault_generation)
+        engine._free_filament.assert_called_once()
+        engine._wait_for_sensor.assert_not_called()
+
+    def test_external_motion_exclusions(self):
+        from extras.box_change import ChangeRequest
+        command = self.configure_hotend()
+        engine = self.box.change_engine
+        self.controller.sensor = True
+        motion = mock.Mock()
+        engine._start_heat = motion.heat
+        engine._move_to_wastebin = motion.park
+        engine._wait_for_heat = motion.wait
+        engine._relative_extrude = mock.Mock()
+        engine._cutter_ready = lambda: False
+        engine._wait_for_sensor = mock.Mock()
+        for case in ('fitted', 'printing', 'paused', 'sd', 'recovery'):
+            with self.subTest(case=case):
+                if case != 'fitted':
+                    self.box.drivers.clear()
+                    self.box.box_ids.clear()
+                self.printer.objects['print_stats'].state = (
+                    'printing' if case == 'printing' else 'standby')
+                self.box.pause_resume.is_paused = case == 'paused'
+                sd = self.printer.objects['virtual_sdcard']
+                sd.is_cmd_from_sd = lambda: case == 'sd'
+                engine.resume_recovery = (
+                    object() if case == 'recovery' else None)
+                request = ChangeRequest(self.box.external_slot, None, True,
+                                        False, manual_load=True)
+                motion.reset_mock()
+                engine._load_external(command, None, self.box.fault_generation,
+                                      request)
+                expected = (['heat', 'park', 'wait'] if case == 'fitted'
+                            else ['heat', 'wait', 'park'])
+                self.assertEqual([c[0] for c in motion.mock_calls], expected)
+                motion.reset_mock()
+                engine._unload_external(command, self.box.fault_generation)
+                self.assertEqual([c[0] for c in motion.mock_calls],
+                                 ['heat', 'park', 'wait', 'park'])
+
+    def test_external_unload_cut_and_tip_follow_raw_sensor(self):
+        command = self.configure_hotend()
+        engine = self.box.change_engine
+        motion = mock.Mock()
+        engine._start_heat_home_and_wait = motion.prepare
+        engine._move_to_wastebin = motion.park
+        engine._relative_extrude = motion.extrude
+        engine._cut_filament = motion.cut
+        engine._cutter_ready = lambda: True
+        self.box.retract_for_cut = motion.buffer
+        self.box.physical_unload = motion.rewind
+        for detected, cut, expected in (
+            (False, False, []),
+            (True, False, ['prepare', 'extrude', 'cut', 'park', 'extrude']),
+            (True, True, ['prepare', 'extrude', 'cut', 'park',
+                          'extrude', 'extrude', 'extrude']),
+        ):
+            with self.subTest(detected=detected, cut=cut):
+                motion.reset_mock()
+                self.controller.sensor = detected
+                motion.cut.return_value = cut
+                result = engine._free_filament(
+                    command, None, self.box.fault_generation,
+                    self.box.external_slot)
+                self.assertEqual(result, detected)
+                self.assertEqual([c[0] for c in motion.mock_calls], expected)
+        motion.buffer.assert_not_called()
+        motion.rewind.assert_not_called()
+
+    def test_external_unload_uses_model_chute_without_centering(self):
+        command = self.configure_hotend()
+        engine = self.box.change_engine
+        engine._start_heat = mock.Mock()
+        engine._wait_for_heat = mock.Mock()
+        engine._enter_service = mock.Mock()
+        engine._relative_extrude = mock.Mock()
+        engine._cutter_ready = lambda: True
+        self.box._clean_motion = lambda name: nullcontext()
+        zone = self.box.service_zone
+        for model, x, y, approach in (
+            ('Plus', 133., 378., 350.),
+            ('Pro', 124., 329., 300.),
+        ):
+            for fitted in (True, False):
+                with self.subTest(model=model, fitted=fitted):
+                    self.box.drivers = (
+                        {1: protocol.BoxDriver(self.controller, 1)}
+                        if fitted else {})
+                    self.box.wastebin_x, self.box.wastebin_y = x, y
+                    self.box.wastebin_approach_y = approach
+                    self.controller.sensor = True
+                    position = [100., 100., 5., 0.]
+                    zone.service_position.side_effect = lambda: position[:]
+                    def move(**kwargs):
+                        for axis, name in enumerate(('x', 'y')):
+                            if name in kwargs:
+                                position[axis] = kwargs[name]
+                    zone.service_move.side_effect = move
+                    zone.service_move.reset_mock()
+                    def cut(request):
+                        position[:2] = [10., 200.]
+                        return True
+                    engine._cut_filament = mock.Mock(side_effect=cut)
+                    def sensor(*args, **kwargs):
+                        self.assertEqual(position[:2], [x, y])
+                        self.controller.sensor = False
+                    engine._wait_for_sensor = mock.Mock(side_effect=sensor)
+                    self.assertTrue(engine._unload_external(
+                        command, self.box.fault_generation))
+                    self.assertEqual(position[:2], [x, y])
+                    self.assertEqual(zone.service_move.call_args_list, [
+                        mock.call(x=self.box.wastebin_approach_x, y=approach,
+                                  velocity=self.box.travel_velocity),
+                        mock.call(y=y, velocity=self.box.travel_velocity),
+                        mock.call(x=x, velocity=self.box.clean_velocity),
+                    ] * 2)
+
+    def test_external_unload_wait_failure_does_not_wipe(self):
+        command = self.configure_hotend()
+        self.controller.sensor = True
+        engine = self.box.change_engine
+        engine._free_filament = mock.Mock(return_value=True)
+        engine._wait_for_sensor = mock.Mock(side_effect=RuntimeError(
+            'sensor unavailable'))
+        self.box.nozzle_clean = mock.Mock()
+        with self.assertRaisesRegex(RuntimeError, 'sensor unavailable'):
+            engine.unload(command)
+        self.box.nozzle_clean.assert_not_called()
+        self.assertIn(mock.call("SET_STEPPER_ENABLE STEPPER=extruder ENABLE=1"),
+                      self.printer.gcode.run_script_from_command.mock_calls)
+
+    def test_preflight_cancel_restores_only_previous_nozzle_setpoint(self):
+        engine = self.box.change_engine
+        gcode = engine.gcode
+        self.printer.objects["print_stats"].state = "standby"
+        engine._extruder_target = mock.Mock(return_value=0.)
+        engine._open_prompt("insert", 0, start=True)
+        self.assertEqual(engine.startup_service_temperature, 0.)
+        engine._extruder_target.return_value = 210.
+        engine.startup_service_target_applied = 210.
+        gcode.run_script_from_command.reset_mock()
+        engine.reset_print_recovery()
+        gcode.run_script_from_command.assert_called_once_with("M104 S0")
+        self.assertIsNone(engine.filament_prompt_open)
+        self.assertIsNone(engine.startup_service_temperature)
+        # A later target not owned by this attendance must be preserved.
+        engine._open_prompt("insert", 0, start=True)
+        engine.startup_service_target_applied = 220.
+        engine._extruder_target.return_value = 230.
+        gcode.run_script_from_command.reset_mock()
+        engine.reset_print_recovery()
+        gcode.run_script_from_command.assert_not_called()
+        # Continue closes the preflight prompt without changing its target;
+        # START_PRINT is responsible for normal preparation.
+        engine._open_prompt("insert", 0, start=True)
+        gcode.run_script_from_command.reset_mock()
+        engine.clear_resume_recovery()
+        gcode.run_script_from_command.assert_not_called()
+
+    def test_manual_load_restores_temperature_after_attended_change(self):
+        from extras.box_change import ChangeRequest
+        command = self.configure_hotend()
+        engine = self.box.change_engine
+        self.box.drivers.clear()
+        self.box.box_ids.clear()
+        flow = mock.Mock()
+        engine._start_heat = flow.heat
+        engine._move_to_wastebin = flow.park
+        engine._wait_for_heat = flow.wait
+        engine._wait_for_sensor = flow.sensor
+        flow.sensor.return_value = True
+        self.controller.sensor = True
+        engine._relative_extrude = flow.feed
+        target = self.box.external_slot
+        request = ChangeRequest(target, None, True, False, manual_load=True)
+        temperature = engine._load_external(command, None,
+                                            self.box.fault_generation, request)
+        self.assertEqual([c[0] for c in flow.mock_calls],
+                         ['heat', 'park', 'wait', 'sensor', 'heat', 'wait',
+                          'feed'])
+        self.assertEqual(flow.heat.call_args_list,
+                         [mock.call(temperature), mock.call(temperature)])
+
+    def setup_confirmed_external_load(self):
+        from extras.box_change import BoxChangeEngine, ChangeRequest
+        command = self.configure_hotend()
+        engine = self.box.change_engine
+        flow = mock.Mock()
+        engine._start_heat = flow.heat
+        engine._enter_service = flow.clearance
+        engine.gcode.run_script_from_command = flow.gcode
+        engine._move_to_wastebin = flow.park
+        self.printer.objects["toolhead"].wait_moves = flow.settle
+        engine._wait_for_heat = flow.wait_heat
+        self.box.enable_filament_sensor = flow.enable_sensor
+        self.box.filament_detected = flow.detected
+        flow.detected.return_value = True
+        flow.wait_sensor.side_effect = lambda *args, **kwargs: (
+            BoxChangeEngine._wait_for_sensor(engine, *args, **kwargs))
+        engine._wait_for_sensor = flow.wait_sensor
+        engine._relative_extrude = flow.feed
+        slot = self.box.external_slot
+        request = ChangeRequest(slot, slot, True, True, last_step="load")
+        return command, engine, flow, request
+
+    def test_confirmed_external_retry_parks_during_reheat(self):
+        command, engine, flow, request = self.setup_confirmed_external_load()
+        engine._load_external(command, request.source,
+                              self.box.fault_generation, request,
+                              resume_attendance=True)
+        self.assertEqual([c[0] for c in flow.mock_calls], [
+            "heat", "clearance", "gcode", "park", "settle", "wait_heat",
+            "enable_sensor", "detected", "feed"])
+        flow.gcode.assert_called_once_with("HOME_IF_NEEDED AXIS=XY")
+        flow.wait_sensor.assert_not_called()
+        # Unconfirmed ordinary print startup keeps its existing ordering.
+        flow.reset_mock()
+        engine._load_external(command, request.source,
+                              self.box.fault_generation, request)
+        self.assertEqual([c[0] for c in flow.mock_calls], [
+            "heat", "clearance", "gcode", "wait_heat", "park",
+            "enable_sensor", "detected", "feed"])
+
+    def test_confirmed_external_retry_requires_fresh_sensor_before_feed(self):
+        from extras.box_change import UserStep
+        for sensor in (False, None):
+            with self.subTest(sensor=sensor):
+                command, engine, flow, request = (
+                    self.setup_confirmed_external_load())
+                flow.detected.return_value = sensor
+                with self.assertRaises(UserStep) as result:
+                    engine._load_external(command, request.source,
+                                          self.box.fault_generation, request,
+                                          resume_attendance=True)
+                self.assertEqual(result.exception.prompt_kind, "insert")
+                self.assertEqual(request.last_step, "attendance")
+                flow.detected.assert_called_once_with()
+                flow.feed.assert_not_called()
+                flow.wait_sensor.assert_not_called()
+
+    def test_confirmed_external_retry_abort_before_feed(self):
+        for step in ("park", "settle", "wait_heat"):
+            with self.subTest(step=step):
+                command, engine, flow, request = (
+                    self.setup_confirmed_external_load())
+                getattr(flow, step).side_effect = RuntimeError("cancelled")
+                with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                    engine._load_external(command, request.source,
+                                          self.box.fault_generation, request,
+                                          resume_attendance=True)
+                flow.detected.assert_not_called()
+                flow.feed.assert_not_called()
+
+    def test_only_confirmed_attendance_selects_early_repark(self):
+        from extras.box_change import ChangeRequest
+        command = self.configure_hotend()
+        engine = self.box.change_engine
+        slot = self.box.external_slot
+        self.controller.sensor = True
+        engine._target_ready = mock.Mock(return_value=True)
+        engine._needs_external_feed = mock.Mock(return_value=True)
+        engine._capture_service_origin = mock.Mock()
+        live = SimpleNamespace(loaded_slot=slot, filament_detected=True)
+        for within_resume, step, expected in (
+                (True, "attendance", True),
+                (False, "attendance", False), (True, "load", False)):
+            with self.subTest(resume=within_resume, step=step):
+                request = ChangeRequest(
+                    slot, slot, False, True, source_tool=0, target_tool=1,
+                    last_step=step)
+                engine._load_external = mock.Mock(
+                    side_effect=RuntimeError("reached external load"))
+                with self.assertRaisesRegex(RuntimeError, "external load"):
+                    engine._execute(command, request, live,
+                                    self.box.fault_generation, False,
+                                    within_resume=within_resume)
+                self.assertEqual(engine._load_external.call_args.kwargs,
+                                 {"resume_attendance": expected})
+    def test_manual_load_checks_sensor_after_temperature_restore(self):
+        from extras.box_change import ChangeRequest
+        command = self.configure_hotend()
+        engine = self.box.change_engine
+        self.controller.sensor = False
+        engine._start_heat_home_and_wait = mock.Mock()
+        engine._move_to_wastebin = mock.Mock()
+        engine._start_heat = mock.Mock()
+        engine._relative_extrude = mock.Mock()
+        def wait_sensor(*args, **kwargs):
+            self.assertFalse(self.controller.sensor)
+            engine._relative_extrude.assert_not_called()
+            self.controller.sensor = True
+            return engine._wait_for_sensor.call_count == 1
+        engine._wait_for_sensor = mock.Mock(side_effect=wait_sensor)
+        def removed(*args, **kwargs):
+            self.controller.sensor = False
+        engine._wait_for_heat = mock.Mock(side_effect=removed)
+        request = ChangeRequest(self.box.external_slot, None, True, False,
+                                manual_load=True)
+        engine._load_external(command, None, self.box.fault_generation,
+                              request)
+        self.assertEqual(engine._wait_for_sensor.call_count, 2)
+        engine._wait_for_heat.assert_called_once()
+        engine._relative_extrude.assert_called_once()
+        self.assertTrue(self.controller.sensor)
+
+    def test_external_only_sensor_requires_one_feed(self):
+        command = self.configure_hotend()
+        self.box.drivers.clear()
+        self.box.box_ids.clear()
+        self.controller.sensor = True
+        self.box.snapshot = self.box.read_live_state()
+        engine = self.box.change_engine
+        slot = self.box.external_slot
+        self.assertFalse(self.box.get_status(0.)['external_primed'])
+        with mock.patch.object(engine, '_load_external',
+                               wraps=engine._load_external) as feed:
+            engine.select_slot(command, slot)
+            feed.assert_called_once()
+            self.assertTrue(self.box.get_status(0.)['external_primed'])
+            self.assertFalse(self.box.hotend_feed_pending(slot))
+            engine.select_slot(command, slot)
+            feed.assert_called_once()
+            self.box._printhead_cleared()
+            self.assertFalse(self.box.get_status(0.)['external_primed'])
+            engine.select_slot(command, slot)
+            self.assertEqual(feed.call_count, 2)
+
+    def test_external_print_load_respects_restart_and_feed_checkpoint(self):
+        from extras.box_change import ChangeRequest
+        self.configure_hotend()
+        self.box.drivers.clear()
+        self.box.box_ids.clear()
+        self.controller.sensor = True
+        engine = self.box.change_engine
+        live = self.box.read_live_state()
+        slot = self.box.external_slot
+        request = ChangeRequest(slot, slot, True, True)
+        self.assertNotIn('load', engine._change_plan(request, live))
+        self.box._printhead_cleared()
+        self.assertIn('load', engine._change_plan(request, live))
+        self.box.mark_hotend_feed_pending(slot)
+        self.assertNotIn('load', engine._change_plan(request, live))
+
+    def test_fitted_external_still_uses_existing_ready_check(self):
+        command = self.configure_hotend()
+        self.controller.sensor = True
+        engine = self.box.change_engine
+        with mock.patch.object(engine, '_load_external') as feed:
+            engine.select_slot(command, self.box.external_slot)
+            feed.assert_not_called()
+            self.assertIsNone(self.box.get_status(0.)['external_primed'])
 
     def test_full_load_primes_hotend_and_clears_feed_checkpoint(self):
         command = self.configure_hotend()
@@ -737,6 +1451,56 @@ class CFSPipelineTests(unittest.TestCase):
             [2.0, -2.0],
         )
 
+    def test_print_cut_parks_only_when_needed(self):
+        from extras.box_change import ChangeRequest
+
+        engine = self.box.change_engine
+        live = box.BoxSnapshot(loaded_slot=0, filament_detected=True)
+        engine._capture_service_origin = mock.Mock()
+        engine._remember_hotend_filament = mock.Mock()
+        engine._purge_temperature = lambda source, target: 220
+        engine._cutter_ready = lambda: True
+        self.box.tail_loaded = lambda snapshot: False
+        self.box.filament_detected = lambda: True
+        heater = mock.Mock()
+        self.printer.objects['heaters'] = mock.Mock()
+        self.printer.objects['heaters'].lookup_heater.return_value = heater
+        motion = mock.Mock()
+        engine._enter_service = motion.clearance
+        engine._wait_for_heat = motion.wait
+        engine._move_to_wastebin = motion.park
+        engine._cut_filament = motion.cut
+        self.box.retract_for_cut = motion.retract
+        engine._shape_unload_tip = motion.shape
+        self.box.physical_unload = motion.rewind
+        motion.rewind.side_effect = StopIteration
+
+        self.printer.objects["print_stats"].state = "printing"
+        for temp, fresh, paused, from_sd, park in (
+            (218, True, False, True, False),
+            (217, True, False, True, True),
+            (float('nan'), True, False, True, True),
+            (220, False, False, True, True),
+            (220, True, True, True, True),
+            (220, True, False, False, True),
+        ):
+            with self.subTest(temp=temp, fresh=fresh, paused=paused,
+                              from_sd=from_sd):
+                motion.reset_mock()
+                heater.get_temp.return_value = (temp, 220)
+                self.printer.objects['pause_resume'].is_paused = paused
+                self.printer.objects['virtual_sdcard'].is_cmd_from_sd = (
+                    mock.Mock(return_value=from_sd))
+                request = ChangeRequest(target=1, source=0, flush=False,
+                                        print_context=True)
+                with self.assertRaises(StopIteration):
+                    engine._execute(None, request, live,
+                                    self.box.fault_generation, fresh)
+                self.assertEqual([call[0] for call in motion.mock_calls],
+                                 ['clearance'] + (['park'] if park else [])
+                                 + ['wait', 'retract', 'cut', 'park',
+                                    'shape', 'rewind'])
+
     def test_unload_retry_requires_independent_release_checkpoint(self):
         from extras.box_change import ChangeRequest
         engine = self.box.change_engine
@@ -792,24 +1556,86 @@ class CFSPipelineTests(unittest.TestCase):
         engine.mapping_filename = 'synthetic.gcode'
         engine.tool_map = {0: 0, 1: 1}
         engine.active_tool, engine.active_slot = 0, 0
-        request = ChangeRequest(target=2, source=0, target_tool=0,
-                                source_tool=0, flush=False, print_context=True,
-                                runout_recovery=True)
-        engine._commit_print_tool(request)
-        self.assertEqual(engine.tool_map, {0: 2, 1: 1})
-        self.assertEqual(engine.mapping_checkpoint()['map'], {'0': 2, '1': 1})
-        engine.change = mock.Mock(return_value=True)
+        # Two successful swaps of the same logical tool, with other tool
+        # selections in between, must keep the current replacement mapped.
         command = mock.Mock()
         command.get_int.return_value = 1
-        engine.select_tool(command, 0)
-        engine.change.assert_called_once_with(
-            command, 2, True, logical_tool=0, chute_flush_volume=None,
-            purge_in_prime_tower=False,
-        )
-        request.runout_recovery = False
-        request.target = 3
+        for source, target in ((0, 2), (2, 3)):
+            with self.subTest(source=source, target=target):
+                self.box.runout_active, self.box.runout_origin = True, source
+                recovery = dict(recoverable=True, loaded_slot=source,
+                                target_slot=target)
+                # Stub physical I/O, not runout finish/commit ordering.
+                with mock.patch.object(self.box, 'runout_recovery',
+                                       return_value=recovery), \
+                        mock.patch.multiple(
+                            engine, _capture_service_origin=mock.DEFAULT,
+                            _enter_service=mock.DEFAULT,
+                            _runout_retract_wipe=mock.DEFAULT,
+                            _move_to_wastebin=mock.DEFAULT,
+                            _feed_runout_tail=mock.DEFAULT,
+                            _execute_runout=mock.DEFAULT,
+                            _return_from_service=mock.DEFAULT,
+                            repush_after_filament_prepare=mock.DEFAULT):
+                    self.assertTrue(engine.runout(command))
+                self.assertEqual(engine.tool_map, {0: target, 1: 1})
+                self.assertEqual(engine.mapping_checkpoint()['map'],
+                                 {'0': target, '1': 1})
+                with mock.patch.object(engine, 'change',
+                                       return_value=True) as change:
+                    engine.select_tool(command, 1)
+                    engine.select_tool(command, 0)
+                    self.assertEqual(change.call_args_list, [
+                        mock.call(command, 1, True, logical_tool=1,
+                                  chute_flush_volume=None,
+                                  purge_in_prime_tower=False),
+                        mock.call(command, target, True, logical_tool=0,
+                                  chute_flush_volume=None,
+                                  purge_in_prime_tower=False),
+                    ])
+        # An ordinary non-runout change is not a mapping reassignment.
+        request = ChangeRequest(target=0, source=3, target_tool=0,
+                                source_tool=0, flush=False, print_context=True)
         engine._commit_print_tool(request)
+        self.assertEqual(engine.tool_map, {0: 3, 1: 1})
+
+    def test_runout_restore_failure_keeps_mapping_pending_for_resume(self):
+        engine = self.box.change_engine
+        engine.mapping_filename = 'synthetic.gcode'
+        engine.tool_map = {0: 0, 1: 1}
+        engine.active_tool, engine.active_slot = 0, 0
+        self.box.runout_active, self.box.runout_origin = True, 0
+        command = mock.Mock()
+        recovery = dict(recoverable=True, loaded_slot=0, target_slot=2)
+
+        def abort_after_finish():
+            self.box.fault_generation += 1
+
+        with mock.patch.object(self.box, 'runout_recovery',
+                               return_value=recovery), mock.patch.multiple(
+                engine, _capture_service_origin=mock.DEFAULT,
+                _enter_service=mock.DEFAULT,
+                _runout_retract_wipe=mock.DEFAULT,
+                _move_to_wastebin=mock.DEFAULT,
+                _feed_runout_tail=mock.DEFAULT,
+                _execute_runout=mock.DEFAULT,
+                _return_from_service=mock.DEFAULT,
+                _pause_runout=mock.DEFAULT,
+                repush_after_filament_prepare=mock.Mock(
+                    side_effect=abort_after_finish)) as operations:
+            operations['_pause_runout'].return_value = False
+            self.assertFalse(engine.runout(command))
+            self.assertEqual(engine.tool_map, {0: 0, 1: 1})
+            request = engine.pending
+            self.assertTrue(request.runout_recovery)
+            self.assertEqual(request.last_step, 'restore')
+            self.printer.objects['pause_resume'].is_paused = True
+            self.printer.objects['print_stats'].state = 'paused'
+            self.assertTrue(engine.change(command, 2, within_resume=True))
+            operations['_execute_runout'].assert_called_once()
+            self.assertIsNone(engine.pending)
         self.assertEqual(engine.tool_map, {0: 2, 1: 1})
+        self.assertFalse(request.runout_recovery)
 
     def test_stock_m8200_prefers_an_early_profile_error(self):
         engine = self.box.change_engine
@@ -1101,13 +1927,152 @@ class CFSPipelineTests(unittest.TestCase):
         )
         engine.pending = request
 
-        def finish_change(gcmd, current, live, generation, report_noop):
+        def finish_change(gcmd, current, live, generation, fresh_change,
+                          *, within_resume):
             current.settled_temperature = 240
             return False
 
         engine._execute = mock.Mock(side_effect=finish_change)
         self.assertTrue(engine.change(mock.Mock(), slot, within_resume=True))
         self.assertEqual(engine._resume_temperature(slot), 240)
+
+    def _paused_external_attendance(self, kind):
+        command = self.configure_hotend()
+        engine = self.box.change_engine
+        slot = self.box.external_slot
+        self.printer.objects["print_stats"].state = "paused"
+        self.box.pause_resume.is_paused = True
+        engine.pending = ChangeRequest(
+            slot, slot, True, True, source_tool=0, target_tool=1,
+            last_step="attendance")
+        engine.block_resume("External filament requires attendance")
+        engine._open_prompt(kind, 1)
+        engine.external_released = False
+        self.controller.sensor = True
+        engine.gcode.respond_raw.reset_mock()
+        return engine, command
+
+    def test_ready_external_prompt_closes_before_resume_preparation(self):
+        for kind in ("insert", "change"):
+            with self.subTest(kind=kind):
+                engine, command = self._paused_external_attendance(kind)
+
+                def prepare(*args, **kwargs):
+                    self.assertIsNone(engine.filament_prompt_open)
+                    self.assertIsNotNone(engine.running_operation())
+                    engine.gcode.respond_raw.assert_called_once_with(
+                        "// action:prompt_end")
+                    engine._op_step("heat", temperature=220)
+                    self.assertIsNone(engine.filament_prompt_open)
+                    engine._op_step("load", total_mm=50)
+                    self.assertIsNone(engine.filament_prompt_open)
+                    return False
+
+                with mock.patch.object(engine, "_execute",
+                                       side_effect=prepare):
+                    self.assertTrue(engine.resume_check(command, retry=True))
+                self.assertIsNone(engine.pending)
+                self.assertIsNone(engine.resume_recovery)
+                engine.gcode.respond_raw.assert_called_once_with(
+                    "// action:prompt_end")
+
+    def test_unready_or_blocked_resume_keeps_original_prompt(self):
+        engine, command = self._paused_external_attendance("change")
+        prompt = engine.filament_prompt_open
+        engine.external_released = True
+        with self.assertRaises(RuntimeError):
+            engine.resume_check(command, retry=True)
+        self.assertIs(engine.filament_prompt_open, prompt)
+        engine.external_released = False
+        with mock.patch.object(self.box, "startup_blocker",
+                               return_value="CFS initializing"):
+            with self.assertRaisesRegex(RuntimeError, "initializing"):
+                engine.resume_check(command, retry=True)
+        self.assertIs(engine.filament_prompt_open, prompt)
+        engine.gcode.respond_raw.assert_not_called()
+
+    def test_failed_external_retry_only_prompts_for_actual_attendance(self):
+        for missing, cancelled in ((True, False), (False, False),
+                                   (True, True)):
+            with self.subTest(missing=missing, cancelled=cancelled):
+                self.box.pause_resume.cancel_request_pending = False
+                engine, command = self._paused_external_attendance("change")
+                request = engine.pending
+
+                def fail(*args, **kwargs):
+                    self.assertIsNone(engine.filament_prompt_open)
+                    engine._op_step("heat", temperature=220)
+                    request.last_step = "load"
+                    self.controller.sensor = not missing
+                    self.box.pause_resume.cancel_request_pending = cancelled
+                    raise RuntimeError("Preparation failed")
+
+                with mock.patch.object(engine, "_execute", side_effect=fail):
+                    with self.assertRaisesRegex(RuntimeError,
+                                                "Preparation failed"):
+                        engine.resume_check(command, retry=True)
+                self.assertIs(engine.pending, request)
+                self.assertIsNotNone(engine.resume_recovery)
+                if missing and not cancelled:
+                    self.assertEqual(engine.filament_prompt_open["kind"],
+                                     "insert")
+                    self.assertFalse(engine.prompt_status(False)["ready"])
+                else:
+                    self.assertIsNone(engine.filament_prompt_open)
+                self.assertEqual(engine.gcode.respond_raw.call_args_list[0],
+                                 mock.call("// action:prompt_end"))
+
+    def test_filament_removed_during_reheat_reopens_insert_before_feed(self):
+        engine, command = self._paused_external_attendance("change")
+        request = engine.pending
+
+        def heat(*args, **kwargs):
+            self.assertIsNone(engine.filament_prompt_open)
+            self.controller.sensor = False
+
+        def prepare(gcmd, req, live, generation, fresh_change,
+                    *, within_resume):
+            req.last_step = "load"
+            return engine._load_external(gcmd, req.source, generation, req)
+
+        with mock.patch.object(engine, "_execute", side_effect=prepare), \
+                mock.patch.object(engine, "_purge_temperature",
+                                  return_value=220), \
+                mock.patch.object(engine, "_start_heat_home_and_wait",
+                                  side_effect=heat), \
+                mock.patch.object(engine, "_move_to_wastebin"), \
+                mock.patch.object(engine, "_relative_extrude") as feed:
+            with self.assertRaisesRegex(RuntimeError, "has no filament"):
+                engine.resume_check(command, retry=True)
+            feed.assert_not_called()
+        self.assertIs(engine.pending, request)
+        self.assertEqual(request.last_step, "attendance")
+        self.assertEqual(engine.operation.state, "waiting")
+        self.assertEqual(engine.filament_prompt_open["kind"], "insert")
+        self.assertFalse(engine.prompt_status(False)["ready"])
+        self.assertEqual(engine.gcode.respond_raw.call_args_list[0],
+                         mock.call("// action:prompt_end"))
+        self.assertIn(mock.call("// action:prompt_begin Insert filament"),
+                      engine.gcode.respond_raw.call_args_list)
+
+    def test_sensor_removed_before_owner_admission_keeps_attendance(self):
+        engine, command = self._paused_external_attendance("change")
+        old_state = self.box.read_live_state
+
+        def removed(**kwargs):
+            self.controller.sensor = False
+            return old_state(**kwargs)
+
+        with mock.patch.object(self.box, "read_live_state",
+                               side_effect=removed), \
+                mock.patch.object(engine, "_load_external") as load:
+            with self.assertRaisesRegex(RuntimeError, "change is incomplete"):
+                engine.resume_check(command, retry=True)
+            load.assert_not_called()
+        self.assertIsNotNone(engine.filament_prompt_open)
+        self.assertFalse(engine.prompt_status(False)["ready"])
+        self.assertNotIn(mock.call("// action:prompt_end"),
+                         engine.gcode.respond_raw.call_args_list)
 
     def test_initial_file_state_failure_preserves_mapping_and_retry(self):
         engine = self.box.change_engine

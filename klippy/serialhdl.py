@@ -67,13 +67,18 @@ class SerialReader:
                                   self.warn_prefix)
     def _error(self, msg, *params):
         raise error(self.warn_prefix + (msg % params))
-    def _get_identify_data(self, eventtime):
+    def _get_identify_data(self, eventtime, queue):
         # Query the "data dictionary" from the micro-controller
         identify_data = b""
-        while 1:
+        while self.serialqueue is queue:
             msg = "identify offset=%d count=%d" % (len(identify_data), 40)
             try:
-                params = self.send_with_response(msg, 'identify_response')
+                cmd = self.msgparser.create_command(msg)
+                src = SerialRetryCommand(self, 'identify_response')
+                params = src.get_response([cmd], self.default_cmd_queue,
+                                          identify_queue=queue)
+                if params is None:
+                    return None
             except error as e:
                 logging.exception("%sWait for identify_response",
                                   self.warn_prefix)
@@ -94,8 +99,14 @@ class SerialReader:
         self.background_thread = threading.Thread(target=self._bg_thread)
         self.background_thread.start()
         # Obtain and load the data dictionary from the firmware
-        completion = self.reactor.register_callback(self._get_identify_data)
+        # A timeout does not cancel a callback paused between retries.
+        queue = self.serialqueue
+        def identify(eventtime):
+            return self._get_identify_data(eventtime, queue)
+        completion = self.reactor.register_callback(identify)
         identify_data = completion.wait(self.reactor.monotonic() + 5.)
+        if self.serialqueue is not queue:
+            return False
         if identify_data is None:
             logging.info("%sTimeout on connect", self.warn_prefix)
             self.disconnect()
@@ -227,6 +238,8 @@ class SerialReader:
             if self.background_thread is not None:
                 self.background_thread.join()
             self.background_thread = self.serialqueue = None
+            with self.lock:
+                self.handlers.pop(('identify_response', None), None)
         if self.serial_dev is not None:
             self.serial_dev.close()
             self.serial_dev = None
@@ -332,16 +345,23 @@ class SerialRetryCommand:
     def handle_callback(self, params):
         self.last_params = params
     def get_response(self, cmds, cmd_queue, minclock=0, reqclock=0,
-                     retry=True):
+                     retry=True, identify_queue=None):
         retries = 5
         retry_delay = .010
         if not retry:
             retries = 0
         while 1:
+            # Never send a stale identify or unregister a newer handler.
+            if (identify_queue is not None
+                and self.serial.serialqueue is not identify_queue):
+                return None
             for cmd in cmds[:-1]:
                 self.serial.raw_send(cmd, minclock, reqclock, cmd_queue)
             self.serial.raw_send_wait_ack(cmds[-1], minclock, reqclock,
                                           cmd_queue)
+            if (identify_queue is not None
+                and self.serial.serialqueue is not identify_queue):
+                return None
             params = self.last_params
             if params is not None:
                 self.serial.register_response(None, self.name, self.oid)

@@ -3,10 +3,15 @@
 # Ported from Jacob10383/kalico, commit
 # ae3c05e7449bfa6343ae26e9a7fe59dafed14350 (klippy/extras/serial_485.py).
 # Modified for K2 Unlocked Klipper on 2026-11-27.
+# Bus-wide idle and TX timing adapted from Jacob10383/kalico, commit
+# caae0773353d0bdd4867f0e4852db929c8b474d2.
 # Source for these modifications:
 # https://github.com/carmanspb/k2-unlocked-klipper
+import errno
+import fcntl
 import logging
 import math
+import struct
 import threading
 import time
 from collections import deque
@@ -16,9 +21,16 @@ from contextlib import contextmanager
 PACK_HEAD = 0xF7
 PACK_LEN_MIN = 3          # header/status + func + trailing wire crc
 PACK_LEN_MAX = 255
-BELT_ADDRS = (0x21, 0x22)
-# Belt MCUs delimit frames after 6 ms of bus silence.
-BELT_BUS_IDLE = 0.008
+# Belt MCUs observe traffic to all addresses and reset their buffer after
+# approximately 6 ms of bus silence.
+BUS_IDLE = 0.008
+BUS_IDLE_TIMEOUT = 0.05
+CFS_ASSIGN_ADDR = 0xFE
+CFS_ASSIGN_FUNC = 0xA0
+CFS_ASSIGN_REPLIES = 3
+TIOCSERGETLSR = 0x5459
+TIOCSER_TEMT = 0x01
+TX_EMPTY_LIMIT = 0.05
 
 
 def _klog(msg, *args, **kwargs):
@@ -360,9 +372,9 @@ class Serial_485_Wrapper:
 
             self._serial = dev
             self._rx_buffer = bytearray()
-            self._last_bus_activity = time.monotonic()
             self._rx_partial_since = None
             with self._rx_cond:
+                self._last_bus_activity = time.monotonic()
                 self._rx_frames.clear()
                 self._rx_cond.notify()
 
@@ -493,7 +505,7 @@ class Serial_485_Wrapper:
                     break
 
                 if data:
-                    self._last_bus_activity = time.monotonic()
+                    self._mark_bus_activity(time.monotonic())
                 self._stats["rx_bytes"] += len(data)
                 # Empty reads also advance incomplete-frame expiration.
                 self._feed_rx(data)
@@ -703,10 +715,15 @@ class Serial_485_Wrapper:
         queue.insert(index, pending)
 
     def _submit_request(
-            self, request, timeout, attempts, session=None, control=None):
+            self, request, timeout, attempts, session=None, control=None,
+            only_if_idle=False):
         with self._request_cond:
             if not self._accept_requests or self.printer.is_shutdown():
                 raise RuntimeError("serial485 transport is unavailable")
+            if only_if_idle and (self._active_request is not None
+                                 or self._request_queue
+                                 or self._request_session is not None):
+                return None
             self._ensure_request_worker()
             pending = _Serial485Request(
                 self._next_request_id(), request, timeout, attempts,
@@ -814,10 +831,10 @@ class Serial_485_Wrapper:
         for attempt in range(1, pending.attempts + 1):
             with self._tx_lock:
                 self._ensure_connected()
-                self._wait_for_bus_idle(request["addr"])
+                self._wait_for_bus_idle()
                 self._clear_pending_frames()
                 try:
-                    self._write_frame(request["wire"])
+                    tx_end = self._write_frame(request["wire"])
                 except Exception:
                     self._stats["send_errors"] += 1
                     _klog(
@@ -827,11 +844,32 @@ class Serial_485_Wrapper:
                     self._disconnect("send_error")
                     raise
 
+                # write() queues bytes; the response timeout must cover
+                # time after transmission, not the remaining wire time.
+                response_timeout = pending.timeout + max(
+                    0., tx_end - time.monotonic())
                 response = self._wait_for_response(
-                    request["addr"], request["func"], pending.timeout)
+                    request["addr"], request["func"], response_timeout)
                 if response is not None:
+                    if (request["addr"] == CFS_ASSIGN_ADDR
+                            and request["func"] == CFS_ASSIGN_FUNC):
+                        # Assignment sends duplicate replies. Account for
+                        # their remaining wire time before the next request.
+                        extra = (CFS_ASSIGN_REPLIES - 1) * len(response)
+                        self._mark_bus_activity(
+                            time.monotonic() + self._wire_time(extra))
                     pending.response = response
                     return
+
+                try:
+                    self._wait_tx_empty()
+                except Exception:
+                    if not self._stop_request_worker.is_set():
+                        self._stats["send_errors"] += 1
+                        _klog("transmitter drain failed",
+                              level=logging.exception)
+                        self._disconnect("send_error")
+                    raise
 
                 _klog(
                     "timeout waiting for response id=%d attempt=%d/%d "
@@ -841,15 +879,55 @@ class Serial_485_Wrapper:
 
         pending.response = None
 
-    def _wait_for_bus_idle(self, addr):
-        if addr not in BELT_ADDRS:
-            return
+    def _wire_time(self, byte_count):
+        return byte_count * 10.0 / self.baud  # 8N1
+
+    def _mark_bus_activity(self, when):
+        with self._rx_cond:
+            self._last_bus_activity = max(self._last_bus_activity, when)
+
+    def _wait_tx_empty(self):
+        """Bound the transmitter drain after a request received no reply."""
+        serial_dev = self._serial
+        if serial_dev is None:
+            raise RuntimeError("serial485 transport is not connected")
+        deadline = time.monotonic() + TX_EMPTY_LIMIT
         while not self._stop_request_worker.is_set():
-            remaining = (self._last_bus_activity + BELT_BUS_IDLE
-                         - time.monotonic())
-            if remaining <= 0.0:
+            if serial_dev is not self._serial:
+                raise RuntimeError("serial485 transport is not connected")
+            try:
+                lsr = struct.unpack("I", fcntl.ioctl(
+                    serial_dev.fileno(), TIOCSERGETLSR,
+                    struct.pack("I", 0)))[0]
+            except OSError as exc:
+                # Ports without line status retain the wire-time estimate.
+                if exc.errno in (errno.ENOTTY, errno.EOPNOTSUPP):
+                    return
+                raise
+            if lsr & TIOCSER_TEMT:
+                self._mark_bus_activity(time.monotonic())
                 return
-            self._stop_request_worker.wait(remaining)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise RuntimeError("serial485 transmitter stayed busy")
+            self._stop_request_worker.wait(min(0.0005, remaining))
+        raise self._request_stop_error or RuntimeError(
+            "serial485 worker stopped")
+
+    def _wait_for_bus_idle(self):
+        deadline = time.monotonic() + BUS_IDLE_TIMEOUT
+        while not self._stop_request_worker.is_set():
+            now = time.monotonic()
+            with self._rx_cond:
+                quiet_at = self._last_bus_activity + BUS_IDLE
+            if now >= quiet_at:
+                return
+            if now >= deadline:
+                self._stats["timeouts"] += 1
+                raise RuntimeError("serial485 bus stayed busy")
+            self._stop_request_worker.wait(min(quiet_at, deadline) - now)
+        raise self._request_stop_error or RuntimeError(
+            "serial485 worker stopped")
 
     def _write_frame(self, wire_frame):
         serial_dev = self._serial
@@ -857,13 +935,14 @@ class Serial_485_Wrapper:
             raise RuntimeError("serial485 transport is not connected")
         if serial_dev.write(wire_frame) != len(wire_frame):
             raise RuntimeError("serial485 incomplete frame write")
-        serial_dev.flush()
-        self._last_bus_activity = time.monotonic()
+        tx_end = time.monotonic() + self._wire_time(len(wire_frame))
+        self._mark_bus_activity(tx_end)
         self._stats["tx_frames"] += 1
         self._stats["tx_bytes"] += len(wire_frame)
+        return tx_end
 
-    def _send_data_with_response(
-            self, data, timeout=1.0, attempts=1, session=None):
+    def _prepare_and_submit(
+            self, data, timeout, attempts, session=None, only_if_idle=False):
         request = self._prepare_request(data)
         timeout = float(
             timeout if timeout is not None else self.default_timeout)
@@ -874,9 +953,25 @@ class Serial_485_Wrapper:
             raise ValueError("serial485 attempts must be >= 1")
         if session is None:
             session = self._session_callers.get(self._caller())
-        pending = self._submit_request(
-            request, timeout, attempts, session=session)
+        return self._submit_request(
+            request, timeout, attempts, session=session,
+            only_if_idle=only_if_idle)
+
+    def _send_data_with_response(
+            self, data, timeout=1.0, attempts=1, session=None):
+        pending = self._prepare_and_submit(data, timeout, attempts, session)
         return self._await_request_completion(pending)
+
+    def try_send_data_with_response(self, data, timeout):
+        """Offer one background request only when the bus queue is idle.
+
+        A false first return value means no transaction was queued. A true
+        value with no response means an admitted transaction timed out.
+        """
+        pending = self._prepare_and_submit(data, timeout, 1, only_if_idle=True)
+        if pending is None:
+            return False, None
+        return True, self._await_request_completion(pending)
 
     def cmd_send_data_with_response(self, data, timeout=1.0, attempts=1):
         return self._send_data_with_response(data, timeout, attempts)

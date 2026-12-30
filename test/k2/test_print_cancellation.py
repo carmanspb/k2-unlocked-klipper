@@ -149,6 +149,18 @@ class CancelIntegrationTest(unittest.TestCase):
         elif mode in ("custom", "dispatch_error"):
             with open(self.path, "w") as f:
                 f.write("START_PRINT\nG1 X1\nG1 X2\n")
+        elif mode in ("direct_bed", "direct_chamber"):
+            command = ("PRINT_WARMUP BED_TEMP=65" if mode == "direct_bed"
+                       else "WAIT_FOR_CHAMBER TARGET=50")
+            with open(self.path, "w") as f:
+                f.write(command + "\nG1 X1\n")
+            self.warmup.soak = 30.
+            wait = self.warmup._wait
+
+            def cancel_during_wait(*args):
+                loop.register_callback(self.request, loop.monotonic() + .01)
+                return wait(*args)
+            self.warmup._wait = cancel_during_wait
         elif mode == "m191":
             with open(self.path, "w") as f:
                 f.write("M191S50\nG1 X1\n")
@@ -389,6 +401,14 @@ class CancelIntegrationTest(unittest.TestCase):
 
     def test_double_cancel_during_admitted_file_open(self):
         self.assert_cancelled("load_double")
+        self.assertNotIn("print_move", self.events)
+
+    def test_cancel_direct_print_warmup(self):
+        self.assert_cancelled("direct_bed")
+        self.assertNotIn("print_move", self.events)
+
+    def test_cancel_direct_chamber_wait(self):
+        self.assert_cancelled("direct_chamber")
         self.assertNotIn("print_move", self.events)
 
     def test_cancel_slicer_chamber_wait(self):

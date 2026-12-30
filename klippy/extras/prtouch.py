@@ -12,15 +12,15 @@ from contextlib import contextmanager
 from functools import partial
 from statistics import median
 
-from . import probe, manual_probe, prtouch_pad
+from . import homing, probe, manual_probe, prtouch_pad
 from .display_status import activity
 from .k2_homing_sequence import (
     DEFAULT_CLEARANCE, DEFAULT_PROBE_MAX_TEMPERATURE, bed_drop_speed,
     require_z_homing_allowed,
 )
 
-_POST_HOME_LIFT = 3.0
 _SCRUB_ROUND_TRIPS = 3
+_STARTUP_PAD_CONTACT_MAX_DEVIATION = 3.0
 _PRE_TOUCH_SLOW_START = 15.0
 
 
@@ -67,13 +67,36 @@ def _best_subset(values, size):
     return values[start : start + size]
 
 
-def _thermal_z_comp(rate_mm_c, print_temp, touch_temp):
-    """Z shift so a touch at touch_temp is correct when printing at print_temp.
+class _PRTouchPreciseHoming(homing.Homing):
+    """Establish native Z home with PRTouch's bounded precise samples."""
 
-    Hotter nozzle grows toward the bed. Label contact lower by rate*(T_print -
-    T_touch) so that after heating, tip-bed contact lands at z_offset.
-    """
-    return rate_mm_c * (print_temp - touch_temp)
+    def __init__(self, wrapper, gcmd, contact_z, temporary_z):
+        super().__init__(wrapper.printer)
+        self.wrapper = wrapper
+        self.gcmd = gcmd
+        self.contact_z = contact_z
+        self.temporary_z = temporary_z
+        self.result = None
+
+    def _do_home_z_via_probe(self, rails, forcepos, movepos):
+        # Keep the existing trusted/provisional Z frame for these samples,
+        # instead of replacing it with G28's single-probe starting position.
+        wrapper = self.wrapper
+        trigger_z, collected, best = wrapper._multi_sample_probe_z(
+            self.gcmd, expected_z=self.contact_z)
+        self.toolhead.get_last_move_time()
+        pos = self.toolhead.get_position()
+        pos[2] = pos[2] - trigger_z + self.contact_z
+        if self.temporary_z:
+            self.toolhead.get_kinematics().clear_homing_state("z")
+        wrapper._check_operation()
+        self.toolhead.set_position(pos, homing_axes="z")
+        self.result = trigger_z, collected, best
+
+    def _do_home_rails(self, rails, forcepos, movepos):
+        # Direct precise contact also supports PRTouch as a secondary probe.
+        # In that mode the real Z rail may use a non-probe endstop.
+        self._do_home_z_via_probe(rails, forcepos, movepos)
 
 
 class _PRTouchHardwareSession:
@@ -240,12 +263,6 @@ class PRTouchEndstopWrapper:
             "home_travel_speed", None, above=0.0
         )
         self.home_z_hop = config.getfloat("home_z_hop", 2.0, above=0.0)
-        # Nozzle/stack growth (mm/°C). Used only when HOME_Z_PRECISE PRINT_TEMP=
-        # is set.
-        self.thermal_expansion = config.getfloat(
-            "thermal_expansion", 0.0, minval=0.0
-        )
-
         # Rear cleaning pad geometry is configured in machine coordinates.
         self.auto_scrub = config.getboolean("auto_scrub", False)
         self.scrub_pad_side = config.getchoice(
@@ -1144,15 +1161,8 @@ class PRTouchEndstopWrapper:
     cmd_HOME_Z_PRECISE_help = (
         "Home missing axes, clean at the waste area, and set precise Z. "
         "CLEAN=0 reuses an already prepared nozzle. "
-        "CURRENT_XY=1 sets contact zero at the current X/Y position. "
-        "Optional PRINT_TEMP applies thermal_expansion compensation."
+        "CURRENT_XY=1 sets contact zero at the current X/Y position."
     )
-
-    def _get_extruder_temp(self):
-        pheaters = self.printer.lookup_object("heaters")
-        heater = pheaters.lookup_heater("extruder")
-        temp, _target = heater.get_temp(self.reactor.monotonic())
-        return float(temp)
 
     @contextmanager
     def _nozzle_ready_for_touch(self, gcmd, preserve_xy=False, clean_temp=None,
@@ -1206,23 +1216,28 @@ class PRTouchEndstopWrapper:
                     % clean_temp)
             self.gcode.run_script_from_command("M109 S%g" % clean_temp)
             self.gcode.run_script_from_command("NOZZLE_CLEAN RETURN=0")
-            if clean_temp > touch_temp:
+            cooled = clean_temp > touch_temp
+            if cooled:
                 self.gcode.respond_info(
                     "Cooling the nozzle to %g C before probing." % touch_temp)
                 with activity(self.printer, 'cooling_nozzle_to_probe'):
                     self.gcode.run_script_from_command(
                         "M109 S%g" % touch_temp)
-                # Remove anything deposited while cooling.
-                self.gcode.run_script_from_command(
-                    "NOZZLE_CLEAN RETURN=0 SCRUB=0")
+                if wait_at_wastebin is None:
+                    self.gcode.run_script_from_command(
+                        "NOZZLE_CLEAN RETURN=0 SCRUB=0")
             # Let the nozzle relax at the waste area after cleaning.
             toolhead.dwell(2.0)
             toolhead.wait_moves()
+            # Clear cooldown and warmup residue together before contact.
             if wait_at_wastebin is not None:
+                started = self.reactor.monotonic()
                 wait_at_wastebin()
-                # Clear residue from the time spent waiting over the bin.
-                self.gcode.run_script_from_command(
-                    "NOZZLE_CLEAN RETURN=0 SCRUB=0")
+                # One warmup poll distinguishes a wait from command overhead.
+                waited = self.reactor.monotonic() - started >= .25
+                if cooled or waited:
+                    self.gcode.run_script_from_command(
+                        "NOZZLE_CLEAN RETURN=0 SCRUB=0")
             # Finish all cleaning before tilt or precise contact. Scrub
             # directly from the waste area; return only to the probe target.
             self._auto_scrub(gcmd, return_to_start=False)
@@ -1331,6 +1346,8 @@ class PRTouchEndstopWrapper:
 
     def cmd_HOME_Z_PRECISE(self, gcmd):
         require_z_homing_allowed(self.printer, gcmd)
+        if "PRINT_TEMP" in gcmd.get_command_parameters():
+            raise gcmd.error("HOME_Z_PRECISE no longer accepts PRINT_TEMP")
         current_xy = bool(gcmd.get_int("CURRENT_XY", 0, minval=0, maxval=1))
         gcmd.get_int("SCAN_REFERENCE", 0, minval=0, maxval=1)
         clean = bool(gcmd.get_int("CLEAN", 1, minval=0, maxval=1))
@@ -1399,24 +1416,12 @@ class PRTouchEndstopWrapper:
             "TRAVEL_SPEED", self.home_travel_speed, above=0.0
         )
         z_hop = gcmd.get_float("Z_HOP", self.home_z_hop, above=0.0)
-        print_temp = gcmd.get_float("PRINT_TEMP", None, minval=0.0)
-
-        thermal_comp = 0.0
-        touch_temp = None
-        if print_temp is not None:
-            if self.thermal_expansion <= 0.0:
-                raise gcmd.error(
-                    "prtouch: PRINT_TEMP requires thermal_expansion "
-                    "in [prtouch] config"
-                )
-            touch_temp = self._get_extruder_temp()
-            thermal_comp = _thermal_z_comp(
-                self.thermal_expansion, print_temp, touch_temp
-            )
-
         gcmd.respond_info(
             "Checking where the nozzle touches the bed to set Z zero.")
         z_was_unhomed = "z" not in homed
+        precise_home = _PRTouchPreciseHoming(
+            self, gcmd, contact_z, z_was_unhomed)
+        home_completed = False
         try:
             if z_was_unhomed:
                 self._seed_z_homed_if_needed(toolhead)
@@ -1429,7 +1434,10 @@ class PRTouchEndstopWrapper:
             if sequence is not None:
                 hop_speed = self.lift_speed
                 if not z_was_unhomed and gcmd.get("Z_HOP", None) is None:
-                    hop_z = min(hop_z, sequence.travel_clearance)
+                    if not current_xy and sequence.has_trusted_z():
+                        hop_z = sequence.clearance
+                    else:
+                        hop_z = min(hop_z, sequence.travel_clearance)
             if hop_z > pos[2]:
                 toolhead.manual_move([None, None, hop_z], hop_speed)
             self._check_operation()
@@ -1439,23 +1447,21 @@ class PRTouchEndstopWrapper:
                 )
             toolhead.wait_moves()
 
-            trigger_z, collected, best = self._multi_sample_probe_z(
-                gcmd, expected_z=contact_z)
-            toolhead.get_last_move_time()  # sync print_time before rewriting Z
-            pos = toolhead.get_position()
-            # Contact becomes z_offset - thermal_comp so hotter print tip
-            # lands at z_offset after nozzle growth.
-            pos[2] = pos[2] - trigger_z + contact_z - thermal_comp
+            # Use native kinematics/rail homing so the accepted contact
+            # completes the normal Z homing lifecycle for all transforms.
+            precise_home.set_axes([2])
+            toolhead.get_kinematics().home(precise_home)
+            home_completed = True
         finally:
-            if z_was_unhomed:
+            if z_was_unhomed and not home_completed:
                 toolhead.get_kinematics().clear_homing_state("z")
 
+        trigger_z, collected, best = precise_home.result
+        clearance = (sequence.clearance if sequence is not None
+                     else DEFAULT_CLEARANCE)
         self._check_operation()
-        toolhead.set_position(pos, homing_axes="z")
+        toolhead.manual_move([None, None, clearance], self.lift_speed)
         pos = toolhead.get_position()
-        pos[2] = _POST_HOME_LIFT
-        self._check_operation()
-        toolhead.manual_move([None, None, pos[2]], self.lift_speed)
         toolhead.wait_moves()
         gcode_move = self.printer.lookup_object("gcode_move", None)
         if gcode_move is not None:
@@ -1466,22 +1472,14 @@ class PRTouchEndstopWrapper:
             % (
                 pos[0],
                 pos[1],
-                contact_z - thermal_comp,
+                contact_z,
                 trigger_z,
                 _sample_range(best),
                 len(collected),
             )
         )
-        if print_temp is not None:
-            msg += (
-                " thermal=%.4fmm (touch=%.1fC print=%.1fC rate=%.6fmm/C)"
-                % (
-                    thermal_comp,
-                    touch_temp,
-                    print_temp,
-                    self.thermal_expansion,
-                )
-            )
+        if sequence is not None:
+            sequence.contact_completed()
         gcmd.respond_info(msg)
 
     def _retract_home_sample(self, gcmd):
@@ -1554,12 +1552,12 @@ class PRTouchEndstopWrapper:
             if not return_to_start:
                 sequence = self.printer.lookup_object("k2_homing_sequence")
                 align = self.printer.lookup_object("z_align", None)
-                if align is not None and travel_z > sequence.travel_clearance:
+                if align is not None and travel_z > sequence.center_height:
                     # Finish routed XY travel before arming the nozzle probe.
                     toolhead.wait_moves()
                     self._check_pad_contact(gcmd, toolhead, max_temperature)
                     align.perform_known_z_rise(
-                        sequence.travel_clearance, blow_off=False)
+                        sequence.center_height, blow_off=False)
                     self._check_pad_contact(gcmd, toolhead, max_temperature)
             self._zone_manual_move(
                 [None, None, clearance], self.lift_speed)
@@ -1570,9 +1568,15 @@ class PRTouchEndstopWrapper:
             if prtouch_pad.plan(self, clearance, kin.limits) != line:
                 raise gcmd.error("Travel limits changed during the pad wipe.")
             wipe_z = z - self.scrub_depth
+            # Print startup cleans before establishing the precise Z frame.
+            # Only its nominal pad-contact window is wider; the measured
+            # wipe depth and mechanical travel checks remain unchanged.
+            max_deviation = (
+                _STARTUP_PAD_CONTACT_MAX_DEVIATION
+                if gcmd.get_command() == "PREPARE_PRINT_Z"
+                else self.home_contact_max_deviation)
             if not (self.z_position < wipe_z
-                    and abs(z - self.position_endstop)
-                    <= self.home_contact_max_deviation
+                    and abs(z - self.position_endstop) <= max_deviation
                     and z + self.sample_retract_dist <= clearance):
                 self._zone_manual_move(
                     [None, None, travel_z], self.lift_speed)
