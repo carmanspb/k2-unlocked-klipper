@@ -27,6 +27,9 @@ BUS_IDLE = 0.008
 BUS_IDLE_TIMEOUT = 0.05
 CFS_ASSIGN_ADDR = 0xFE
 CFS_ASSIGN_FUNC = 0xA0
+CFS_DISCOVERY_ADDR = 0xFE
+CFS_DISCOVERY_FUNC = 0xA1
+CFS_DISCOVERY_WINDOW = 2.0
 CFS_ASSIGN_REPLIES = 3
 TIOCSERGETLSR = 0x5459
 TIOCSER_TEMT = 0x01
@@ -675,6 +678,29 @@ class Serial_485_Wrapper:
                     return None
                 self._rx_cond.wait(timeout=remaining)
 
+    def _collect_discovery_responses(self, timeout):
+        """Receive all replies to one CFS discovery broadcast."""
+        deadline = time.monotonic() + timeout
+        responses = {}
+        with self._rx_cond:
+            while True:
+                if self._stop_request_worker.is_set():
+                    raise self._request_stop_error or RuntimeError(
+                        "serial485 worker stopped")
+                while self._rx_frames:
+                    frame = self._rx_frames.popleft()
+                    if (frame[1] == CFS_DISCOVERY_ADDR
+                            and frame[4] == CFS_DISCOVERY_FUNC):
+                        responses.setdefault(frame, None)
+                    else:
+                        self._stats["rx_unmatched"] += 1
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    if not responses:
+                        self._stats["timeouts"] += 1
+                    return tuple(responses)
+                self._rx_cond.wait(timeout=remaining)
+
     def _next_request_id(self):
         with self._request_cond:
             self._request_seq += 1
@@ -848,6 +874,10 @@ class Serial_485_Wrapper:
                 # time after transmission, not the remaining wire time.
                 response_timeout = pending.timeout + max(
                     0., tx_end - time.monotonic())
+                if pending.control == "cfs_discovery":
+                    pending.response = self._collect_discovery_responses(
+                        response_timeout)
+                    return
                 response = self._wait_for_response(
                     request["addr"], request["func"], response_timeout)
                 if response is not None:
@@ -975,6 +1005,17 @@ class Serial_485_Wrapper:
 
     def cmd_send_data_with_response(self, data, timeout=1.0, attempts=1):
         return self._send_data_with_response(data, timeout, attempts)
+
+    def collect_cfs_discovery(self):
+        """Collect one fixed CFS A1 round through the bus worker."""
+        request = self._prepare_request(build_485_body(
+            CFS_DISCOVERY_ADDR, CFS_DISCOVERY_FUNC,
+            (CFS_DISCOVERY_ADDR, CFS_DISCOVERY_ADDR)))
+        session = self._session_callers.get(self._caller())
+        pending = self._submit_request(
+            request, CFS_DISCOVERY_WINDOW, 1, session=session,
+            control="cfs_discovery")
+        return self._await_request_completion(pending)
 
     def request_session(self):
         return _Serial485Session(self)

@@ -16,6 +16,7 @@ ADDRESS_WEDGE_WARNING = (
 )
 MAX_ADDRESSES = 4
 LOADER_TO_APP_SETTLE = 2.0
+STARTUP_DISCOVERY_ROUNDS = 3
 
 
 def _klog(msg, *args, level=logging.info):
@@ -120,26 +121,36 @@ class AutoAddressManager:
             if on_verified is not None:
                 on_verified(address)
 
-        # Discovery returns one unaddressed box at a time. Each successful
-        # assignment removes it from discovery, so target_count remains a
-        # strict performance bound even if a faulty client repeats a response.
-        seen_discoveries = set()
-        while len(online) < self.target_count:
-            reply = self._call(errors, "discover", client.discover)
-            if reply is None:
-                _klog("A1 discovery response=none", level=logging.info)
+        # Like the stock discovery phase, collect all unaddressed identities
+        # across bounded rounds before assigning any of them. Repeated
+        # responses to successive broadcasts are normal.
+        discovered = {}
+        capacity = self.target_count - len(online)
+        for _ in range(STARTUP_DISCOVERY_ROUNDS):
+            if len(discovered) >= capacity:
                 break
-            uniid = reply.uniid
-            _klog("A1 discovered uid=%s", uniid.hex(), level=logging.info)
-            if uniid in online.values():
-                errors.append(
-                    "discover returned an already online box %s" % uniid.hex())
+            replies = self._call(errors, "discover", client.discover_round)
+            if replies is None:
+                # A failed collection phase cannot authorize assigning
+                # identities observed before the failure.
+                discovered.clear()
                 break
-            if uniid in seen_discoveries:
-                errors.append("discover repeated box %s" % uniid.hex())
-                break
-            seen_discoveries.add(uniid)
+            for reply in replies:
+                uniid = reply.uniid
+                if uniid in online.values():
+                    error = "discover returned an already online box %s" % (
+                        uniid.hex())
+                    if error not in errors:
+                        errors.append(error)
+                    continue
+                if uniid not in discovered:
+                    _klog("A1 discovered uid=%s", uniid.hex(),
+                          level=logging.info)
+                    discovered[uniid] = reply
+        if len(discovered) > capacity:
+            errors.append("more CFS identities than available addresses")
 
+        for uniid, reply in list(discovered.items())[:capacity]:
             preferred = sorted(
                 address
                 for address, saved in known.items()

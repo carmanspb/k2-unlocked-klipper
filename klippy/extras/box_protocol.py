@@ -1022,6 +1022,11 @@ class AutoAddressClient:
             else decode_auto_reply(frame, AUTO_DISCOVER, BROADCAST_ADDRESS)
         )
 
+    def discover_round(self):
+        """Collect every strictly decoded identity in one A1 round."""
+        return tuple(decode_auto_reply(frame, AUTO_DISCOVER, BROADCAST_ADDRESS)
+                     for frame in self.serial.collect_cfs_discovery())
+
     def query(self, address, timeout=0.5):
         address = _box_address(address)
         frame = self._exchange(address, AUTO_QUERY, (), timeout)

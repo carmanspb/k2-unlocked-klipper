@@ -499,6 +499,95 @@ class RequestTests(unittest.TestCase):
                                 transport.BUS_IDLE)
         self.assertEqual(self.bus._stats["rx_stale_dropped"], 2)
 
+    def test_cfs_discovery_round_collects_multiple_and_waits_full_window(self):
+        sys.path.insert(0, str(ROOT / "klippy"))
+        try:
+            from extras.box_protocol import AutoAddressClient
+        finally:
+            sys.path.remove(str(ROOT / "klippy"))
+
+        uid1, uid2 = bytes([1]) * 12, bytes([2]) * 12
+        first = transport.build_485_frame(0xfe, 0xa1, b"\x01\x00" + uid1)
+        late = transport.build_485_frame(0xfe, 0xa1, b"\x01\x00" + uid2)
+        not_cfs = transport.build_485_frame(1, 0xa1, b"\x01\x00" + uid1)
+        bad = late[:-1] + bytes([late[-1] ^ 1])
+        written = threading.Event()
+        responses = []
+
+        def respond(wire):
+            if wire[4] == 0xa1:
+                self.device.rx.put(first + first + not_cfs + bad)
+                written.set()
+            else:
+                self.device.reply(wire)
+
+        self.device.on_write = respond
+        client = AutoAddressClient(self.bus)
+        with mock.patch.object(transport, "CFS_DISCOVERY_WINDOW", .15):
+            start = time.monotonic()
+            thread = threading.Thread(target=lambda: responses.extend(
+                client.discover_round()))
+            thread.start()
+            self.assertTrue(written.wait(1.))
+            self.body = transport.build_485_body(0xff, 0x0e)
+            motor = self.submit()
+            time.sleep(.05)
+            self.device.rx.put(late)
+            thread.join(2.)
+            self.assertFalse(thread.is_alive())
+            self.assertGreaterEqual(time.monotonic() - start, .15)
+        self.assertEqual([r.uniid for r in responses], [uid1, uid2])
+        self.assertIsNotNone(self.result(motor))
+        self.assertEqual([wire[4] for wire in self.device.writes], [0xa1, 0x0e])
+        self.assertEqual(self.bus.get_status(0.)["crc_errors"], 1)
+        self.assertEqual(self.bus.get_status(0.)["unmatched"], 1)
+
+    def test_discovery_discards_stale_and_rejects_malformed_identity(self):
+        sys.path.insert(0, str(ROOT / "klippy"))
+        try:
+            from extras.box_protocol import AutoAddressClient, ProtocolError
+        finally:
+            sys.path.remove(str(ROOT / "klippy"))
+        stale = transport.build_485_frame(
+            0xfe, 0xa1, b"\x01\x00" + bytes([1]) * 12)
+        malformed = transport.build_485_frame(
+            0xfe, 0xa1, b"\x01\x00" + bytes(12))
+        client = AutoAddressClient(self.bus)
+        with self.bus._rx_cond:
+            self.bus._rx_frames.append(stale)
+        self.device.on_write = None
+        with mock.patch.object(transport, "CFS_DISCOVERY_WINDOW", .02):
+            self.assertEqual(client.discover_round(), ())
+            self.device.on_write = lambda wire: self.device.rx.put(malformed)
+            with self.assertRaises(ProtocolError):
+                client.discover_round()
+        self.assertEqual(self.bus.get_status(0.)["stale_dropped"], 1)
+
+    def test_discovery_round_disconnect_cancels_collection(self):
+        self.device.on_write = None
+        errors = []
+
+        def collect():
+            try:
+                self.bus.collect_cfs_discovery()
+            except RuntimeError as err:
+                errors.append(str(err))
+
+        thread = threading.Thread(target=collect)
+        thread.start()
+        self.assertTrue(self.device.written.wait(1.))
+        self.bus._handle_disconnect()
+        thread.join(2.)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(errors)
+        self.assertEqual(len(self.device.writes), 1)
+
+    def test_empty_discovery_round_is_one_broadcast(self):
+        self.device.on_write = None
+        with mock.patch.object(transport, "CFS_DISCOVERY_WINDOW", .02):
+            self.assertEqual(self.bus.collect_cfs_discovery(), ())
+        self.assertEqual(len(self.device.writes), 1)
+
     def test_very_late_assignment_reply_cannot_verify_wrong_identity(self):
         sys.path.insert(0, str(ROOT / "klippy"))
         try:
