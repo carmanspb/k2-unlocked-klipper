@@ -1482,7 +1482,8 @@ class Box:
                             slots=[dict(slot, rfid_reading=False)
                                    for slot in self.last_status["slots"]],
                             print_locked_slots=None,
-                            paused_profile_editable_slots=[])
+                            paused_profile_editable_slots=[],
+                            recovery=self.change_engine.recovery_status())
             return self._empty_status()
         self._clear_contained("status")
         self.last_status = status
@@ -1571,13 +1572,7 @@ class Box:
                 "printhead_sensor": {"detected": None, "error": None},
                 "clog_detection": None,
             },
-            "recovery": {
-                "blocked": False,
-                "automatic": False,
-                "target": None,
-                "step": None,
-                "reason": None,
-            },
+            "recovery": self.change_engine.recovery_status(),
             "operation": None,
             "driver_ready": self.drivers_ready,
         }
@@ -1630,7 +1625,14 @@ class Box:
             ),
             "filament_sensor_error": snap.filament_sensor_error,
             "load_path": self._load_path_status(snap),
-            "recovery": self.change_engine.recovery_status(),
+            # RESUME always executes the native recovery guard when
+            # data_ready is true. If status is unavailable, keep its
+            # existing blocked fallback so recovery cannot be skipped.
+            "recovery": self.change_engine.recovery_status(
+                suppress_expected_attendance=(
+                    snap.data_ready and self.drivers_ready
+                    and snap.filament_detected is not None
+                    and not snap.filament_sensor_error)),
             "operation": self.change_engine.operation_status(eventtime),
             "driver_ready": self.drivers_ready,
         }

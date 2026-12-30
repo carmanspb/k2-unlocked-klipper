@@ -73,7 +73,7 @@ class UserStep(Exception):
 
     def __init__(
         self, reason, action, idle_message=None, release_extruder=False,
-        prompt_kind=None,
+        prompt_kind=None, expected_attendance=False,
     ):
         Exception.__init__(self, reason)
         self.reason = reason
@@ -81,6 +81,7 @@ class UserStep(Exception):
         self.idle_message = idle_message
         self.release_extruder = release_extruder
         self.prompt_kind = prompt_kind
+        self.expected_attendance = expected_attendance
 
 
 @dataclass
@@ -277,6 +278,7 @@ class ResumeRecovery:
     reason: str
     automatic: bool
     action: str
+    expected_attendance: bool = False
 
 
 @dataclass(frozen=True)
@@ -1357,7 +1359,8 @@ class BoxChangeEngine:
             return ["unload"]
         return ["heat", "cut", "unload"]
 
-    def block_resume(self, reason, target=None, automatic=None, action=None):
+    def block_resume(self, reason, target=None, automatic=None, action=None,
+                     expected_attendance=False):
         request = self.pending
         if request is not None and request.print_context:
             target = request.target
@@ -1381,6 +1384,7 @@ class BoxChangeEngine:
             reason=str(reason),
             automatic=bool(automatic),
             action=action,
+            expected_attendance=expected_attendance,
         )
 
     def clear_resume_recovery(self):
@@ -1420,10 +1424,25 @@ class BoxChangeEngine:
         self.clear_resume_recovery()
         self.pause_thermal = None
 
-    def recovery_status(self):
+    def recovery_status(self, *, suppress_expected_attendance=False):
         recovery = self.resume_recovery
         request = self.pending
-        if recovery is None:
+        prompt = self.filament_prompt_open
+        # The normal print tool change already has a native user dialog.
+        # Only the healthy public box status suppresses its duplicated error.
+        # Internal recovery, retry guards and fault reports stay unchanged.
+        expected = (
+            suppress_expected_attendance and recovery is not None
+            and recovery.expected_attendance and request is not None
+            and request.target == recovery.target
+            and request.last_step == "attendance"
+            and prompt and prompt["kind"] == "change" and not prompt["start"]
+            and self.operation is not None
+            and self.operation.state == "waiting"
+            and self._is_print_paused()
+            and not self.pause_resume.cancel_request_pending
+        )
+        if recovery is None or expected:
             return {
                 "blocked": False,
                 "automatic": False,
@@ -1760,6 +1779,9 @@ class BoxChangeEngine:
                     CHANGE_EXTERNAL_ACTION,
                     release_extruder=True,
                     prompt_kind="change",
+                    expected_attendance=(
+                        request.kind == "normal"
+                        and not request.runout_recovery),
                 )
             if self.external_released or not live.filament_detected:
                 raise UserStep(
@@ -3126,7 +3148,8 @@ class BoxChangeEngine:
         if request.runout_recovery:
             self._restore_pre_box_target(request)
         if request.print_context:
-            self.block_resume(step.reason, action=step.action)
+            self.block_resume(step.reason, action=step.action,
+                              expected_attendance=step.expected_attendance)
             self._op_stop("waiting")
             after_pause = (
                 (lambda: self._show_filament_prompt(request, step.prompt_kind))
