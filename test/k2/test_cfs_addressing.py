@@ -45,7 +45,8 @@ class CFSAddressTests(unittest.TestCase):
                               for index in range(1, count + 1)]
                 client = mock.Mock()
                 client.query.side_effect = lambda address: online.get(address)
-                client.discover.side_effect = [reply(uid) for uid in identities] + [None]
+                client.discover.side_effect = (
+                    [reply(uid) for uid in identities] + [None])
 
                 def assign(identity, address):
                     online[address] = reply(identity)

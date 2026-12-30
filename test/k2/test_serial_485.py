@@ -581,7 +581,8 @@ class RequestTests(unittest.TestCase):
                 client = AutoAddressClient(self.bus)
                 query, discover = client.query, client.discover
                 with (mock.patch.object(client, "query",
-                        side_effect=lambda address: query(address, timeout=.02)),
+                        side_effect=lambda address: query(
+                            address, timeout=.02)),
                       mock.patch.object(client, "discover",
                         side_effect=lambda **kwargs: discover(
                             timeout=.02, **kwargs))):
