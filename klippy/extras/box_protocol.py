@@ -1003,27 +1003,29 @@ class AutoAddressClient:
     def __init__(self, serial):
         self.serial = serial
 
-    def _exchange(self, request_address, command, payload, timeout, attempts=1):
+    def _exchange(self, request_address, command, payload, timeout):
         request = build_485_body(
             request_address, command, payload, header_byte=0x00
         )
-        return self.serial.cmd_send_data_with_response(
-            request, timeout, attempts=attempts
-        )
+        return self.serial.cmd_send_data_with_response(request, timeout)
 
-    def discover(self, timeout=1.0, attempts=1):
+    def discover(self, timeout=1.0):
         frame = self._exchange(
             BROADCAST_ADDRESS,
             AUTO_DISCOVER,
             (BROADCAST_ADDRESS, BROADCAST_ADDRESS),
             timeout,
-            attempts=attempts,
         )
         return (
             None
             if not frame
             else decode_auto_reply(frame, AUTO_DISCOVER, BROADCAST_ADDRESS)
         )
+
+    def discover_round(self):
+        """Collect every strictly decoded identity in one A1 round."""
+        return tuple(decode_auto_reply(frame, AUTO_DISCOVER, BROADCAST_ADDRESS)
+                     for frame in self.serial.collect_cfs_discovery())
 
     def query(self, address, timeout=0.5):
         address = _box_address(address)

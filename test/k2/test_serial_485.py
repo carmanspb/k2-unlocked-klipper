@@ -499,180 +499,94 @@ class RequestTests(unittest.TestCase):
                                 transport.BUS_IDLE)
         self.assertEqual(self.bus._stats["rx_stale_dropped"], 2)
 
-    def test_startup_a1_retry_keeps_late_identity_in_discovery(self):
+    def test_cfs_discovery_round_collects_multiple_and_waits_full_window(self):
         sys.path.insert(0, str(ROOT / "klippy"))
         try:
             from extras.box_protocol import AutoAddressClient
         finally:
             sys.path.remove(str(ROOT / "klippy"))
 
-        uid = bytes(range(1, 13))
-        late = transport.build_485_frame(0xfe, 0xa1, b"\x01\x00" + uid)
-        first_write = threading.Event()
-        attempts = []
+        uid1, uid2 = bytes([1]) * 12, bytes([2]) * 12
+        first = transport.build_485_frame(0xfe, 0xa1, b"\x01\x00" + uid1)
+        late = transport.build_485_frame(0xfe, 0xa1, b"\x01\x00" + uid2)
+        not_cfs = transport.build_485_frame(1, 0xa1, b"\x01\x00" + uid1)
+        bad = late[:-1] + bytes([late[-1] ^ 1])
+        written = threading.Event()
+        responses = []
 
-        def reply_to_write(wire):
-            attempts.append((wire[1], wire[4]))
+        def respond(wire):
             if wire[4] == 0xa1:
-                if len(attempts) == 1:
-                    first_write.set()
-                else:
-                    # The response arrives only after the first deadline.
-                    self.device.rx.put(late)
+                self.device.rx.put(first + first + not_cfs + bad)
+                written.set()
             else:
                 self.device.reply(wire)
 
-        self.device.on_write = reply_to_write
+        self.device.on_write = respond
         client = AutoAddressClient(self.bus)
-        found = []
-        thread = threading.Thread(target=lambda: found.append(
-            client.discover(timeout=.05, attempts=2)))
+        with mock.patch.object(transport, "CFS_DISCOVERY_WINDOW", .15):
+            start = time.monotonic()
+            thread = threading.Thread(target=lambda: responses.extend(
+                client.discover_round()))
+            thread.start()
+            self.assertTrue(written.wait(1.))
+            self.body = transport.build_485_body(0xff, 0x0e)
+            motor = self.submit()
+            time.sleep(.05)
+            self.device.rx.put(late)
+            thread.join(2.)
+            self.assertFalse(thread.is_alive())
+            self.assertGreaterEqual(time.monotonic() - start, .15)
+        self.assertEqual([r.uniid for r in responses], [uid1, uid2])
+        self.assertIsNotNone(self.result(motor))
+        self.assertEqual([wire[4] for wire in self.device.writes], [0xa1, 0x0e])
+        self.assertEqual(self.bus.get_status(0.)["crc_errors"], 1)
+        self.assertEqual(self.bus.get_status(0.)["unmatched"], 1)
+
+    def test_discovery_discards_stale_and_rejects_malformed_identity(self):
+        sys.path.insert(0, str(ROOT / "klippy"))
+        try:
+            from extras.box_protocol import AutoAddressClient, ProtocolError
+        finally:
+            sys.path.remove(str(ROOT / "klippy"))
+        stale = transport.build_485_frame(
+            0xfe, 0xa1, b"\x01\x00" + bytes([1]) * 12)
+        malformed = transport.build_485_frame(
+            0xfe, 0xa1, b"\x01\x00" + bytes(12))
+        client = AutoAddressClient(self.bus)
+        with self.bus._rx_cond:
+            self.bus._rx_frames.append(stale)
+        self.device.on_write = None
+        with mock.patch.object(transport, "CFS_DISCOVERY_WINDOW", .02):
+            self.assertEqual(client.discover_round(), ())
+            self.device.on_write = lambda wire: self.device.rx.put(malformed)
+            with self.assertRaises(ProtocolError):
+                client.discover_round()
+        self.assertEqual(self.bus.get_status(0.)["stale_dropped"], 1)
+
+    def test_discovery_round_disconnect_cancels_collection(self):
+        self.device.on_write = None
+        errors = []
+
+        def collect():
+            try:
+                self.bus.collect_cfs_discovery()
+            except RuntimeError as err:
+                errors.append(str(err))
+
+        thread = threading.Thread(target=collect)
         thread.start()
-        self.assertTrue(first_write.wait(1.))
-        self.body = transport.build_485_body(0xff, 0x0e)
-        motor = self.submit()
+        self.assertTrue(self.device.written.wait(1.))
+        self.bus._handle_disconnect()
         thread.join(2.)
         self.assertFalse(thread.is_alive())
-        self.assertEqual(found[0].uniid, uid)
-        self.assertIsNotNone(self.result(motor))
-        self.assertEqual(attempts, [(0xfe, 0xa1), (0xfe, 0xa1), (0xff, 0x0e)])
-        self.assertEqual(self.bus.get_status(0.)["timeouts"], 1)
-
-    def test_startup_enumeration_recovers_the_missing_last_unit(self):
-        sys.path.insert(0, str(ROOT / "klippy"))
-        try:
-            from extras.box_addr import AutoAddressManager
-            from extras.box_protocol import AutoAddressClient
-        finally:
-            sys.path.remove(str(ROOT / "klippy"))
-
-        for count, assigned in ((1, []), (4, [2, 4])):
-            with self.subTest(count=count, assigned=assigned):
-                ids = [bytes([number]) * 12
-                       for number in range(1, count + 1)]
-                online = dict(zip(assigned, ids))
-                remaining = ids[len(assigned):]
-                last_missed = False
-
-                def respond(wire):
-                    nonlocal last_missed
-                    address, command = wire[1], wire[4]
-                    if command == 0xa1:
-                        if not remaining:
-                            return
-                        if len(remaining) == 1 and not last_missed:
-                            last_missed = True
-                            return
-                        uid = remaining[0]
-                    elif command == 0xa0:
-                        address = wire[5]
-                        uid = bytes(wire[6:-1])
-                        self.assertEqual(remaining.pop(0), uid)
-                        self.assertNotIn(address, online)
-                        online[address] = uid
-                    elif command == 0xa2 and address in online:
-                        uid = online[address]
-                    else:
-                        return
-                    self.device.rx.put(transport.build_485_frame(
-                        address, command, b"\x01\x00" + uid))
-
-                self.device.on_write = respond
-                client = AutoAddressClient(self.bus)
-                query, discover = client.query, client.discover
-                with (mock.patch.object(client, "query",
-                        side_effect=lambda address: query(
-                            address, timeout=.02)),
-                      mock.patch.object(client, "discover",
-                        side_effect=lambda **kwargs: discover(
-                            timeout=.02, **kwargs))):
-                    verified = []
-                    result = AutoAddressManager(4).enumerate(
-                        client, on_verified=verified.append)
-                self.assertTrue(last_missed)
-                self.assertEqual(result.online, online)
-                self.assertEqual(set(result.online.values()), set(ids))
-                self.assertEqual(result.errors, ())
-                self.assertEqual(set(verified), set(online))
-                self.assertEqual(remaining, [])
-
-    def test_startup_a1_reply_during_retry_idle_is_not_discarded(self):
-        sys.path.insert(0, str(ROOT / "klippy"))
-        try:
-            from extras.box_protocol import AutoAddressClient
-        finally:
-            sys.path.remove(str(ROOT / "klippy"))
-
-        uid = bytes(range(1, 13))
-        other_uid = bytes(range(2, 14))
-        stale = transport.build_485_frame(
-            0xfe, 0xa1, b"\x01\x00" + other_uid)
-        late = transport.build_485_frame(0xfe, 0xa1, b"\x01\x00" + uid)
-        unrelated = transport.build_485_frame(0xff, 0x0e)
-        wrong_address = transport.build_485_frame(
-            2, 0xa1, b"\x01\x00" + other_uid)
-        bad_crc = late[:-1] + bytes([late[-1] ^ 1])
-        client = AutoAddressClient(self.bus)
-        idle = self.bus._wait_for_bus_idle
-        self.device.on_write = None
-
-        def enter_idle():
-            frames = (stale if not self.device.writes else
-                      unrelated + wrong_address + bad_crc + late)
-            self.device.rx.put(frames)
-            with self.bus._rx_cond:
-                if not self.bus._rx_cond.wait_for(
-                        lambda: len(self.bus._rx_frames) >= (
-                            1 if not self.device.writes else 3), timeout=1.):
-                    raise RuntimeError("discovery frame not observed")
-            idle()
-
-        with mock.patch.object(self.bus, "_wait_for_bus_idle",
-                               side_effect=enter_idle):
-            result = client.discover(timeout=.02, attempts=2)
-        self.assertEqual(result.uniid, uid)
-        self.assertEqual(len(self.device.writes), 1)
-        self.assertEqual(self.bus.get_status(0.)["timeouts"], 1)
-        self.assertEqual(self.bus.get_status(0.)["stale_dropped"], 3)
-        self.assertEqual(self.bus.get_status(0.)["crc_errors"], 1)
-
-    def test_startup_a1_retry_does_not_accept_after_worker_stop(self):
-        sys.path.insert(0, str(ROOT / "klippy"))
-        try:
-            from extras.box_protocol import AutoAddressClient
-        finally:
-            sys.path.remove(str(ROOT / "klippy"))
-
-        client = AutoAddressClient(self.bus)
-        late = transport.build_485_frame(
-            0xfe, 0xa1, b"\x01\x00" + bytes(range(1, 13)))
-        idle = self.bus._wait_for_bus_idle
-        self.device.on_write = None
-
-        def enter_idle():
-            idle()
-            if self.device.writes:
-                with self.bus._rx_cond:
-                    self.bus._rx_frames.append(late)
-                    self.bus._stop_request_worker.set()
-
-        with mock.patch.object(self.bus, "_wait_for_bus_idle",
-                               side_effect=enter_idle):
-            with self.assertRaisesRegex(RuntimeError, "worker stopped"):
-                client.discover(timeout=.01, attempts=2)
+        self.assertTrue(errors)
         self.assertEqual(len(self.device.writes), 1)
 
-    def test_startup_a1_absent_after_two_attempts(self):
-        sys.path.insert(0, str(ROOT / "klippy"))
-        try:
-            from extras.box_protocol import AutoAddressClient
-        finally:
-            sys.path.remove(str(ROOT / "klippy"))
+    def test_empty_discovery_round_is_one_broadcast(self):
         self.device.on_write = None
-        client = AutoAddressClient(self.bus)
-        self.assertIsNone(client.discover(timeout=.01, attempts=2))
-        self.assertEqual(len(self.device.writes), 2)
-        self.assertEqual(self.bus.get_status(0.)["timeouts"], 2)
+        with mock.patch.object(transport, "CFS_DISCOVERY_WINDOW", .02):
+            self.assertEqual(self.bus.collect_cfs_discovery(), ())
+        self.assertEqual(len(self.device.writes), 1)
 
     def test_very_late_assignment_reply_cannot_verify_wrong_identity(self):
         sys.path.insert(0, str(ROOT / "klippy"))
