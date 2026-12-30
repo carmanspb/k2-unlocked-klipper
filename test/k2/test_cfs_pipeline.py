@@ -23,7 +23,10 @@ class LoadController:
     def __init__(self):
         self.stages = []
         self.tracking_requests = []
+        self.tracking_modes = []
         self.tracking = False
+        self.loaded_local = 0
+        self.slot_mask = 1
         self.sensor = False
         self.path_present = False
         self.unload_requests = []
@@ -48,10 +51,11 @@ class LoadController:
         if command == protocol.CMD_TRACKING:
             self.tracking = bool(payload[0])
             self.tracking_requests.append(self.tracking)
+            self.tracking_modes.append((address, payload[0], payload[1]))
         elif command == protocol.CMD_ENCODER:
             response = struct.pack('>f', self.encoder)
         elif command == protocol.CMD_SLOT_MASK:
-            response = b'\x01'
+            response = bytes((self.slot_mask,))
         elif command == protocol.CMD_BUFFER:
             response = b'\x01'
         elif command == protocol.CMD_BOX_STATE:
@@ -62,7 +66,8 @@ class LoadController:
                                        header_byte=protocol.STATUS_BAD_CRC)
             state = protocol.BOX_STATE_PRINT if self.tracking else 0
             response = bytes((32, 55, 0, state,
-                              int(self.path_present), 1))
+                              (1 << self.loaded_local
+                               if self.path_present else 0), 1))
             status = self.state_status
         elif command == protocol.CMD_LOAD:
             stage = payload[1]
@@ -73,6 +78,7 @@ class LoadController:
                 self.encoder += 100.
                 self.sensor = self.report_arrival
                 self.path_present = True
+                self.loaded_local = payload[0].bit_length() - 1
                 self.on_feed()
                 response = struct.pack('>f', self.encoder)
             elif stage == 6:
@@ -797,6 +803,268 @@ class CFSPipelineTests(unittest.TestCase):
                                      prepared=True)
         self.assertIsNone(self.box._runout_print_source)
         self.assertFalse(self.box.runout_recovery()['recoverable'])
+
+    def test_measured_tail_ejection_failure_blocks_incoming_cfs_feed(self):
+        from extras import box_change
+        cmd = self.configure_hotend()
+        engine = self.box.change_engine
+        self.box._startup_pending = False
+        self.controller.sensor = self.controller.path_present = True
+        self.box.path_owner = self.box.runout_origin = 0
+        self.box.runout_active = True
+        self.box._note_tail(0, ran_out_now=True)
+        for length in (1500., 1530., 1540.):
+            self.box._save_path_length(1, length)
+        extruder = self.printer.objects["toolhead"].get_extruder()
+        extruder.find_past_position.return_value = 0.
+        self.box.tail_budget()
+        extruder.find_past_position.return_value = 1152.
+        stats = self.printer.objects["print_stats"]
+        stats.state, stats.print_start_time = "printing", 1.
+        sd = self.printer.objects["virtual_sdcard"]
+        sd.is_active = sd.is_cmd_from_sd = lambda: True
+        with (mock.patch.object(engine, "_capture_service_origin"),
+              mock.patch.object(engine, "_start_heat_home_and_wait"),
+              mock.patch.object(engine, "_move_to_wastebin"),
+              mock.patch.object(self.box, "flush_clean_snap") as clean,
+              mock.patch.object(self.box, "pause_print") as pause,
+              mock.patch.object(box_change, "service_extrude") as extrude):
+            self.assertFalse(engine.change(cmd, 1, flush=True))
+        self.assertEqual([call.args[2] for call in extrude.call_args_list],
+                         [100.] * 6 + [88.])
+        self.assertEqual(clean.call_count, 7)
+        self.assertTrue(self.controller.sensor)
+        self.assertEqual(self.controller.stages, [])
+        self.assertNotIn(True, self.controller.tracking_requests)
+        self.assertIsNone(self.box.tail_slot)
+        self.assertEqual(self.box.last_loaded_slot, self.box.external_slot)
+        self.assertIsNotNone(engine.resume_recovery)
+        self.assertIn("printhead sensor still detects",
+                      engine.resume_recovery.reason)
+        pause.assert_called_once()
+
+    def _run_empty_tail_change(self, target, *, failure=None, automatic=False):
+        from extras import box_change
+
+        cmd = self.configure_hotend()
+        engine = self.box.change_engine
+        self.box._startup_pending = False
+        old = self.controller
+        old.loaded_local = 1
+        old.sensor = old.path_present = True
+        old.slot_mask = 1 << target if target < 4 else 0
+        controllers = {1: old}
+        address, local = self.box._address_slot(target)
+        if address != 1:
+            incoming = controllers[address] = LoadController()
+            incoming.slot_mask = 1 << local
+            self.box.drivers[address] = protocol.BoxDriver(incoming, address)
+            self.box.box_ids[address] = bytes([address] * 12)
+        else:
+            incoming = old
+
+        def live(**kwargs):
+            occupied = [(a, c) for a, c in controllers.items()
+                        if c.path_present]
+            if occupied:
+                a, c = occupied[0]
+                loaded = self.box._global_slot(a, c.loaded_local)
+                return box.BoxSnapshot(
+                    data_ready=True, loaded_slot=loaded,
+                    filament_detected=c.sensor, tracking=c.tracking)
+            return box.BoxSnapshot(data_ready=True, loaded_slot=-1,
+                                   filament_detected=False, tracking=False)
+
+        self.box.read_live_state = live
+        self.printer.objects[
+            "filament_switch_sensor filament_sensor"
+        ].get_status = lambda time: {
+            "filament_detected": any(c.sensor for c in controllers.values())}
+        self.box.path_owner = self.box.runout_origin = 1
+        self.box.runout_active = True
+        self.box._note_tail(1, ran_out_now=True)
+        for length in (1500., 1530., 1540.):
+            self.box._save_path_length(1, length)
+        extruder = self.printer.objects["toolhead"].get_extruder()
+        extruder.find_past_position.return_value = 0.
+        self.box.tail_budget()
+        extruder.find_past_position.return_value = 1152.
+        stats = self.printer.objects["print_stats"]
+        stats.state, stats.print_start_time = "printing", 1.
+        sd = self.printer.objects["virtual_sdcard"]
+        sd.is_active = sd.is_cmd_from_sd = lambda: True
+        cleared = []
+
+        def extrude(*args):
+            if failure == "cancel":
+                raise RuntimeError("cancelled")
+            if failure == "refill":
+                old.slot_mask |= 2
+                return
+            if failure == "foreign path":
+                incoming.path_present = True
+                return
+            if old.sensor:
+                # The emulated gear releases only while its original empty
+                # lane is selected. Host E motion cannot pull against IDLE.
+                if old.tracking_modes[-1] == (1, 2, 0):
+                    old.sensor = old.path_present = False
+                    cleared.append(True)
+
+        def new_feed():
+            self.assertTrue(cleared)
+            self.assertFalse(old.tracking)
+
+        incoming.on_feed = new_feed
+        exchange = old.cmd_send_data_with_response
+
+        def unreliable(request, timeout):
+            addr, command, payload = request[0], request[3], request[4:]
+            before = old.tracking
+            if failure == "unknown inlet" and command == protocol.CMD_SLOT_MASK:
+                return None
+            if (failure == "initial idle ack"
+                    and command == protocol.CMD_TRACKING
+                    and payload[0] == 0 and not old.tracking_modes):
+                old.tracking_modes.append((addr, payload[0], payload[1]))
+                return None
+            if (failure == "idle ack" and command == protocol.CMD_TRACKING
+                    and payload[0] == 0 and before):
+                old.tracking_modes.append((addr, payload[0], payload[1]))
+                return None
+            result = exchange(request, timeout)
+            if (failure == "arm ack" and command == protocol.CMD_TRACKING
+                    and payload[0] == 2):
+                return None  # Controller accepted mode; host cannot verify it.
+            return result
+
+        old.cmd_send_data_with_response = unreliable
+        with (mock.patch.object(engine, "_capture_service_origin"),
+              mock.patch.object(engine, "_start_heat_home_and_wait"),
+              mock.patch.object(engine, "_move_to_wastebin"),
+              mock.patch.object(engine, "_return_from_service"),
+              mock.patch.object(engine, "repush_after_filament_prepare"),
+              mock.patch.object(engine, "_prepare_filament", return_value=True),
+              mock.patch.object(self.box, "flush_clean_snap"),
+              mock.patch.object(self.box, "pause_print") as pause,
+              mock.patch.object(box_change, "service_extrude",
+                                side_effect=extrude) as motions):
+            if automatic:
+                request = ChangeRequest(
+                    source=1, target=target, flush=True, print_context=True,
+                    kind="runout", pre_box_target=220.)
+                engine._execute_runout(cmd, request, live(),
+                                       self.box.fault_generation)
+                success = True
+            else:
+                success = engine.change(cmd, target, flush=False)
+        return success, old, incoming, motions, pause, cleared
+
+    def test_empty_tail_cooperates_before_same_box_tool_change(self):
+        success, old, incoming, motions, pause, cleared = (
+            self._run_empty_tail_change(2))
+        self.assertTrue(success)
+        self.assertTrue(cleared)
+        self.assertEqual(old.tracking_modes[:3],
+                         [(1, 0, 1), (1, 2, 0), (1, 0, 1)])
+        self.assertEqual(old.tracking_modes[-1], (1, 4, 0))
+        self.assertEqual(incoming.stages, [0, 4, 5, 6, 7])
+        self.assertEqual(motions.call_count, 2)
+        pause.assert_not_called()
+
+    def test_empty_tail_cooperates_before_other_box_tool_change(self):
+        success, old, incoming, motions, pause, cleared = (
+            self._run_empty_tail_change(4))
+        self.assertTrue(success)
+        self.assertTrue(cleared)
+        self.assertEqual(old.tracking_modes,
+                         [(1, 0, 1), (1, 2, 0), (1, 0, 1)])
+        self.assertEqual(incoming.tracking_modes, [(2, 0, 1), (2, 1, 0)])
+        self.assertEqual(incoming.stages, [0, 4, 5, 6, 7])
+        pause.assert_not_called()
+
+    def test_auto_refill_uses_same_old_tail_cooperation(self):
+        success, old, incoming, motions, pause, cleared = (
+            self._run_empty_tail_change(4, automatic=True))
+        self.assertTrue(success)
+        self.assertTrue(cleared)
+        self.assertEqual(old.tracking_modes,
+                         [(1, 0, 1), (1, 2, 0), (1, 0, 1)])
+        self.assertEqual(incoming.tracking_modes, [(2, 0, 1), (2, 1, 0)])
+        self.assertEqual(incoming.stages, [0, 4, 5, 6, 7])
+        pause.assert_not_called()
+
+    def test_empty_tail_cancel_returns_old_box_idle_without_load(self):
+        success, old, incoming, motions, pause, cleared = (
+            self._run_empty_tail_change(4, failure="cancel"))
+        self.assertFalse(success)
+        self.assertEqual(old.tracking_modes,
+                         [(1, 0, 1), (1, 2, 0), (1, 0, 1)])
+        self.assertFalse(old.tracking)
+        self.assertFalse(cleared)
+        self.assertEqual(incoming.tracking_modes, [])
+        self.assertEqual(incoming.stages, [])
+
+    def test_refill_during_empty_tail_feed_stops_old_mode(self):
+        success, old, incoming, motions, pause, cleared = (
+            self._run_empty_tail_change(4, failure="refill"))
+        self.assertFalse(success)
+        self.assertEqual(motions.call_count, 1)
+        self.assertFalse(cleared)
+        self.assertEqual(old.tracking_modes,
+                         [(1, 0, 1), (1, 2, 0), (1, 0, 1)])
+        self.assertFalse(old.tracking)
+        self.assertEqual(incoming.stages, [])
+
+    def test_foreign_lane_during_tail_feed_stops_before_next_chunk(self):
+        success, old, incoming, motions, pause, cleared = (
+            self._run_empty_tail_change(4, failure="foreign path"))
+        self.assertFalse(success)
+        self.assertFalse(cleared)
+        self.assertEqual(motions.call_count, 1)
+        self.assertFalse(old.tracking)
+        self.assertEqual(incoming.tracking_modes, [])
+        self.assertEqual(incoming.stages, [])
+
+    def test_empty_tail_unknown_inlet_never_arms_or_loads(self):
+        success, old, incoming, motions, pause, cleared = (
+            self._run_empty_tail_change(4, failure="unknown inlet"))
+        self.assertFalse(success)
+        self.assertTrue(all(mask == 0 for _, mask, _ in old.tracking_modes))
+        motions.assert_not_called()
+        self.assertEqual(incoming.tracking_modes, [])
+        self.assertEqual(incoming.stages, [])
+
+    def test_empty_tail_lost_initial_idle_ack_stops_before_motion(self):
+        success, old, incoming, motions, pause, cleared = (
+            self._run_empty_tail_change(4, failure="initial idle ack"))
+        self.assertFalse(success)
+        self.assertEqual(old.tracking_modes, [(1, 0, 1)])
+        motions.assert_not_called()
+        self.assertEqual(incoming.tracking_modes, [])
+        self.assertEqual(incoming.stages, [])
+
+    def test_empty_tail_lost_arm_ack_attempts_idle_without_load(self):
+        success, old, incoming, motions, pause, cleared = (
+            self._run_empty_tail_change(4, failure="arm ack"))
+        self.assertFalse(success)
+        self.assertEqual(old.tracking_modes,
+                         [(1, 0, 1), (1, 2, 0), (1, 0, 1)])
+        self.assertFalse(old.tracking)
+        motions.assert_not_called()
+        self.assertEqual(incoming.stages, [])
+
+    def test_empty_tail_lost_idle_ack_after_sensor_clear_blocks_load(self):
+        success, old, incoming, motions, pause, cleared = (
+            self._run_empty_tail_change(4, failure="idle ack"))
+        self.assertFalse(success)
+        self.assertTrue(cleared)
+        self.assertEqual(old.tracking_modes[:3],
+                         [(1, 0, 1), (1, 2, 0), (1, 0, 1)])
+        self.assertEqual(old.tracking_modes[-1], (1, 0, 1))
+        self.assertEqual(incoming.tracking_modes, [])
+        self.assertEqual(incoming.stages, [])
+        self.assertIsNotNone(self.box.change_engine.resume_recovery)
 
     def test_missing_steady_feed_progress_pauses_and_blocks_resume(self):
         self.box.physical_load(0)

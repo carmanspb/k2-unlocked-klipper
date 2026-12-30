@@ -276,6 +276,22 @@ first, with executed net extrusion bounding the delay. Retraction does not
 consume that distance budget. Deferral is cancelled on print reset or
 disconnect; missing extrusion-position data falls back to immediate recovery.
 
+An empty CFS inlet does not stop the active print while the remaining tail
+can still be used. If a tool change needs to eject it, the original lane
+temporarily cooperates with the extruder after a fresh read verifies that
+its inlet is empty. The incoming lane is not selected until the printhead
+sensor has cleared and the old controller has acknowledged idle. An already
+refilled inlet is not reselected for tail ejection.
+
+During tail ejection for a CFS change, a live runout with at least three
+valid recent measured load paths uses the longest observed path plus the
+existing 300 mm path tolerance, less the executed net extrusion since
+runout. The existing 3 m net travel ceiling caps every ejection and is the
+fallback when the path or origin is unknown. The printhead sensor must
+clear before another filament feeds.
+If it remains asserted at the limit, the change stops and the remaining
+filament is handled as external for manual removal.
+
 ## Validation and hardware qualification
 
 Run `python3 -m unittest discover -s test/k2` in the Klipper environment.

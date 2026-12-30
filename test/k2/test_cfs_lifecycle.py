@@ -39,6 +39,61 @@ class CFSLifecycleTests(unittest.TestCase):
         self.box = box.Box(ConfigWrapper(printer, parser, {}, 'box'))
         printer.objects['box'] = self.box
 
+    def test_tail_ejection_uses_longest_measured_path_and_live_travel(self):
+        self.box.drivers = {1: mock.Mock()}
+        for length in (1500., 1530., 1540.):
+            self.box._save_path_length(1, length)
+        self.box._note_tail(0, ran_out_now=True)
+        extruder = self.printer.objects["toolhead"].get_extruder()
+        extruder.find_past_position.return_value = 0.
+        self.assertEqual(self.box.tail_budget(), 3000.)
+        extruder.find_past_position.return_value = 1152.
+        self.assertEqual(self.box.tail_budget(), 1848.)
+        self.assertEqual(self.box.tail_remaining(), 378)
+        self.assertEqual(self.box.tail_ejection_budget(), 688.)
+        # A retry cannot acquire another allowance after using the first.
+        extruder.find_past_position.return_value = 1840.
+        self.assertEqual(self.box.tail_ejection_budget(), 0.)
+        self.assertEqual(self.box.tail_budget(), 1160.)
+        self.assertEqual(self.box.tail_slot, 0)
+
+    def test_tail_ejection_unknown_path_keeps_global_budget(self):
+        self.box.drivers = {1: mock.Mock()}
+        self.box._note_tail(0, ran_out_now=True)
+        extruder = self.printer.objects["toolhead"].get_extruder()
+        extruder.find_past_position.return_value = 0.
+        self.box.tail_budget()
+        extruder.find_past_position.return_value = 500.
+        self.box._save_path_length(1, 1530.)
+        self.assertEqual(self.box.tail_ejection_budget(), 2500.)
+        # Persisted/invalid measurements do not qualify a shorter limit.
+        self.box.store.set_setting(box.PATH_SETTING, {
+            self.box._path_key(1): [1530., -1., 3999., 0.]})
+        self.assertEqual(self.box.tail_ejection_budget(), 2500.)
+
+    def test_tail_ejection_restored_tail_keeps_global_budget(self):
+        self.box.drivers = {1: mock.Mock()}
+        for length in (1500., 1530., 1540.):
+            self.box._save_path_length(1, length)
+        self.box._note_tail(0)
+        extruder = self.printer.objects["toolhead"].get_extruder()
+        extruder.find_past_position.return_value = 0.
+        self.box.tail_budget()
+        extruder.find_past_position.return_value = 500.
+        self.assertIsNone(self.box.tail_remaining())
+        self.assertEqual(self.box.tail_ejection_budget(), 2500.)
+
+    def test_tail_ejection_never_exceeds_hard_ceiling(self):
+        self.box.drivers = {1: mock.Mock()}
+        for length in (2780., 2850., 2990.):
+            self.box._save_path_length(1, length)
+        self.box._note_tail(0, ran_out_now=True)
+        extruder = self.printer.objects["toolhead"].get_extruder()
+        extruder.find_past_position.return_value = 0.
+        self.box.tail_budget()
+        extruder.find_past_position.return_value = 500.
+        self.assertEqual(self.box.tail_ejection_budget(), 2500.)
+
     def test_idle_presence_poll_removes_spool_even_during_preload(self):
         driver = mock.Mock()
         self.box.drivers = {1: driver}
