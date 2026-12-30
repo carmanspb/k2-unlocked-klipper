@@ -1936,6 +1936,107 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertTrue(engine.change(mock.Mock(), slot, within_resume=True))
         self.assertEqual(engine._resume_temperature(slot), 240)
 
+    def test_planned_external_tool_change_is_dialog_not_cfs_fault(self):
+        from extras.box_change import UserStep
+
+        command = self.configure_hotend()
+        engine = self.box.change_engine
+        self.printer.objects["print_stats"].state = "paused"
+        self.box.pause_resume.is_paused = True
+        for units in range(5):
+            with self.subTest(units=units):
+                self.box.drivers = {
+                    addr: protocol.BoxDriver(self.controller, addr)
+                    for addr in range(1, units + 1)}
+                self.box.box_ids = {
+                    addr: bytes(range(addr, addr + 12))
+                    for addr in self.box.drivers}
+                slot = self.box.external_slot
+                self.box.snapshot = box.BoxSnapshot(
+                    data_ready=True, loaded_slot=slot, filament_detected=True)
+                self.controller.sensor = True
+                request = ChangeRequest(
+                    slot, slot, True, True, source_tool=0, target_tool=1)
+                engine.pending = request
+                engine._op_start("load", None, slot, ["insert"], None, 1)
+                with mock.patch.object(engine, "_capture_service_origin"), \
+                        mock.patch.object(engine, "_release_external"):
+                    with self.assertRaises(UserStep) as result:
+                        engine._execute(command, request, self.box.snapshot,
+                                        self.box.fault_generation, True)
+                self.assertTrue(result.exception.expected_attendance)
+                self.assertFalse(engine._stop_for_user(
+                    command, request, result.exception))
+                self.assertEqual(engine.recovery_status()["reason"],
+                                 "Change the spool for T1")
+                self.assertTrue(engine.recovery_status()["blocked"])
+                status = self.box.get_status(0.)
+                self.assertTrue(status["data_ready"])
+                self.assertFalse(status["recovery"]["blocked"])
+                self.assertIsNone(status["recovery"]["reason"])
+                self.assertEqual(status["operation"]["state"], "waiting")
+                self.assertEqual(status["filament_prompt"]["kind"], "change")
+                self.assertFalse(status["filament_prompt"]["start"])
+                engine.gcode.respond_raw.assert_any_call(
+                    "// action:prompt_button Continue print|RESUME|primary")
+
+                # The public alert is neutral; the native guard still refuses
+                # resume while the user has not completed the actual change.
+                self.controller.sensor = False
+                with self.assertRaises(RuntimeError):
+                    engine.prepare_resume(command)
+                self.assertTrue(engine.recovery_status()["blocked"])
+
+                # Any unavailable status must preserve the macro's existing
+                # data_ready OR blocked route into that same native guard.
+                for snapshot in (
+                        replace(self.box.snapshot, data_ready=False),
+                        replace(self.box.snapshot, filament_detected=None),
+                        replace(self.box.snapshot,
+                                filament_sensor_error="read failed")):
+                    with mock.patch.object(self.box, "snapshot", snapshot):
+                        self.assertTrue(
+                            self.box.get_status(0.)["recovery"]["blocked"])
+                with mock.patch.object(self.box, "drivers_ready", False):
+                    self.assertTrue(
+                        self.box.get_status(0.)["recovery"]["blocked"])
+                with mock.patch.object(engine, "filament_prompt_open", None):
+                    self.assertTrue(
+                        self.box.get_status(0.)["recovery"]["blocked"])
+                self.box.get_status(0.)
+                with mock.patch.object(self.box, "_status",
+                                       side_effect=RuntimeError("unavailable")):
+                    fallback = self.box.get_status(0.)
+                    self.assertFalse(fallback["data_ready"])
+                    self.assertTrue(fallback["recovery"]["blocked"])
+                    self.box.last_status = None
+                    self.assertTrue(
+                        self.box.get_status(0.)["recovery"]["blocked"])
+
+                # An actual failed preparation replaces the expected
+                # attendance classification even when a prompt is present.
+                engine._operation_failed(
+                    command, request, RuntimeError("Preparation failed"),
+                    self.box.fault_generation)
+                failed = self.box.get_status(0.)["recovery"]
+                self.assertTrue(failed["blocked"])
+                self.assertIn("Preparation failed", failed["reason"])
+
+                # Actual incomplete retry now takes the other source branch.
+                engine.external_released = True
+                with mock.patch.object(engine, "_capture_service_origin"):
+                    with self.assertRaises(UserStep) as incomplete:
+                        engine._execute(command, request, self.box.snapshot,
+                                        self.box.fault_generation, False)
+                self.assertFalse(incomplete.exception.expected_attendance)
+                engine._stop_for_user(command, request, incomplete.exception)
+                failed = self.box.get_status(0.)["recovery"]
+                self.assertTrue(failed["blocked"])
+                self.assertIn("incomplete", failed["reason"])
+                engine.reset_print_recovery()
+                self.assertFalse(self.box.get_status(0.)["recovery"]["blocked"])
+                self.assertFalse(engine.recovery_status()["blocked"])
+
     def _paused_external_attendance(self, kind):
         command = self.configure_hotend()
         engine = self.box.change_engine
