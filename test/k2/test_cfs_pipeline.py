@@ -1992,9 +1992,11 @@ class CFSPipelineTests(unittest.TestCase):
                 for snapshot in (
                         replace(self.box.snapshot, data_ready=False),
                         replace(self.box.snapshot, filament_detected=None),
-                        replace(self.box.snapshot, filament_sensor_error="read failed")):
+                        replace(self.box.snapshot,
+                                filament_sensor_error="read failed")):
                     with mock.patch.object(self.box, "snapshot", snapshot):
-                        self.assertTrue(self.box.get_status(0.)["recovery"]["blocked"])
+                        self.assertTrue(
+                            self.box.get_status(0.)["recovery"]["blocked"])
                 with mock.patch.object(self.box, "drivers_ready", False):
                     self.assertTrue(
                         self.box.get_status(0.)["recovery"]["blocked"])
@@ -2008,7 +2010,8 @@ class CFSPipelineTests(unittest.TestCase):
                     self.assertFalse(fallback["data_ready"])
                     self.assertTrue(fallback["recovery"]["blocked"])
                     self.box.last_status = None
-                    self.assertTrue(self.box.get_status(0.)["recovery"]["blocked"])
+                    self.assertTrue(
+                        self.box.get_status(0.)["recovery"]["blocked"])
 
                 # An actual failed preparation replaces the expected
                 # attendance classification even when a prompt is present.
