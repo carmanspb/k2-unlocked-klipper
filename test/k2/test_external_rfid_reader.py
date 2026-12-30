@@ -279,6 +279,7 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.printer.send_event('klippy:ready')
         self.drain()
         self.send.assert_called_once()
+        self.assertFalse(self.box.profile(self.box.external_slot)["material"])
 
     def test_new_edge_during_inflight_coalesces_within_existing_budget(self):
         frame = self.send.return_value
@@ -644,6 +645,63 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.drain()
         self.send.assert_called_once()
         self.assertFalse(self.box.profile(self.box.external_slot)["material"])
+
+    def test_startup_assertion_drains_without_assigning_previous_tag(self):
+        self.printer.send_event("serial_485:disconnect", "test")
+        self.printer.state = "startup"
+        self.notify(self.reactor.now, True)
+        self.printer.send_event("serial_485:ready")
+        self.drain()
+        self.send.assert_not_called()
+        self.printer.state = "ready"
+        self.printer.send_event("klippy:ready")
+        self.drain()
+        self.send.assert_called_once()
+        self.assertFalse(self.box.profile(self.box.external_slot)["material"])
+        self.notify(self.reactor.now, False)
+        fresh = TAP_RECORD.replace(b"#112233", b"#221133")
+        self.send.return_value = build_485_frame(0x11, 0x02, fresh)
+        self.tap()
+        self.assertEqual(self.box.profile(self.box.external_slot)["color"],
+                         "#221133")
+
+    def test_print_start_and_resume_drain_only_after_cleanup(self):
+        self.box.drivers_ready = True
+        self.box._startup_pending = False
+        stats = SimpleNamespace(state="standby", print_start_time=None)
+        self.printer.objects["print_stats"] = stats
+        toolhead = self.printer.objects["toolhead"]
+        for transition in ("virtual_sdcard:before_start",
+                           "pause_resume:resumed",
+                           "virtual_sdcard:reset_file"):
+            with self.subTest(transition=transition):
+                if transition == "pause_resume:resumed":
+                    stats.state = "paused"
+                    stats.print_start_time = 1.
+                    watch = self.printer.objects["print_watch"] = mock.Mock()
+                    watch.no_extrusion_prompt_active = False
+                    watch._paused_service.return_value = "motion"
+                self.notify(self.reactor.now, True)
+                self.printer.send_event(transition)
+                stats.state = "printing"
+                self.printer.send_event("box:poll_sample", self.box, None)
+                self.drain()
+                self.send.assert_not_called()
+                stats.state = "cancelled"
+                stats.print_start_time = None
+                toolhead.check_busy.return_value = (10., 0., False)
+                self.printer.send_event("print_stats:cancelled_printing")
+                self.drain()
+                self.send.assert_not_called()
+                toolhead.check_busy.return_value = (0., 100., True)
+                self.printer.send_event("idle_timeout:ready", 0.)
+                self.drain()
+                self.send.assert_called_once()
+                self.assertFalse(
+                    self.box.profile(self.box.external_slot)["material"])
+                self.notify(self.reactor.now, False)
+                self.send.reset_mock()
+                stats.state = "standby"
 
     def test_manual_read_uses_registered_command(self):
         commands = self.printer.gcode.register_command.call_args_list

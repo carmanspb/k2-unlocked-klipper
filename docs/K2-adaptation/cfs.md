@@ -55,10 +55,11 @@ The reader returns cached records without a freshness identifier. An identical
 cached record is not applied again automatically unless the cache reports empty
 and then returns a record within the scan window. `RFID_READER_READ` can fetch
 and intentionally reapply a cached record for diagnostics when eligible.
-A notification during printing never updates the external spool. If its
-notification line remains asserted, the reader drains that cached record once
-the printer is idle. This bounded read does not assign the stale record or
-poll the reader during the print. A new eligible notification reads normally.
+A notification during printing never updates the external spool. If an
+assertion observed during startup or ineligible activity remains asserted,
+the reader drains that cached record once the printer is idle. This bounded
+read does not assign the stale record or poll the reader during the print.
+A new eligible notification reads normally.
 If no notification has been observed, use the diagnostic command while idle.
 A successful scan uses the CFS material mapping, even when filament is unloaded.
 The base K2 has no side-panel reader.

@@ -159,11 +159,10 @@ class ExternalRfidReader:
             self.needs_drain = False
         if (self.serial is None
                 or self.printer.get_state_message()[1] != "ready"):
-            # Initial boot may precede Box readiness. Preserve a fresh
-            # eligible notification; an unsafe one can only be drained.
-            self.boot_notify = bool(state and (
-                self.printer.get_state_message()[1] == "startup"
-                or self._context() is not None))
+            # An assertion observed during startup may be an old latched
+            # record, not a fresh eligible presentation. Only preserve a
+            # normal scan across a temporary transport outage while eligible.
+            self.boot_notify = bool(state and self._context() is not None)
             if state and not self.boot_notify:
                 self.needs_drain = True
             return
