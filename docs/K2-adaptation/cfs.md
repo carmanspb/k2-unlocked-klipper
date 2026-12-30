@@ -120,6 +120,13 @@ Use `box.cfs_ready` to decide when to offer printing and filament operations.
 The `startup_phase` field reports `discovering`, `initializing`, `ready` or
 `error`. Show `startup_error` when present.
 
+A planned external-spool change between print tools uses the native
+filament dialog and waiting operation, not a duplicate CFS error alert.
+When the current status is ready, `box.recovery` is neutral for this
+attendance. The internal resume guard still requires completion of the
+filament change. Actual failures, incomplete retries and unavailable
+status retain the blocking recovery report.
+
 A successful discovery with no controllers permits external spool use
 immediately. A connected controller can report idle before automatic
 preloading begins. Klipper checks for consistent, verified paths and spool
