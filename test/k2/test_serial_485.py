@@ -596,6 +596,72 @@ class RequestTests(unittest.TestCase):
                 self.assertEqual(set(verified), set(online))
                 self.assertEqual(remaining, [])
 
+    def test_startup_a1_reply_during_retry_idle_is_not_discarded(self):
+        sys.path.insert(0, str(ROOT / "klippy"))
+        try:
+            from extras.box_protocol import AutoAddressClient
+        finally:
+            sys.path.remove(str(ROOT / "klippy"))
+
+        uid = bytes(range(1, 13))
+        other_uid = bytes(range(2, 14))
+        stale = transport.build_485_frame(
+            0xfe, 0xa1, b"\x01\x00" + other_uid)
+        late = transport.build_485_frame(0xfe, 0xa1, b"\x01\x00" + uid)
+        unrelated = transport.build_485_frame(0xff, 0x0e)
+        wrong_address = transport.build_485_frame(
+            2, 0xa1, b"\x01\x00" + other_uid)
+        bad_crc = late[:-1] + bytes([late[-1] ^ 1])
+        client = AutoAddressClient(self.bus)
+        idle = self.bus._wait_for_bus_idle
+        self.device.on_write = None
+
+        def enter_idle():
+            frames = (stale if not self.device.writes else
+                      unrelated + wrong_address + bad_crc + late)
+            self.device.rx.put(frames)
+            with self.bus._rx_cond:
+                if not self.bus._rx_cond.wait_for(
+                        lambda: len(self.bus._rx_frames) >= (
+                            1 if not self.device.writes else 3), timeout=1.):
+                    raise RuntimeError("discovery frame not observed")
+            idle()
+
+        with mock.patch.object(self.bus, "_wait_for_bus_idle",
+                               side_effect=enter_idle):
+            result = client.discover(timeout=.02, attempts=2)
+        self.assertEqual(result.uniid, uid)
+        self.assertEqual(len(self.device.writes), 1)
+        self.assertEqual(self.bus.get_status(0.)["timeouts"], 1)
+        self.assertEqual(self.bus.get_status(0.)["stale_dropped"], 3)
+        self.assertEqual(self.bus.get_status(0.)["crc_errors"], 1)
+
+    def test_startup_a1_retry_does_not_accept_after_worker_stop(self):
+        sys.path.insert(0, str(ROOT / "klippy"))
+        try:
+            from extras.box_protocol import AutoAddressClient
+        finally:
+            sys.path.remove(str(ROOT / "klippy"))
+
+        client = AutoAddressClient(self.bus)
+        late = transport.build_485_frame(
+            0xfe, 0xa1, b"\x01\x00" + bytes(range(1, 13)))
+        idle = self.bus._wait_for_bus_idle
+        self.device.on_write = None
+
+        def enter_idle():
+            idle()
+            if self.device.writes:
+                with self.bus._rx_cond:
+                    self.bus._rx_frames.append(late)
+                    self.bus._stop_request_worker.set()
+
+        with mock.patch.object(self.bus, "_wait_for_bus_idle",
+                               side_effect=enter_idle):
+            with self.assertRaisesRegex(RuntimeError, "worker stopped"):
+                client.discover(timeout=.01, attempts=2)
+        self.assertEqual(len(self.device.writes), 1)
+
     def test_startup_a1_absent_after_two_attempts(self):
         sys.path.insert(0, str(ROOT / "klippy"))
         try:

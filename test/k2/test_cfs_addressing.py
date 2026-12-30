@@ -38,7 +38,7 @@ class CFSAddressTests(unittest.TestCase):
         client.assign.assert_called_once_with(A, 3)
 
     def test_startup_discovery_requests_bounded_retry_until_capacity(self):
-        for count in (0, 1, 3, 4):
+        for count in (0, 1, 2, 3, 4):
             with self.subTest(count=count):
                 online = {}
                 identities = [bytes([index]) * 12
@@ -62,6 +62,32 @@ class CFSAddressTests(unittest.TestCase):
                 expected = count if count == 4 else count + 1
                 self.assertEqual(client.discover.call_args_list,
                                  [mock.call(attempts=2)] * expected)
+
+    def test_known_lost_unit_reclaim_retains_single_discovery(self):
+        manager = AutoAddressManager(4)
+        client = mock.Mock()
+        client.discover.side_effect = [None, reply(B), reply(A)]
+        client.assign.return_value = reply(A)
+        client.query.return_value = reply(A)
+        self.assertEqual(manager.reclaim(client, {3: A}), (None, []))
+        address, errors = manager.reclaim(client, {3: A})
+        self.assertIsNone(address)
+        self.assertTrue(errors)
+        self.assertEqual(manager.reclaim(client, {3: A}), (3, []))
+        self.assertEqual(client.discover.call_args_list, [mock.call()] * 3)
+        client.assign.assert_called_once_with(A, 3)
+
+    def test_assignment_timeout_is_not_retried(self):
+        client = mock.Mock()
+        client.query.return_value = None
+        client.discover.return_value = reply(A)
+        client.assign.return_value = None
+        result = AutoAddressManager(4).enumerate(client)
+        self.assertEqual(result.online, {})
+        self.assertTrue(any("no valid response" in item
+                            for item in result.errors))
+        client.assign.assert_called_once_with(A, 1)
+        client.discover.assert_called_once_with(attempts=2)
 
     def test_wrong_identity_after_assignment_is_not_online(self):
         online = {}
