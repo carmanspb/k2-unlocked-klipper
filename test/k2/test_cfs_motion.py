@@ -17,7 +17,7 @@ class NozzleCleanCommandTests(unittest.TestCase):
         from extras import box_change
 
         engine = mock.Mock()
-        engine.box.tail_budget.return_value = 200.
+        engine.box.tail_ejection_budget.return_value = 200.
         engine.box.filament_detected.side_effect = [True, True, False]
         engine.box.printhead_sensor_off = mock.MagicMock()
         engine.box.part_fan_override = mock.MagicMock()
@@ -30,6 +30,80 @@ class NozzleCleanCommandTests(unittest.TestCase):
         calls = engine.box.flush_clean_snap.call_args_list
         self.assertEqual([c.kwargs['final_chunk'] for c in calls],
                          [False, False, True])
+
+    def test_asserted_sensor_stops_at_tail_budget_without_final_feed(self):
+        from extras import box_change
+
+        engine = mock.Mock()
+        engine.box.tail_ejection_budget.return_value = 688.
+        engine.box.tail_budget.return_value = 1848.  # old global allowance
+        engine.box.filament_detected.return_value = True
+        engine.box.printhead_sensor_off = mock.MagicMock()
+        engine.box.part_fan_override = mock.MagicMock()
+        engine.purge_speed = 20.
+        engine._purge_moves = box_change.BoxChangeEngine._purge_moves.__get__(
+            engine)
+        with mock.patch.object(box_change, "activity"), mock.patch.object(
+                box_change, "service_extrude") as extrude:
+            with self.assertRaisesRegex(RuntimeError,
+                                        "printhead sensor still detects"):
+                box_change.BoxChangeEngine._eject_tail(engine, None, None,
+                                                       1, 0)
+        self.assertEqual([call.args[2] for call in extrude.call_args_list],
+                         [100.] * 6 + [88.])
+        self.assertEqual(len(engine.box.flush_clean_snap.call_args_list), 7)
+        self.assertTrue(all(not call.kwargs["final_chunk"] for call in
+                            engine.box.flush_clean_snap.call_args_list))
+        engine.box.drop_tail.assert_called_once_with(ejection_failed=True)
+        engine.box.finish_tail.assert_not_called()
+        engine.gcode.run_script_from_command.assert_called_with(
+            "RESTORE_GCODE_STATE NAME=box_tail_eject MOVE=0")
+
+    def test_sensor_clear_at_exact_tail_budget_allows_final_feed(self):
+        from extras import box_change
+
+        engine = mock.Mock()
+        engine.box.tail_ejection_budget.return_value = 188.
+        engine.box.filament_detected.side_effect = [True, True, False]
+        engine.box.printhead_sensor_off = mock.MagicMock()
+        engine.box.part_fan_override = mock.MagicMock()
+        engine.purge_speed = 20.
+        engine._purge_moves = box_change.BoxChangeEngine._purge_moves.__get__(
+            engine)
+        with mock.patch.object(box_change, "activity"), mock.patch.object(
+                box_change, "service_extrude") as extrude:
+            box_change.BoxChangeEngine._eject_tail(engine, None, None, 1, 0)
+        self.assertEqual([call.args[2] for call in extrude.call_args_list],
+                         [100., 88., box_change.EXTERNAL_FEED_MM
+                          + box_change.SNAP_RETRACT_MM])
+        engine.box.drop_tail.assert_not_called()
+        engine.box.finish_tail.assert_called_once_with(1)
+
+    def test_cancelled_tail_ejection_restores_state_without_classifying(self):
+        from extras import box_change
+
+        engine = mock.Mock()
+        engine.box.tail_ejection_budget.return_value = 688.
+        engine.box.filament_detected.return_value = True
+        engine.box.printhead_sensor_off = mock.MagicMock()
+        engine.box.part_fan_override = mock.MagicMock()
+        engine.purge_speed = 20.
+        engine._purge_moves = box_change.BoxChangeEngine._purge_moves.__get__(
+            engine)
+
+        def cancel(*args):
+            raise RuntimeError("cancelled")
+
+        with mock.patch.object(box_change, "activity"), mock.patch.object(
+                box_change, "service_extrude", side_effect=cancel):
+            with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                box_change.BoxChangeEngine._eject_tail(engine, None, None,
+                                                       1, 0)
+        engine.box.drop_tail.assert_not_called()
+        engine.box.finish_tail.assert_not_called()
+        engine.box.flush_clean_snap.assert_not_called()
+        engine.gcode.run_script_from_command.assert_called_with(
+            "RESTORE_GCODE_STATE NAME=box_tail_eject MOVE=0")
 
     def test_only_final_purge_reverses_configured_approach(self):
         from extras.box import Box

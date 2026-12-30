@@ -4815,6 +4815,23 @@ class Box:
         self.drop_tail()
         return 0.0
 
+    def tail_ejection_budget(self):
+        """Bound waste-bin ejection using a measured, live runout path."""
+        hard_limit = self.tail_budget()
+        tail = self.tail_slot
+        if hard_limit <= 0.0 or tail is None or self.tail_travel is None:
+            return hard_limit
+        samples = [
+            size for size in self._path_samples(self._address_slot(tail)[0])
+            if PATH_MIN_MM <= size <= TAIL_MAX_MM
+        ]
+        if len(samples) < PATH_MIN_SAMPLES:
+            return hard_limit
+        # Use the longest recent valid load rather than the display median.
+        # Allow the same uncertainty as a short measured retraction.
+        measured_limit = max(samples) + PATH_SHORT_MM - self.tail_travel
+        return max(0.0, min(hard_limit, measured_limit))
+
     def tail_remaining(self):
         """Roughly how much tail is still to come, in mm, or None.
 
@@ -4829,7 +4846,7 @@ class Box:
             return None
         return int(round(max(0.0, length - self.tail_travel)))
 
-    def drop_tail(self):
+    def drop_tail(self, ejection_failed=False):
         """Stop treating the loaded filament as a tail; it reads as External."""
         tail = self.tail_slot
         if tail is None:
@@ -4841,11 +4858,14 @@ class Box:
         self._clear_runout_state()
         self.clear_active_spool(tail)
         self.last_loaded_slot = self.external_slot
+        if ejection_failed:
+            reason = "still detected after the allowed tail ejection distance"
+        else:
+            reason = "did not run out within %.0f m" % (TAIL_MAX_MM / 1000.0)
         self._info(
             self.gcode,
-            "%s leftover filament did not run out within %.0f m; treating "
-            "the loaded filament as the external spool"
-            % (self.slot_label(tail), TAIL_MAX_MM / 1000.0),
+            "%s leftover filament %s; treating the loaded filament as the "
+            "external spool" % (self.slot_label(tail), reason),
         )
 
     def release_tail(self, slot):

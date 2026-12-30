@@ -798,6 +798,45 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertIsNone(self.box._runout_print_source)
         self.assertFalse(self.box.runout_recovery()['recoverable'])
 
+    def test_measured_tail_ejection_failure_blocks_incoming_cfs_feed(self):
+        from extras import box_change
+        cmd = self.configure_hotend()
+        engine = self.box.change_engine
+        self.box._startup_pending = False
+        self.controller.sensor = self.controller.path_present = True
+        self.box.path_owner = self.box.runout_origin = 0
+        self.box.runout_active = True
+        self.box._note_tail(0, ran_out_now=True)
+        for length in (1500., 1530., 1540.):
+            self.box._save_path_length(1, length)
+        extruder = self.printer.objects["toolhead"].get_extruder()
+        extruder.find_past_position.return_value = 0.
+        self.box.tail_budget()
+        extruder.find_past_position.return_value = 1152.
+        stats = self.printer.objects["print_stats"]
+        stats.state, stats.print_start_time = "printing", 1.
+        sd = self.printer.objects["virtual_sdcard"]
+        sd.is_active = sd.is_cmd_from_sd = lambda: True
+        with (mock.patch.object(engine, "_capture_service_origin"),
+              mock.patch.object(engine, "_start_heat_home_and_wait"),
+              mock.patch.object(engine, "_move_to_wastebin"),
+              mock.patch.object(self.box, "flush_clean_snap") as clean,
+              mock.patch.object(self.box, "pause_print") as pause,
+              mock.patch.object(box_change, "service_extrude") as extrude):
+            self.assertFalse(engine.change(cmd, 1, flush=True))
+        self.assertEqual([call.args[2] for call in extrude.call_args_list],
+                         [100.] * 6 + [88.])
+        self.assertEqual(clean.call_count, 7)
+        self.assertTrue(self.controller.sensor)
+        self.assertEqual(self.controller.stages, [])
+        self.assertNotIn(True, self.controller.tracking_requests)
+        self.assertIsNone(self.box.tail_slot)
+        self.assertEqual(self.box.last_loaded_slot, self.box.external_slot)
+        self.assertIsNotNone(engine.resume_recovery)
+        self.assertIn("printhead sensor still detects",
+                      engine.resume_recovery.reason)
+        pause.assert_called_once()
+
     def test_missing_steady_feed_progress_pauses_and_blocks_resume(self):
         self.box.physical_load(0)
         del self.box.read_live_state

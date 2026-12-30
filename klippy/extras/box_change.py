@@ -2187,13 +2187,16 @@ class BoxChangeEngine:
                 try:
                     self.gcode.run_script_from_command(
                         "M83\nM220 S100\nM221 S100")
-                    remaining = self.box.tail_budget()
+                    remaining = self.box.tail_ejection_budget()
+                    logging.info("CFS tail ejection allowance: %.1f mm",
+                                 remaining)
                     purged = 0.0
                     while self.box.filament_detected():
                         if remaining <= 0.0:
-                            self.box.drop_tail()
+                            self.box.drop_tail(ejection_failed=True)
                             raise RuntimeError(
-                                "the leftover filament did not run out; "
+                                "the printhead sensor still detects filament "
+                                "after the allowed tail ejection distance; "
                                 "unload again to pull it out by hand"
                             )
                         amount = min(PURGE_CHUNK_MM, remaining)

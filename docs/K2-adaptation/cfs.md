@@ -266,6 +266,15 @@ first, with executed net extrusion bounding the delay. Retraction does not
 consume that distance budget. Deferral is cancelled on print reset or
 disconnect; missing extrusion-position data falls back to immediate recovery.
 
+During tail ejection for a CFS change, a live runout with at least three
+valid recent measured load paths uses the longest observed path plus the
+existing 300 mm path tolerance, less the executed net extrusion since
+runout. The existing 3 m net travel ceiling caps every ejection and is the
+fallback when the path or origin is unknown. The printhead sensor must
+clear before another filament feeds.
+If it remains asserted at the limit, the change stops and the remaining
+filament is handled as external for manual removal.
+
 ## Validation and hardware qualification
 
 Run `python3 -m unittest discover -s test/k2` in the Klipper environment.
