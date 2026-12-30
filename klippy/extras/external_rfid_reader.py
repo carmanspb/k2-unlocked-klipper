@@ -52,6 +52,9 @@ class ExternalRfidReader:
         self.generation = 0
         self.reading = False
         self.boot_notify = False
+        self.notify_asserted = None
+        self.needs_drain = False
+        self.drain_only = False
         self.pending = None
         self.last_record = None
         self.resolving = None
@@ -62,18 +65,36 @@ class ExternalRfidReader:
         self.timer = self.reactor.register_timer(self._poll)
         self.printer.register_event_handler("serial_485:ready", self._ready)
         self.printer.register_event_handler("klippy:ready", self._rearm)
-        for event in ("serial_485:disconnect", "klippy:disconnect",
-                      "klippy:shutdown"):
+        self.printer.register_event_handler("serial_485:disconnect",
+                                            self._transport_disconnect)
+        for event in ("klippy:disconnect", "klippy:shutdown"):
             self.printer.register_event_handler(event, self._disconnect)
         for event in ("virtual_sdcard:before_start",
                       "virtual_sdcard:reset_file",
                       "pause_resume:resumed", "pause_resume:cancel_requested"):
             self.printer.register_event_handler(event, self._cancel_scan)
+        # Reconsider a missed asserted notification when ordinary state or
+        # telemetry events already run. Never drain a missed notification
+        # during an active print, including its settled service pause.
+        for event in ("idle_timeout:ready", "idle_timeout:idle",
+                      "print_stats:complete_printing",
+                      "print_stats:cancelled_printing",
+                      "print_stats:error_printing", "print_stats:reset",
+                      "box:ready", "box:poll_sample"):
+            self.printer.register_event_handler(event, self._maybe_drain)
         buttons = self.printer.load_object(config, "buttons")
         buttons.register_buttons([notify_pin], self._notify)
         gcode = self.printer.lookup_object("gcode")
         gcode.register_command("RFID_READER_READ", self.cmd_RFID_READER_READ,
                                desc="Read the side-panel RFID reader's cache")
+
+    def get_status(self, eventtime):
+        # Last observed notification, not a synchronous GPIO read.
+        return {
+            "notification_asserted": self.notify_asserted,
+            "deferred_cache_drain": self.needs_drain,
+            "scan_pending": self.pending is not None,
+        }
 
     def _context(self):
         if self.printer.get_state_message()[1] != "ready":
@@ -95,31 +116,65 @@ class ExternalRfidReader:
                 and self.printer.get_state_message()[1] == "ready"):
             self.boot_notify = False
             self._notify(self.reactor.monotonic(), True)
+        self._maybe_drain()
 
-    def _disconnect(self, *args):
+    def _maybe_drain(self, *args):
+        if (not self.needs_drain or not self.notify_asserted
+                or self.serial is None or self.pending is not None
+                or self.reading):
+            return
+        context = self._context()
+        if context is None or context[0] != "idle":
+            return
+        # The notification predates eligibility. Clear the reader's latch
+        # without treating the cached tag as a fresh spool presentation.
+        self.needs_drain = False
+        self.drain_only = True
+        self.pending = (context, self.reactor.monotonic() + SCAN_WINDOW,
+                        0, False)
+        self.reactor.update_timer(self.timer, self.reactor.NOW)
+
+    def _transport_disconnect(self, *args):
         self.serial = None
         self._cancel_scan()
 
+    def _disconnect(self, *args):
+        self._transport_disconnect()
+        self.notify_asserted = None
+        self.needs_drain = False
+
     def _cancel_scan(self, *args):
         self.generation += 1
+        if self.notify_asserted and (self.pending is not None
+                                     or self.boot_notify):
+            self.needs_drain = True
         self.boot_notify = False
         self.pending = None
+        self.drain_only = False
         self.reactor.update_timer(self.timer, self.reactor.NEVER)
 
     def _notify(self, _eventtime, state):
+        self.notify_asserted = bool(state)
+        if not state:
+            self.needs_drain = False
         if (self.serial is None
                 or self.printer.get_state_message()[1] != "ready"):
-            # Initial boot may precede Box readiness. Otherwise retain only
-            # an eligible notification, not one from an active print.
-            self.boot_notify = bool(state and (
-                self.printer.get_state_message()[1] == "startup"
-                or self._context() is not None))
+            # An assertion observed during startup may be an old latched
+            # record, not a fresh eligible presentation. Only preserve a
+            # normal scan across a temporary transport outage while eligible.
+            self.boot_notify = bool(state and self._context() is not None)
+            if state and not self.boot_notify:
+                self.needs_drain = True
             return
         if not state:
             return
         context = self._context()
         if context is None:
+            self.needs_drain = True
             return
+        # This is a fresh eligible edge, not a continuation of a stale drain.
+        self.needs_drain = False
+        self.drain_only = False
         now = self.reactor.monotonic()
         if self.pending is not None:
             # A new notification replaces the context, never the existing
@@ -188,9 +243,13 @@ class ExternalRfidReader:
         if self.pending is None or self.serial is None:
             return self.reactor.NEVER
         request = self.pending
+        drain_only = self.drain_only
         context, deadline, _attempt, cache_cleared = request
         now = self.reactor.monotonic()
-        if context != self._context():
+        if (context != self._context()
+                or (drain_only and not self.notify_asserted)):
+            if self.notify_asserted:
+                self.needs_drain = True
             self.pending = None
             return self.reactor.NEVER
         if now >= deadline:
@@ -220,7 +279,16 @@ class ExternalRfidReader:
             self.pending = None
             logging.info("Side RFID scan ended: bus busy")
             return self.reactor.NEVER
-        if (self.pending is request and now < deadline
+        if (drain_only and self.pending is request
+                and (record is not None
+                     or message == "no recognized tag in reader cache")):
+            if record is not None:
+                self.resolving = None
+                self.last_record = record["record_ascii"]
+            self.pending = None
+            logging.info("Side RFID discarded deferred notification")
+            return self.reactor.NEVER
+        if (not drain_only and self.pending is request and now < deadline
                 and record is not None
                 and (self.resolving is None
                      or self.resolving[0] != record["record_ascii"])
@@ -263,10 +331,13 @@ class ExternalRfidReader:
                 message, record = self._query(REQUEST_TIMEOUT, REQUEST_ATTEMPTS)
                 if generation != self.generation or context != self._context():
                     message = "printer state changed"
-                elif record is not None and self.pending is None:
-                    # Explicit diagnostic read may intentionally apply the
-                    # same tag again (unlike automatic duplicate cache reads).
-                    message = self._publish(record, context)
+                elif self.pending is None:
+                    if (record is not None or
+                            message == "no recognized tag in reader cache"):
+                        self.needs_drain = False
+                    if record is not None:
+                        # Explicit reads may intentionally reapply a tag.
+                        message = self._publish(record, context)
             finally:
                 self.reading = False
                 if self.pending is not None:
