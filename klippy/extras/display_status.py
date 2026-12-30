@@ -112,16 +112,17 @@ class Activity:
         if (phase == 'soaking_bed' and duration
                 and math.isfinite(duration) and duration > 0):
             seconds = math.ceil(duration)
-            # A countdown keeps one unit from start to finish.
-            count, unit = seconds, 'second'
-            if not remaining and seconds % 60 == 0:
-                count, unit = seconds // 60, 'minute'
-            suffix = '' if count == 1 else 's'
-            interval = f'{count} {unit}{suffix}'
             if remaining:
+                minutes, seconds = divmod(seconds, 60)
+                interval = (f'{minutes} min {seconds} sec' if minutes
+                            else f'{seconds} sec')
                 label = f'{label} — {interval} remaining'
             else:
-                label = f'{label} for {interval}'
+                count, unit = seconds, 'second'
+                if seconds % 60 == 0:
+                    count, unit = seconds // 60, 'minute'
+                suffix = '' if count == 1 else 's'
+                label = f'{label} for {count} {unit}{suffix}'
         self.status = {'phase': phase, 'duration': duration, 'message': label}
 
 

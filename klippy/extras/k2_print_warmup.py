@@ -11,9 +11,6 @@ from .k2_homing_sequence import bed_drop_speed
 from .heaters import BED_PID_SETTLE_DELTA
 from .display_status import Activity, activity, temperature_message
 
-SOAK_STATUS_STEP = 10.  # Seconds between updates of the remaining soak time.
-
-
 class ChamberAssist:
     def __init__(self, config):
         if config.get_name() != "k2_print_warmup chamber_assist":
@@ -232,10 +229,11 @@ class PrintWarmup:
                     current.set('soaking_bed', duration)
                     gcmd.respond_info(current.status['message'])
             remaining = duration - (now - stable_since)
-            # Count down in steps. The touchscreen may log every new message.
-            step = math.ceil(remaining / SOAK_STATUS_STEP) * SOAK_STATUS_STEP
-            if 0. < step < current.status['duration']:
-                current.set('soaking_bed', step, remaining=True)
+            # Update the live activity only once per whole remaining second.
+            # Starting (or restarting) the soak is the only console message.
+            seconds = math.ceil(remaining)
+            if 0 < seconds < current.status['duration']:
+                current.set('soaking_bed', seconds, remaining=True)
             return remaining <= 0.
 
         timer = None
@@ -249,9 +247,6 @@ class PrintWarmup:
             now = self.reactor.monotonic()
             waiting = nullcontext(current)
             if not ready(now):
-                if stable_since is not None and now > stable_since:
-                    current.set('soaking_bed', duration - (now - stable_since),
-                                remaining=True)
                 waiting = activity(self.printer, current.status['phase'],
                                    current.status['message'])
             with waiting as visible:
