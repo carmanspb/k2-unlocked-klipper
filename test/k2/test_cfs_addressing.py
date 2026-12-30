@@ -37,6 +37,31 @@ class CFSAddressTests(unittest.TestCase):
         self.assertEqual(result.known, {3: A})
         client.assign.assert_called_once_with(A, 3)
 
+    def test_startup_discovery_requests_bounded_retry_until_capacity(self):
+        for count in (0, 1, 3, 4):
+            with self.subTest(count=count):
+                online = {}
+                identities = [bytes([index]) * 12
+                              for index in range(1, count + 1)]
+                client = mock.Mock()
+                client.query.side_effect = lambda address: online.get(address)
+                client.discover.side_effect = [reply(uid) for uid in identities] + [None]
+
+                def assign(identity, address):
+                    online[address] = reply(identity)
+                    return reply(identity)
+
+                client.assign.side_effect = assign
+                verified = []
+                result = AutoAddressManager(4).enumerate(
+                    client, on_verified=verified.append)
+                self.assertEqual(result.online, dict(enumerate(identities, 1)))
+                self.assertEqual(result.errors, ())
+                self.assertEqual(verified, list(range(1, count + 1)))
+                expected = count if count == 4 else count + 1
+                self.assertEqual(client.discover.call_args_list,
+                                 [mock.call(attempts=2)] * expected)
+
     def test_wrong_identity_after_assignment_is_not_online(self):
         online = {}
         client = mock.Mock()

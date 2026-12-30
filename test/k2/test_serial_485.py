@@ -499,6 +499,114 @@ class RequestTests(unittest.TestCase):
                                 transport.BUS_IDLE)
         self.assertEqual(self.bus._stats["rx_stale_dropped"], 2)
 
+    def test_startup_a1_retry_keeps_late_identity_in_discovery(self):
+        sys.path.insert(0, str(ROOT / "klippy"))
+        try:
+            from extras.box_protocol import AutoAddressClient
+        finally:
+            sys.path.remove(str(ROOT / "klippy"))
+
+        uid = bytes(range(1, 13))
+        late = transport.build_485_frame(0xfe, 0xa1, b"\x01\x00" + uid)
+        first_write = threading.Event()
+        attempts = []
+
+        def reply_to_write(wire):
+            attempts.append((wire[1], wire[4]))
+            if wire[4] == 0xa1:
+                if len(attempts) == 1:
+                    first_write.set()
+                else:
+                    # The response arrives only after the first deadline.
+                    self.device.rx.put(late)
+            else:
+                self.device.reply(wire)
+
+        self.device.on_write = reply_to_write
+        client = AutoAddressClient(self.bus)
+        found = []
+        thread = threading.Thread(target=lambda: found.append(
+            client.discover(timeout=.05, attempts=2)))
+        thread.start()
+        self.assertTrue(first_write.wait(1.))
+        self.body = transport.build_485_body(0xff, 0x0e)
+        motor = self.submit()
+        thread.join(2.)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(found[0].uniid, uid)
+        self.assertIsNotNone(self.result(motor))
+        self.assertEqual(attempts, [(0xfe, 0xa1), (0xfe, 0xa1), (0xff, 0x0e)])
+        self.assertEqual(self.bus.get_status(0.)["timeouts"], 1)
+
+    def test_startup_enumeration_recovers_the_missing_last_unit(self):
+        sys.path.insert(0, str(ROOT / "klippy"))
+        try:
+            from extras.box_addr import AutoAddressManager
+            from extras.box_protocol import AutoAddressClient
+        finally:
+            sys.path.remove(str(ROOT / "klippy"))
+
+        for count, assigned in ((1, []), (4, [2, 4])):
+            with self.subTest(count=count, assigned=assigned):
+                ids = [bytes([number]) * 12
+                       for number in range(1, count + 1)]
+                online = dict(zip(assigned, ids))
+                remaining = ids[len(assigned):]
+                last_missed = False
+
+                def respond(wire):
+                    nonlocal last_missed
+                    address, command = wire[1], wire[4]
+                    if command == 0xa1:
+                        if not remaining:
+                            return
+                        if len(remaining) == 1 and not last_missed:
+                            last_missed = True
+                            return
+                        uid = remaining[0]
+                    elif command == 0xa0:
+                        address = wire[5]
+                        uid = bytes(wire[6:-1])
+                        self.assertEqual(remaining.pop(0), uid)
+                        self.assertNotIn(address, online)
+                        online[address] = uid
+                    elif command == 0xa2 and address in online:
+                        uid = online[address]
+                    else:
+                        return
+                    self.device.rx.put(transport.build_485_frame(
+                        address, command, b"\x01\x00" + uid))
+
+                self.device.on_write = respond
+                client = AutoAddressClient(self.bus)
+                query, discover = client.query, client.discover
+                with (mock.patch.object(client, "query",
+                        side_effect=lambda address: query(address, timeout=.02)),
+                      mock.patch.object(client, "discover",
+                        side_effect=lambda **kwargs: discover(
+                            timeout=.02, **kwargs))):
+                    verified = []
+                    result = AutoAddressManager(4).enumerate(
+                        client, on_verified=verified.append)
+                self.assertTrue(last_missed)
+                self.assertEqual(result.online, online)
+                self.assertEqual(set(result.online.values()), set(ids))
+                self.assertEqual(result.errors, ())
+                self.assertEqual(set(verified), set(online))
+                self.assertEqual(remaining, [])
+
+    def test_startup_a1_absent_after_two_attempts(self):
+        sys.path.insert(0, str(ROOT / "klippy"))
+        try:
+            from extras.box_protocol import AutoAddressClient
+        finally:
+            sys.path.remove(str(ROOT / "klippy"))
+        self.device.on_write = None
+        client = AutoAddressClient(self.bus)
+        self.assertIsNone(client.discover(timeout=.01, attempts=2))
+        self.assertEqual(len(self.device.writes), 2)
+        self.assertEqual(self.bus.get_status(0.)["timeouts"], 2)
+
     def test_very_late_assignment_reply_cannot_verify_wrong_identity(self):
         sys.path.insert(0, str(ROOT / "klippy"))
         try:

@@ -16,6 +16,7 @@ ADDRESS_WEDGE_WARNING = (
 )
 MAX_ADDRESSES = 4
 LOADER_TO_APP_SETTLE = 2.0
+STARTUP_DISCOVERY_ATTEMPTS = 2
 
 
 def _klog(msg, *args, level=logging.info):
@@ -125,7 +126,13 @@ class AutoAddressManager:
         # strict performance bound even if a faulty client repeats a response.
         seen_discoveries = set()
         while len(online) < self.target_count:
-            reply = self._call(errors, "discover", client.discover)
+            # One unanswered broadcast is not proof that discovery is
+            # complete. Keep the retry inside the serialized request so a
+            # late identity reply is not discarded by another transaction.
+            reply = self._call(
+                errors, "discover", client.discover,
+                attempts=STARTUP_DISCOVERY_ATTEMPTS,
+            )
             if reply is None:
                 _klog("A1 discovery response=none", level=logging.info)
                 break
@@ -301,9 +308,9 @@ class AutoAddressManager:
         return None
 
     @staticmethod
-    def _call(errors, label, method, *args):
+    def _call(errors, label, method, *args, **kwargs):
         try:
-            return method(*args)
+            return method(*args, **kwargs)
         except Exception as exc:
             errors.append("%s failed: %s" % (label, exc))
             return None

@@ -1003,18 +1003,21 @@ class AutoAddressClient:
     def __init__(self, serial):
         self.serial = serial
 
-    def _exchange(self, request_address, command, payload, timeout):
+    def _exchange(self, request_address, command, payload, timeout, attempts=1):
         request = build_485_body(
             request_address, command, payload, header_byte=0x00
         )
-        return self.serial.cmd_send_data_with_response(request, timeout)
+        return self.serial.cmd_send_data_with_response(
+            request, timeout, attempts=attempts
+        )
 
-    def discover(self, timeout=1.0):
+    def discover(self, timeout=1.0, attempts=1):
         frame = self._exchange(
             BROADCAST_ADDRESS,
             AUTO_DISCOVER,
             (BROADCAST_ADDRESS, BROADCAST_ADDRESS),
             timeout,
+            attempts=attempts,
         )
         return (
             None
