@@ -930,6 +930,10 @@ class PRTouchEndstopWrapper:
             and any(sp.start_pos == sp.trig_pos
                     for sp in getattr(hmove, "stepper_positions", ()))
         )
+        monitor_trigger = (
+            getattr(hmove, "check_triggered", True) is False
+            and bool(getattr(hmove, "triggered_endstops", ()))
+        )
         self._last_probe_no_trigger = (
             self._probing_move_active
             and self._last_home_wait_result == 0.0
@@ -940,7 +944,13 @@ class PRTouchEndstopWrapper:
         try:
             if self._armed:
                 try:
-                    if no_step_trigger:
+                    if monitor_trigger:
+                        try:
+                            self._report_probe_diagnostic(log_only=True)
+                        except Exception:
+                            logging.exception(
+                                "PRTouch rise safety diagnostic failed")
+                    elif no_step_trigger:
                         self._report_probe_diagnostic(log_only=True)
                     elif self._last_probe_no_trigger:
                         self._report_probe_diagnostic()

@@ -85,6 +85,7 @@ class PrintWarmupTest(unittest.TestCase):
         command.get_int.side_effect = lambda key, *args, **kwargs: park
         command.error.side_effect = lambda message: RuntimeError(message)
         self.warmup.cmd_PRINT_WARMUP(command)
+        return command
 
     def display_activity(self):
         display = DisplayStatus(config_for(self.printer, "display_status"))
@@ -105,10 +106,12 @@ class PrintWarmupTest(unittest.TestCase):
         self.bed.get_temp.side_effect = (
             lambda now: (70. if now < 2. else 80., self.target))
         self.run_warmup(80.)
-        self.assertEqual(seen, [
+        self.assertEqual(seen[:2], [
             "Heating bed to 80 °C",
             "Heat soaking the bed for 5 minutes",
         ])
+        self.assertTrue(all(text.startswith("Heat soaking the bed — ")
+                            for text in seen[2:]))
         self.assertIsNone(display.get_status(self.now)["activity"])
 
     def test_nozzle_updates_display_message_and_restores_gcode_text(self):
@@ -197,14 +200,94 @@ class PrintWarmupTest(unittest.TestCase):
         self.reactor.pause.side_effect = observe
         for elapsed, expected in (
                 (0., "Heat soaking the bed for 90 seconds"),
-                (12., "Heat soaking the bed — 78 seconds remaining"),
-                (89.25, "Heat soaking the bed — 1 second remaining")):
+                (12., "Heat soaking the bed — 1 min 18 sec remaining"),
+                (0.25, "Heat soaking the bed for 90 seconds"),
+                (30., "Heat soaking the bed — 1 min 0 sec remaining"),
+                (31., "Heat soaking the bed — 59 sec remaining"),
+                (89.25, "Heat soaking the bed — 1 sec remaining")):
             with self.subTest(elapsed=elapsed):
                 self.advance(0.)
                 seen.clear()
                 self.warmup.warmup(mock.Mock(), 70., 0., True, prepare)
                 self.assertEqual(seen[0], expected)
                 self.assertEqual(self.now, 90.)
+
+    def watch_status(self, bed_temp):
+        """Return each new display text with its time, and all durations."""
+        display = self.display_activity()
+        texts, statuses = [], set()
+
+        def observe(now):
+            status = display.get_status(self.now)
+            statuses.add(tuple(status["activity"].items()))
+            if not texts or texts[-1][1] != status["message"]:
+                texts.append((self.now, status["message"]))
+            return self.advance(now)
+
+        self.reactor.pause.side_effect = observe
+        self.warmup_command = self.run_warmup(bed_temp)
+        return texts, statuses
+
+    def test_soak_counts_down_once_per_whole_second(self):
+        texts, statuses = self.watch_status(70.)
+        self.assertEqual(self.now, 90.)
+        self.assertEqual(len(texts), 90)
+        self.assertEqual(len(statuses), 90)
+        self.assertEqual([time for time, _ in texts], list(range(90)))
+        self.assertEqual(texts[:2], [
+            (0., "Heat soaking the bed for 90 seconds"),
+            (1., "Heat soaking the bed — 1 min 29 sec remaining")])
+        self.assertEqual(texts[30:32], [
+            (30., "Heat soaking the bed — 1 min 0 sec remaining"),
+            (31., "Heat soaking the bed — 59 sec remaining")])
+        self.assertEqual(texts[-1],
+                         (89., "Heat soaking the bed — 1 sec remaining"))
+        self.assertEqual(self.soak_console_messages(),
+                         ["Heat soaking the bed for 90 seconds"])
+
+    def soak_console_messages(self):
+        return [
+            call.args[0]
+            for call in self.warmup_command.respond_info.call_args_list
+            if call.args[0].startswith("Heat soaking the bed")
+        ]
+
+    def test_long_soak_formats_minutes_and_seconds(self):
+        texts, statuses = self.watch_status(80.)
+        self.assertEqual(self.now, 300.)
+        self.assertEqual(len(texts), 300)
+        self.assertEqual(len(statuses), 300)
+        self.assertEqual(texts[:2], [
+            (0., "Heat soaking the bed for 5 minutes"),
+            (1., "Heat soaking the bed — 4 min 59 sec remaining")])
+        self.assertEqual(texts[240:242], [
+            (240., "Heat soaking the bed — 1 min 0 sec remaining"),
+            (241., "Heat soaking the bed — 59 sec remaining")])
+        self.assertEqual(self.soak_console_messages(),
+                         ["Heat soaking the bed for 5 minutes"])
+
+    def test_zero_soak_has_no_countdown_or_start_message(self):
+        display = self.display_activity()
+        self.warmup.soak = 0.
+        self.warmup_command = self.run_warmup(70.)
+        self.assertEqual(self.now, 0.)
+        self.assertIsNone(display.get_activity(self.now))
+        self.assertEqual(self.soak_console_messages(), [])
+
+    def test_soak_restarted_by_a_temperature_drop_shows_the_full_time(self):
+        self.bed.get_temp.side_effect = (
+            lambda now: (60. if 25. <= now < 40. else 70., 70.))
+        texts, _ = self.watch_status(70.)
+        self.assertEqual(dict(texts)[24.],
+                         "Heat soaking the bed — 1 min 6 sec remaining")
+        self.assertEqual(dict(texts)[25.], "Heating bed to 70 °C")
+        self.assertEqual(dict(texts)[40.],
+                         "Heat soaking the bed for 90 seconds")
+        self.assertEqual(dict(texts)[41.],
+                         "Heat soaking the bed — 1 min 29 sec remaining")
+        self.assertEqual(self.soak_console_messages(),
+                         ["Heat soaking the bed for 90 seconds"] * 2)
+        self.assertEqual(self.now, 130.)
 
     def test_nozzle_preparation_counts_toward_bed_soak(self):
         command = mock.Mock()
@@ -246,13 +329,13 @@ class PrintWarmupTest(unittest.TestCase):
         seen = []
         def observe(now):
             seen.append(display.get_status(self.now)['message'])
-            self.assertEqual(display.get_activity(self.now)['duration'], 30.)
             return self.advance(now)
 
         self.reactor.pause.side_effect = observe
         self.warmup.warmup(command, 70., 0., True, prepare)
-        self.assertEqual(
-            set(seen), {'Heat soaking the bed — 30 seconds remaining'})
+        self.assertEqual(list(dict.fromkeys(seen)), [
+            'Heat soaking the bed — %d sec remaining' % left
+            for left in range(30, 0, -1)])
         self.assertEqual(self.now, 90.)
 
     def test_completed_background_soak_is_not_announced_as_another_wait(self):

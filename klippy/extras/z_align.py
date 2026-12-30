@@ -1275,8 +1275,18 @@ class ZAlign:
                 queue.register_flush_callback(blower.flush)
                 callbacks.callback(queue.unregister_flush_callback,
                                    blower.flush)
-            move.homing_move(target, speed, triggered=monitored,
-                             check_triggered=False)
+            # A safety trip is not a home at the planned destination.
+            # Keep the actual halt coordinate for the abort and diagnostics.
+            move.homing_move(target, speed, probe_pos=monitored,
+                             triggered=monitored, check_triggered=False)
+        if monitored and move.triggered_endstops:
+            _klog(
+                "rise safety trip: start=%.3f target=%.3f halt=%.3f "
+                "endstops=%s cached_bottom_switches=%s",
+                start_z, target[2], self._toolhead.get_position()[2],
+                move.triggered_endstops, self.endstop_pin_status,
+                level=logging.warning,
+            )
 
     def _known_rise_stage(self, endstops, pos, height, speed, blower):
         from .homing import HomingMove
@@ -1459,12 +1469,8 @@ class ZAlign:
                 prime_hmove = HomingMove(
                     self.printer, endstops, self._toolhead
                 )
-                prime_hmove.homing_move(
-                    prime_target,
-                    STARTUP_RISE_PRIME_SPEED,
-                    triggered=monitored,
-                    check_triggered=False,
-                )
+                self._rise_move(prime_hmove, prime_start[2], prime_target,
+                                STARTUP_RISE_PRIME_SPEED, monitored, None)
                 if monitored and prime_hmove.triggered_endstops:
                     raise self.printer.command_error(
                         "Z endstop triggered during startup rise prime")

@@ -770,6 +770,9 @@ class K2HomingTest(unittest.TestCase):
         self.assertEqual(self.moves, ["SET_PIN PIN=chamber_led VALUE=1",
                                     "Z_ALIGN_RISE", (175., 175., None),
                                     "Z", (None, None, 5.)])
+        self.z_align.assert_has_calls([
+            mock.call.start_prepare(), mock.call.wait_prepare_complete(),
+            mock.call.perform_blocking_rise(travel_at=mock.ANY)])
         self.z_align.start_prepare.assert_called_once_with()
         self.assertIsNone(self.native.debris_park)
         self.assertFalse(watch.is_retrying())
