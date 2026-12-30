@@ -607,6 +607,7 @@ class ZRiseTests(unittest.TestCase):
         align._apply_tilt_bias = lambda: False
         align._state = 'prepared'
         align._prepared_zmax = 350.
+        align.endstop_pin_status = [1, 1]
         align._target_z = 10.
         align.rise_speed = 50.
         align.rise_slow_start_z = 25.
@@ -652,10 +653,10 @@ class ZRiseTests(unittest.TestCase):
         with mock.patch('extras.homing.HomingMove', return_value=move):
             self.assertTrue(self.align.perform_blocking_rise())
         self.assertEqual(move.homing_move.call_args_list, [
-            mock.call([100., 100., 25., 0.], 50., triggered=True,
-                      check_triggered=False),
-            mock.call([100., 100., 10., 0.], 10., triggered=True,
-                      check_triggered=False),
+            mock.call([100., 100., 25., 0.], 50., probe_pos=True,
+                      triggered=True, check_triggered=False),
+            mock.call([100., 100., 10., 0.], 10., probe_pos=True,
+                      triggered=True, check_triggered=False),
         ])
         kin = self.align._toolhead.get_kinematics()
         self.assertEqual((kin.max_z_velocity, kin.max_z_accel), (20., 50.))
@@ -739,10 +740,10 @@ class ZRiseTests(unittest.TestCase):
             self.assertTrue(align.perform_blocking_rise(
                 travel_at=(30., center)))
         self.assertEqual(move.homing_move.call_args_list, [
-            mock.call([100., 100., 30., 0.], 50., triggered=True,
-                      check_triggered=False),
-            mock.call([175., 175., 10., 0.], 10., triggered=True,
-                      check_triggered=False),
+            mock.call([100., 100., 30., 0.], 50., probe_pos=True,
+                      triggered=True, check_triggered=False),
+            mock.call([175., 175., 10., 0.], 10., probe_pos=True,
+                      triggered=True, check_triggered=False),
         ])
         self.assertEqual(side.fan.set_speed_from_command.call_args_list,
                          [mock.call(.7)])
@@ -815,6 +816,63 @@ class ZRiseTests(unittest.TestCase):
         kin.clear_homing_state.assert_called_with('z')
         self.assertEqual((kin.max_z_velocity, kin.max_z_accel), (20., 50.))
 
+    def test_native_rise_monitor_keeps_measured_halt_not_destination(self):
+        # Use HomingMove, not a mocked return value: the previous ordinary
+        # homing path rewrote a safety-triggered bed rise to its destination.
+        from extras.homing import HomingMove
+        for sides in (1, 2):
+            for triggered in (False, True):
+                with self.subTest(sides=sides, triggered=triggered):
+                    self.setUp()
+                    align = self.align
+                    toolhead = align._toolhead
+                    kin = toolhead.get_kinematics()
+                    start = [100., 100., 350., 0.]
+                    target = [100., 100., 30., 0.]
+                    halt_z = 240. if triggered else 30.
+                    toolhead.get_position.return_value = start
+                    toolhead.get_last_move_time.return_value = 20.
+                    steppers = []
+                    for index in range(sides):
+                        stepper = mock.Mock()
+                        stepper.get_name.return_value = 'z%d' % index
+                        stepper.get_mcu_position.side_effect = [
+                            0, int((halt_z - start[2]) / .01), 0]
+                        stepper.get_past_mcu_position.return_value = int(
+                            (halt_z - start[2]) / .01)
+                        stepper.get_commanded_position.return_value = start[2]
+                        stepper.mcu_to_commanded_position.return_value = (
+                            start[2])
+                        stepper.get_step_dist.return_value = .01
+                        stepper.calc_position_from_coord.side_effect = (
+                            lambda pos: pos[2])
+                        steppers.append(stepper)
+                    kin.get_steppers.return_value = steppers
+                    kin.calc_position.side_effect = (
+                        lambda pos: [None, None, min(pos.values())])
+                    toolhead.set_position.side_effect = (
+                        lambda pos: setattr(toolhead.get_position,
+                                            'return_value', list(pos)))
+                    align.printer.send_event = mock.Mock()
+                    align.printer.objects['homing'] = mock.Mock()
+                    endstop = mock.Mock()
+                    endstop.get_steppers.return_value = steppers
+                    endstop.home_start.return_value = managed.Completion()
+                    endstop.home_wait.return_value = 19. if triggered else 0.
+                    move = HomingMove(align.printer, [(endstop, 'stepper_z')],
+                                      toolhead)
+                    if triggered:
+                        with self.assertLogs(level='WARNING') as logged:
+                            align._rise_move(move, start[2], target, 20.,
+                                             True, None)
+                        self.assertIn('halt=240.000', '\n'.join(logged.output))
+                    else:
+                        align._rise_move(move, start[2], target, 20.,
+                                         True, None)
+                    self.assertEqual(toolhead.get_position()[2], halt_z)
+                    self.assertEqual(move.triggered_endstops,
+                                     ('stepper_z',) if triggered else ())
+
     def test_invalid_rise_target_does_not_move(self):
         with mock.patch('extras.homing.HomingMove') as move:
             for target in (-1., 353., float('nan')):
@@ -856,10 +914,10 @@ class ZRiseTests(unittest.TestCase):
         with mock.patch('extras.homing.HomingMove', return_value=move):
             align.perform_known_z_rise(30., center_head=center)
         self.assertEqual(move.homing_move.call_args_list, [
-            mock.call([100., 370., 30., 0.], 50., triggered=True,
-                      check_triggered=False),
-            mock.call([175., 175., 10., 0.], 10., triggered=True,
-                      check_triggered=False)])
+            mock.call([100., 370., 30., 0.], 50., probe_pos=True,
+                      triggered=True, check_triggered=False),
+            mock.call([175., 175., 10., 0.], 10., probe_pos=True,
+                      triggered=True, check_triggered=False)])
         side.fan.set_speed_from_command.assert_called_once_with(.3)
 
     def test_known_rise_center_abort_restores_fan_without_approach(self):
@@ -895,7 +953,7 @@ class ZRiseTests(unittest.TestCase):
             self.assertTrue(align.perform_known_z_rise(30., ready))
         ready.assert_called_once_with()
         move.homing_move.assert_called_once_with(
-            [100., 370., 30., 0.], 50., triggered=True,
+            [100., 370., 30., 0.], 50., probe_pos=True, triggered=True,
             check_triggered=False)
         align._toolhead.set_position.assert_not_called()
         align._record_bottom_anchor.assert_not_called()
