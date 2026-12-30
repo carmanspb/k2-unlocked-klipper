@@ -514,6 +514,40 @@ class PRTouchTests(unittest.TestCase):
             log_only=True)
         wrapper._disarm.assert_called_once_with(verify_release=True)
 
+    def test_monitor_trigger_records_pressure_before_disarm(self):
+        wrapper = self.wrapper
+        for check, signal, expected in ((False, ('stepper_z',), True),
+                                        (False, (), False),
+                                        (True, ('stepper_z',), False)):
+            with self.subTest(check=check, signal=signal):
+                wrapper._armed = True
+                wrapper._probing_move_active = False
+                wrapper._last_home_wait_result = 1.0 if signal else 0.0
+                events = []
+                wrapper._report_probe_diagnostic = mock.Mock(
+                    side_effect=lambda **kw: events.append('diagnostic'))
+                wrapper._disarm = mock.Mock(
+                    side_effect=lambda **kw: events.append('disarm'))
+                wrapper.probe_finish(mock.Mock(
+                    check_triggered=check, triggered_endstops=signal,
+                    force_stop_requested=False))
+                self.assertEqual(events, ['diagnostic', 'disarm'] if expected
+                                 else ['disarm'])
+                wrapper._disarm.assert_called_once_with(verify_release=True)
+
+    def test_monitor_diagnostic_failure_cannot_replace_safety_stop(self):
+        wrapper = self.wrapper
+        wrapper._armed = True
+        wrapper._probing_move_active = False
+        wrapper._report_probe_diagnostic = mock.Mock(
+            side_effect=RuntimeError('pressure read failed'))
+        wrapper._disarm = mock.Mock()
+        with self.assertLogs(level='ERROR') as logged:
+            wrapper.probe_finish(mock.Mock(check_triggered=False,
+                                          triggered_endstops=('stepper_z',)))
+        self.assertIn('rise safety diagnostic failed', logged.output[0])
+        wrapper._disarm.assert_called_once_with(verify_release=True)
+
     def test_probe_session_slows_only_heatbreak_fan_and_restores(self):
         wrapper = self.wrapper
         self.assertEqual(wrapper.probe_heatbreak_fan_settle, 4.0)

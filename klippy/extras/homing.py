@@ -58,6 +58,7 @@ class HomingMove:
         self._end_event_sent = False
         self.trigger_times = {}
         self.triggered_endstops = ()
+        self.check_triggered = True
     def request_external_force_stop(self, reason=None, immediate=False):
         self.force_stop_requested = True
         self.force_stop_reason = reason or "Homing aborted"
@@ -89,6 +90,7 @@ class HomingMove:
                 for cp, tp in zip(cpos, thpos[:3])] + thpos[3:]
     def homing_move(self, movepos, speed, probe_pos=False,
                     triggered=True, check_triggered=True):
+        self.check_triggered = check_triggered
         phoming = self.printer.lookup_object('homing')
         phoming._set_active_hmove(self)
         try:
