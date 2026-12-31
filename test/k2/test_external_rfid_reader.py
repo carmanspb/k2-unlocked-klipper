@@ -55,6 +55,17 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.notify(self.reactor.now, 1)
         self.drain()
 
+    def applied_scans(self):
+        return self.reader.get_status(self.reactor.now)["applied_scan_sequence"]
+
+    def test_applied_scan_status_is_ephemeral_and_monotonic(self):
+        status = self.reader.get_status(self.reactor.now)
+        self.assertEqual(status["applied_scan_sequence"], 0)
+        other = external_rfid_reader.load_config(self.config)
+        self.assertNotEqual(other.get_status(0.)["applied_scan_id"],
+                            status["applied_scan_id"])
+        self.assertEqual(other.get_status(0.)["applied_scan_sequence"], 0)
+
     def test_tap_updates_external_spool_without_cfs(self):
         self.notify(0.0, 0)
         self.send.assert_not_called()
@@ -70,6 +81,7 @@ class ExternalRfidReaderTests(unittest.TestCase):
         slot = next(s for s in slots if s["external"])
         self.assertTrue(slot["rfid_identified"])
         self.assertFalse(slot["loaded"])
+        self.assertEqual(self.applied_scans(), 1)
 
     def test_override_can_change_the_pin_or_disable_the_reader(self):
         buttons = self.printer.objects["buttons"].register_buttons
@@ -103,8 +115,18 @@ class ExternalRfidReaderTests(unittest.TestCase):
                     self.send.return_value = response
                     self.tap()
                     save.assert_not_called()
+                    self.assertEqual(self.applied_scans(), 1)
                     self.assertEqual(
                         self.box.profile(self.box.external_slot), previous)
+
+    def test_unmapped_tag_does_not_count_as_applied(self):
+        unknown = TAP_RECORD.replace(b"000001#112233", b"ZZZZ99#112233")
+        self.send.return_value = build_485_frame(0x11, 0x02, unknown)
+        self.tap()
+        self.assertFalse(self.box.profile(self.box.external_slot)["material"])
+        self.assertEqual(self.applied_scans(), 0)
+        self.assertEqual(self.reader.last_record, unknown.decode().rstrip(
+            "\x00").ljust(40))
 
     def test_delayed_cache_is_read_with_bounded_retries(self):
         frame = self.send.return_value
@@ -213,6 +235,7 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.assertEqual(
             self.box.profile(self.box.external_slot)['material'], 'PETG')
         self.send.assert_called_once()
+        self.assertEqual(self.applied_scans(), 0)
 
     def test_duplicate_cache_cannot_replace_later_manual_edit(self):
         self.tap()
@@ -224,6 +247,7 @@ class ExternalRfidReaderTests(unittest.TestCase):
             save.assert_not_called()
         self.assertEqual(
             self.box.profile(self.box.external_slot)['material'], 'PETG')
+        self.assertEqual(self.applied_scans(), 1)
 
     def test_new_different_tag_applies_immediately(self):
         self.tap()
@@ -234,6 +258,7 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.send.assert_called_once()
         self.assertEqual(
             self.box.profile(self.box.external_slot)['color'], '#445566')
+        self.assertEqual(self.applied_scans(), 2)
 
     def test_manual_read_can_intentionally_reapply_identical_tag(self):
         self.tap()
@@ -242,6 +267,7 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.box._invalidate_spoolman(slot)
         self.reader.cmd_RFID_READER_READ(mock.Mock())
         self.assertEqual(self.box.profile(slot)['material'], 'PLA')
+        self.assertEqual(self.applied_scans(), 1)
 
     def test_same_tag_reappears_after_explicit_clear_and_empty_cache(self):
         self.tap()
@@ -252,11 +278,13 @@ class ExternalRfidReaderTests(unittest.TestCase):
         # restore a deliberately cleared profile.
         self.tap()
         self.assertFalse(self.box.profile(slot)['material'])
+        self.assertEqual(self.applied_scans(), 1)
         frame = self.send.return_value
         self.send.side_effect = [
             build_485_frame(0x11, 0x02, b"unknown"), frame]
         self.tap()
         self.assertEqual(self.box.profile(slot)['material'], 'PLA')
+        self.assertEqual(self.applied_scans(), 2)
 
     def test_existing_backoff_is_not_shortened_by_duplicate_edge(self):
         self.send.return_value = None
@@ -334,6 +362,7 @@ class ExternalRfidReaderTests(unittest.TestCase):
             self.tap()
             self.assertIsNone(self.reader.last_record)
             self.assertIsNotNone(self.reader.resolving)
+            self.assertEqual(self.applied_scans(), 0)
             self.tap()  # duplicate cache while lookup still pending
             thread.assert_called_once()
             thread.call_args.kwargs['target']()
@@ -344,6 +373,7 @@ class ExternalRfidReaderTests(unittest.TestCase):
             self.assertIsNone(self.reader.resolving)
             self.assertIsNone(self.reader.last_record)
             self.assertIsNone(self.box.profile(slot)['spoolman_id'])
+            self.assertEqual(self.applied_scans(), 0)
             self.tap()
             self.assertEqual(thread.call_count, 2)
             thread.call_args.kwargs['target']()
@@ -352,6 +382,7 @@ class ExternalRfidReaderTests(unittest.TestCase):
             self.assertIsNone(self.reader.resolving)
             self.tap()
             self.assertEqual(thread.call_count, 2)
+            self.assertEqual(self.applied_scans(), 1)
 
     def test_async_spoolman_superseded_record_not_reapplied(self):
         record = TAP_RECORD[:-6] + b"000042"
@@ -385,6 +416,7 @@ class ExternalRfidReaderTests(unittest.TestCase):
                     self.tap()
                     self.assertEqual(self.box.profile(slot), previous)
                     thread.assert_called_once()
+                    self.assertEqual(self.applied_scans(), 0)
 
     def test_paused_async_spoolman_result_retains_active_consumption(self):
         stats = SimpleNamespace(
@@ -658,6 +690,7 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.drain()
         self.send.assert_called_once()
         self.assertFalse(self.box.profile(self.box.external_slot)["material"])
+        self.assertEqual(self.applied_scans(), 0)
         self.notify(self.reactor.now, False)
         fresh = TAP_RECORD.replace(b"#112233", b"#221133")
         self.send.return_value = build_485_frame(0x11, 0x02, fresh)

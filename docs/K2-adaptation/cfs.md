@@ -64,6 +64,15 @@ If no notification has been observed, use the diagnostic command while idle.
 A successful scan uses the CFS material mapping, even when filament is unloaded.
 The base K2 has no side-panel reader.
 
+For live scan feedback, the `external_rfid_reader` status object reports
+`applied_scan_id` (an opaque identifier for this reader instance) and
+`applied_scan_sequence` (an integer starting at zero). The sequence increments
+only when a new physical scan successfully applies a profile, including
+asynchronous Spoolman resolution. Cached diagnostic reads, deferred drains,
+duplicate records and unresolved or failed scans do not increment it.
+Clients should establish a baseline on subscription or reconnection and
+react only to increases for the same instance, not replay historical scans.
+
 ## Controller and profile contract
 
 `[box]` requires the shared `serial_485 serial485` transport and compatible
