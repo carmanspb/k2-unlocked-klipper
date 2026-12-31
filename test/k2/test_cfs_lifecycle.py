@@ -39,7 +39,7 @@ class CFSLifecycleTests(unittest.TestCase):
         self.box = box.Box(ConfigWrapper(printer, parser, {}, 'box'))
         printer.objects['box'] = self.box
 
-    def test_tail_ejection_uses_longest_measured_path_and_live_travel(self):
+    def test_tail_ejection_cap_is_independent_of_estimated_travel(self):
         self.box.drivers = {1: mock.Mock()}
         for length in (1500., 1530., 1540.):
             self.box._save_path_length(1, length)
@@ -50,14 +50,15 @@ class CFSLifecycleTests(unittest.TestCase):
         extruder.find_past_position.return_value = 1152.
         self.assertEqual(self.box.tail_budget(), 1848.)
         self.assertEqual(self.box.tail_remaining(), 378)
-        self.assertEqual(self.box.tail_ejection_budget(), 788.)
-        # A retry cannot acquire another allowance after using the first.
+        self.assertEqual(self.box.tail_ejection_budget(), 3000.)
+        # Keep the consumed-extrusion estimate and normal tail watch, but
+        # do not use the estimate as the ejection operation's hard limit.
         extruder.find_past_position.return_value = 1940.
-        self.assertEqual(self.box.tail_ejection_budget(), 0.)
         self.assertEqual(self.box.tail_budget(), 1060.)
+        self.assertEqual(self.box.tail_ejection_budget(), 3000.)
         self.assertEqual(self.box.tail_slot, 0)
 
-    def test_tail_margin_covers_observed_path_without_other_box(self):
+    def test_tail_ejection_covers_observed_path_without_other_box(self):
         self.box.drivers = {1: mock.Mock(), 2: mock.Mock()}
         for length in (1513.8, 1532.2, 1528.5, 1538.):
             self.box._save_path_length(1, length)
@@ -70,7 +71,7 @@ class CFSLifecycleTests(unittest.TestCase):
         extruder.find_past_position.return_value = 509.2
         # The old bound was 1328.8 mm. The owner cleared the switch by
         # advancing up to another 80 mm, without changing the extruder.
-        self.assertAlmostEqual(self.box.tail_ejection_budget(), 1428.8)
+        self.assertEqual(self.box.tail_ejection_budget(), 3000.)
         self.assertAlmostEqual(self.box.tail_budget(), 2490.8)
         # Other boxes cannot expand this tail allowance.
         self.assertEqual(self.box.tail_remaining(), 1023)
@@ -87,11 +88,11 @@ class CFSLifecycleTests(unittest.TestCase):
         self.box.tail_budget()
         extruder.find_past_position.return_value = 500.
         self.box._save_path_length(1, 1530.)
-        self.assertEqual(self.box.tail_ejection_budget(), 2500.)
+        self.assertEqual(self.box.tail_ejection_budget(), 3000.)
         # Persisted/invalid measurements do not qualify a shorter limit.
         self.box.store.set_setting(box.PATH_SETTING, {
             self.box._path_key(1): [1530., -1., 3999., 0.]})
-        self.assertEqual(self.box.tail_ejection_budget(), 2500.)
+        self.assertEqual(self.box.tail_ejection_budget(), 3000.)
 
     def test_tail_ejection_restored_tail_keeps_global_budget(self):
         self.box.drivers = {1: mock.Mock()}
@@ -103,7 +104,7 @@ class CFSLifecycleTests(unittest.TestCase):
         self.box.tail_budget()
         extruder.find_past_position.return_value = 500.
         self.assertIsNone(self.box.tail_remaining())
-        self.assertEqual(self.box.tail_ejection_budget(), 2500.)
+        self.assertEqual(self.box.tail_ejection_budget(), 3000.)
 
     def test_tail_ejection_never_exceeds_hard_ceiling(self):
         self.box.drivers = {1: mock.Mock()}
@@ -114,7 +115,15 @@ class CFSLifecycleTests(unittest.TestCase):
         extruder.find_past_position.return_value = 0.
         self.box.tail_budget()
         extruder.find_past_position.return_value = 500.
-        self.assertEqual(self.box.tail_ejection_budget(), 2500.)
+        self.assertEqual(self.box.tail_ejection_budget(), 3000.)
+
+    def test_tail_ejection_requires_identified_tail(self):
+        self.box.drivers = {1: mock.Mock()}
+        self.assertEqual(self.box.tail_ejection_budget(), 0.)
+        self.box._note_tail(0, ran_out_now=True)
+        self.assertEqual(self.box.tail_ejection_budget(), 3000.)
+        self.box._forget_tail()
+        self.assertEqual(self.box.tail_ejection_budget(), 0.)
 
     def test_idle_presence_poll_removes_spool_even_during_preload(self):
         driver = mock.Mock()

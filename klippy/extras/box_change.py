@@ -32,6 +32,7 @@ FILAMENT_AREA = math.pi * (1.75 / 2.0) ** 2
 PURGE_CHUNK_MM = 100.0
 EXTERNAL_PULL_MM = 125.0
 EXTERNAL_FEED_MM = 30.0
+TAIL_POST_SENSOR_MM = 80.0
 RUNOUT_RETRACT_MM = 3.0
 EXTERNAL_WAIT = 30.0
 SENSOR_POLL = 0.1
@@ -2237,7 +2238,7 @@ class BoxChangeEngine:
                     # The end still has to pass the extruder gears.
                     check_feed()
                     self._purge_moves(
-                        EXTERNAL_FEED_MM + SNAP_RETRACT_MM,
+                        TAIL_POST_SENSOR_MM,
                         feedrate,
                         clog_epoch,
                         fault_generation,

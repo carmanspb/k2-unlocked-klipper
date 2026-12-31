@@ -121,9 +121,6 @@ PATH_SAMPLES = 5
 PATH_MIN_SAMPLES = 3
 PATH_MIN_MM = 300.0
 PATH_SHORT_MM = 300.0
-# A load sample can start at a prefed lane rather than its inlet. The sensor
-# still ends tail ejection early; this margin is separate from retraction.
-TAIL_EJECTION_MARGIN_MM = 400.0
 
 CFS_COMMAND_FATAL_STATUSES = frozenset((
     box_protocol.STATUS_STAGE0_SENSOR_TIMEOUT,
@@ -4821,22 +4818,12 @@ class Box:
         return 0.0
 
     def tail_ejection_budget(self):
-        """Bound waste-bin ejection using a measured, live runout path."""
-        hard_limit = self.tail_budget()
-        tail = self.tail_slot
-        if hard_limit <= 0.0 or tail is None or self.tail_travel is None:
-            return hard_limit
-        samples = [
-            size for size in self._path_samples(self._address_slot(tail)[0])
-            if PATH_MIN_MM <= size <= TAIL_MAX_MM
-        ]
-        if len(samples) < PATH_MIN_SAMPLES:
-            return hard_limit
-        # Use the longest recent valid load rather than the display median.
-        # Cover the unmeasured inlet path and other tail uncertainty.
-        measured_limit = (
-            max(samples) + TAIL_EJECTION_MARGIN_MM - self.tail_travel)
-        return max(0.0, min(hard_limit, measured_limit))
+        """Bound an identified tail's ejection, independent of load estimates.
+
+        Load samples need not cover the whole inlet-to-printhead path.
+        The printhead switch determines when ejection is complete.
+        """
+        return TAIL_MAX_MM if self.tail_slot is not None else 0.0
 
     def tail_remaining(self):
         """Roughly how much tail is still to come, in mm, or None.
