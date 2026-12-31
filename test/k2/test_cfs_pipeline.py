@@ -843,15 +843,16 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertIn("printhead sensor still detects",
                       engine.resume_recovery.reason)
         self.assertEqual(engine.resume_recovery.action,
-                         box_change.TAIL_PULL_ACTION)
+                         box_change.RETRY_ACTION)
         pause.assert_called_once()
         warnings = [call.args[0] for call in
                     engine.gcode.respond_raw.call_args_list
                     if call.args[0].startswith("!! ")]
         self.assertEqual(warnings, [
-            "!! " + engine.resume_recovery.reason
-            + ". Print paused. " + box_change.TAIL_PULL_ACTION])
-        self.assertNotIn("unload again", warnings[0])
+            "!! " + engine.resume_recovery.reason + "."])
+        self.assertIn("unload again to pull it out by hand", warnings[0])
+        self.assertNotIn("Print paused", warnings[0])
+        self.assertNotIn("Resume to try again", warnings[0])
 
         # The live CFS path is now empty, but the sensor still reads true.
         # Retry must prepare a manual pull before starting the new CFS load.
@@ -868,7 +869,7 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertFalse(engine.prompt_status(True)["ready"])
         self.assertEqual(self.controller.stages, [])
 
-    def test_automatic_runout_tail_failure_does_not_promise_pull_prompt(self):
+    def test_automatic_runout_failure_emits_one_original_error(self):
         from extras import box_change
         cmd = self.configure_hotend()
         engine = self.box.change_engine
@@ -886,28 +887,29 @@ class CFSPipelineTests(unittest.TestCase):
               mock.patch.object(engine, "_move_to_wastebin"),
               mock.patch.object(engine, "_feed_runout_tail"),
               mock.patch.object(engine, "_execute_runout", side_effect=(
-                  box_change.TailEjectionIncomplete("sensor still detects"))),
+                  RuntimeError("sensor still detects"))),
               mock.patch.object(self.box, "pause_print", return_value=True)):
             self.assertFalse(engine.runout(cmd))
         self.assertEqual(engine.resume_recovery.action,
-                         box_change.TAIL_CHECK_ACTION)
+                         box_change.RETRY_ACTION)
         self.assertIsNone(engine.filament_prompt_open)
         warnings = [call.args[0] for call in
                     engine.gcode.respond_raw.call_args_list
                     if call.args[0].startswith("!! ")]
         self.assertEqual(warnings, [
-            "!! " + engine.resume_recovery.reason
-            + ". Print paused. " + box_change.TAIL_CHECK_ACTION])
+            "!! " + engine.resume_recovery.reason + "."])
 
-    def test_recovery_warning_keeps_cause_and_action_in_one_message(self):
+    def test_recovery_warning_preserves_multiline_cause_once(self):
         engine = self.box.change_engine
         engine.gcode.respond_raw.reset_mock()
         engine.block_resume("CFS communication failed\nCheck the cable",
                             target=0, automatic=True)
         engine._warn(engine.recovery_notice())
         engine.gcode.respond_raw.assert_called_once_with(
-            "!! CFS communication failed Check the cable. "
-            "Print paused. Resume to try again.")
+            "!! CFS communication failed Check the cable.")
+        self.assertEqual(engine.recovery_instruction(),
+                         "CFS communication failed\nCheck the cable. "
+                         "Resume to try again.")
 
     def _run_empty_tail_change(self, target, *, failure=None, automatic=False):
         from extras import box_change
