@@ -2908,6 +2908,14 @@ class BoxChangeEngine:
             tool = self._metadata_tool(slot, source=source)
             if values and tool is not None and 0 <= tool < len(values):
                 return int(values[tool])
+        # Once a runout inlet has been refilled, its profile is for the
+        # incoming spool, not the old filament still in the nozzle.
+        if (source and self.box._consumed_runout_source(slot) is not None
+                and self.box._runout_refill is not None):
+            hotend = self.box.hotend_filament()
+            if (hotend is not None and hotend["slot"] == slot
+                    and hotend["temperature"] is not None):
+                return hotend["temperature"]
         profile_temp = self.box.slot_target_temp(slot)
         return int(
             profile_temp if profile_temp is not None else self.default_temp

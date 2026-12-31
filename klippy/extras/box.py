@@ -45,7 +45,7 @@ EXTERNAL_PROFILE_KEY = "external"
 # docs/box-status-api.md in the firmware repo). API_VERSION changes only on a
 # break clients must handle; API_REVISION on every additive schema change.
 API_VERSION = 1
-API_REVISION = 6
+API_REVISION = 7
 # A BOX_PRINT_MAP map is dropped if no print file loads within this time.
 NEXT_PRINT_MAP_TIMEOUT = 600.0
 SAFE_WIDGET_COMMANDS = frozenset((
@@ -1385,6 +1385,7 @@ class Box:
 
     def _reset_runout_defer(self, *args):
         self._runout_print_source = None
+        self._runout_refill = None
         self.cancel_runout_defer()
         self.runout_feature = None
 
@@ -1479,10 +1480,13 @@ class Box:
                 return dict(self.last_status, data_ready=False,
                             external_primed=None,
                             **self._unavailable_status(),
-                            slots=[dict(slot, rfid_reading=False)
+                            slots=[dict(slot, rfid_reading=False,
+                                        runout_profile_revision=None,
+                                        runout_profile_topology=None)
                                    for slot in self.last_status["slots"]],
                             print_locked_slots=None,
                             paused_profile_editable_slots=[],
+                            runout_profile_editable_slots=[],
                             recovery=self.change_engine.recovery_status())
             return self._empty_status()
         self._clear_contained("status")
@@ -1544,6 +1548,7 @@ class Box:
             },
             "print_locked_slots": None,
             "paused_profile_editable_slots": [],
+            "runout_profile_editable_slots": [],
             "data_ready": False,
             "temp_c": None,
             "humidity_pct": None,
@@ -1580,6 +1585,12 @@ class Box:
     def _status(self, eventtime):
         snap = self.snapshot
         physical = self._slot_statuses(snap)
+        refill_editable = self._runout_profile_editable_slots()
+        for record in physical:
+            if record["index"] in refill_editable:
+                profile = self.api._profile(record["index"], refill=True)
+                record["runout_profile_revision"] = profile["revision"]
+                record["runout_profile_topology"] = profile["topology"]
         slots = physical + [self._external_status(snap)]
         return {
             **self._startup_status(),
@@ -1598,6 +1609,7 @@ class Box:
             "print_locked_slots": self._print_locked_slots(),
             "paused_profile_editable_slots": (
                 self._paused_profile_editable_slots()),
+            "runout_profile_editable_slots": refill_editable,
             "data_ready": snap.data_ready,
             # Legacy, see docs/K2-adaptation/cfs.md: per-box data is in boxes.
             "temp_c": snap.temp_c,
@@ -2839,6 +2851,56 @@ class Box:
             return "This slot is assigned to the current print"
         return None
 
+    def _consumed_runout_source(self, slot):
+        saved = self._runout_print_source
+        if (not self.runout_active or self.runout_origin != slot
+                or saved is None):
+            return None
+        epoch, owner, material, color = saved
+        if (epoch != self.change_engine._print_epoch()
+                or owner.slot != slot
+                or self.runout_key != (owner.address, owner.epoch)):
+            return None
+        return saved
+
+    def _runout_profile_editable_slots(self):
+        # Only the newly inserted inlet is editable; the consumed tail
+        # retains its verified print identity and its current operation.
+        engine = self.change_engine
+        stats = self.printer.lookup_object("print_stats", None)
+        slot = self.runout_origin
+        if (stats is None or stats.state != "printing"
+                or self.printer.is_shutdown()
+                or self.pause_resume.cancel_request_pending
+                or not self.snapshot.data_ready or self.snapshot.conflict
+                or self.startup_blocker() or self.api.active is not None
+                or not self.is_physical_slot(slot)):
+            return []
+        source = self._consumed_runout_source(slot)
+        hotend = self.hotend_filament()
+        pending = engine.pending
+        operation = engine.running_operation()
+        if (source is None or self._runout_refill != source
+                or hotend is None or hotend["slot"] != slot
+                or hotend["temperature"] is None
+                or self._print_locked_slots() is None
+                or not self._box_online(self._address_slot(slot)[0])
+                or not self.snapshot.slot_mask & (1 << slot)
+                or not self._presence_mask() & (1 << slot)
+                or (pending is not None and
+                    (not pending.print_context or pending.target == slot
+                     or pending.source != slot))
+                or (operation is not None and
+                    (operation.target == slot or operation.source != slot))
+                or (engine.resume_recovery is not None
+                    and engine.resume_recovery.target == slot)
+                or slot in self.rfid_identified
+                or self.rfid_percent.get(slot) is not None
+                or slot in self.rfid_pending or slot in self.rfid_busy
+                or slot in self.rfid_forced):
+            return []
+        return [slot]
+
     def _paused_profile_editable_slots(self):
         # Profile metadata can be restored during a settled pause without
         # altering print assignments or authorizing a filament operation.
@@ -3315,6 +3377,9 @@ class Box:
         # insertion owns no profile until a tag or a manual edit supplies it.
         self.unknown_rfid.pop(self._runtime_slot_key(slot), None)
         self.clear_profile(slot)
+        consumed = self._consumed_runout_source(slot)
+        if consumed is not None:
+            self._runout_refill = consumed
         if self.rfid_insert_reading_enabled:
             self.rfid_pending.add(slot)
             self._snapshot_rfid_cache(slot)
@@ -4636,6 +4701,7 @@ class Box:
         return self.pause_resume.request_fault_pause(script, after_pause)
 
     def _clear_runout_state(self):
+        self._runout_refill = None
         self.runout_active = False
         self.runout_origin = None
         self.runout_key = None

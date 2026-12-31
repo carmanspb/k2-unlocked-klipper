@@ -11,7 +11,7 @@ import math
 import uuid
 
 API_VERSION = 1
-API_REVISION = 0
+API_REVISION = 1
 RESULT_LIMIT = 32
 PROFILE_FIELDS = {"material": 64, "color": 9, "brand": 128, "name": 128}
 READ_ONLY_FIELDS = (
@@ -163,10 +163,16 @@ class CFSAPI:
             self._schema(request, ())
         return self.get_status(self.reactor.monotonic())
 
-    def _profile(self, slot):
+    def _profile(self, slot, refill=False):
         values = self.box.profile(slot)
+        # Re-insertion can clear the profile to identical values. Include
+        # the existing insertion/removal generation in refill revisions.
+        revision_values = values if not refill else [
+            values, self.box.spoolman_tokens.get(
+                self.box._runtime_slot_key(slot), 0)]
         revision = hashlib.sha256(
-            json.dumps(values, sort_keys=True, separators=(",", ":")).encode()
+            json.dumps(revision_values, sort_keys=True,
+                       separators=(",", ":")).encode()
         ).hexdigest()
         values = dict(values)
         values.pop("target_temp", None)
@@ -182,11 +188,17 @@ class CFSAPI:
         }
 
     def profile(self, request):
-        self._schema(request, ("slot", "changes", "if_revision", "topology"))
+        self._schema(request, ("slot", "changes", "if_revision", "topology",
+                               "refill"))
         slot = self._slot(request.get("slot"))
+        refill = request.get("refill", False)
+        if type(refill) is not bool:
+            raise APIError("invalid_request", "refill must be a boolean")
+        if refill:
+            self._require_refill_profile(slot)
         if "changes" not in request:
-            return self._profile(slot)
-        if (
+            return self._profile(slot, refill)
+        if not refill and (
             self.active is not None
             or self.gcode.get_mutex().test()
             or self.box.operation_depth
@@ -238,6 +250,13 @@ class CFSAPI:
                 if value is None:
                     raise APIError("invalid_profile", "Use an RGB hex color")
             normalized[key] = value.upper() if key == "material" else value
+        if refill:
+            # This path does no motion or controller I/O. The reactor's
+            # synchronous profile CAS/save can run while the print owns
+            # the G-code mutex, without waiting behind a tail flush.
+            self._require_refill_profile(slot)
+            self._check_topology(request.get("topology"))
+            return self._save_profile(slot, normalized, request, refill=True)
         with self.gcode.get_mutex():
             stats = self.printer.lookup_object("print_stats", None)
             if (slot == self.box.external_slot
@@ -246,21 +265,29 @@ class CFSAPI:
                 if (blocker and slot not in
                         self.box._paused_profile_editable_slots()):
                     raise APIError("print_slot_locked", blocker)
-            if request.get("if_revision") != self._profile(slot)["revision"]:
-                raise APIError("profile_conflict", "Stored profile changed")
-            values = self.box.profile(slot)
-            # Legacy clients changing material must not inherit a previous
-            # spool's service temperature.
-            if normalized.get("material", values["material"]) != (
-                values["material"]
-            ):
-                values["target_temp"] = None
-            values.update(normalized)
-            try:
-                self.box.save_manual_profile(slot, values)
-            except OSError as exc:
-                raise APIError("persistence_failed", str(exc)) from exc
-            return self._profile(slot)
+            return self._save_profile(slot, normalized, request)
+
+    def _require_refill_profile(self, slot):
+        if slot not in self.box._runout_profile_editable_slots():
+            raise APIError("print_slot_locked",
+                           "This refilled slot is no longer available to edit")
+
+    def _save_profile(self, slot, normalized, request, refill=False):
+        if request.get("if_revision") != self._profile(slot, refill)["revision"]:
+            raise APIError("profile_conflict", "Stored profile changed")
+        values = self.box.profile(slot)
+        # Legacy clients changing material must not inherit a previous
+        # spool's service temperature.
+        if normalized.get("material", values["material"]) != (
+            values["material"]
+        ):
+            values["target_temp"] = None
+        values.update(normalized)
+        try:
+            self.box.save_manual_profile(slot, values)
+        except OSError as exc:
+            raise APIError("persistence_failed", str(exc)) from exc
+        return self._profile(slot, refill)
 
     def _record(self, request_id):
         if type(request_id) is not str or len(request_id) > 64:
