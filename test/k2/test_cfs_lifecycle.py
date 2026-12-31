@@ -50,11 +50,11 @@ class CFSLifecycleTests(unittest.TestCase):
         extruder.find_past_position.return_value = 1152.
         self.assertEqual(self.box.tail_budget(), 1848.)
         self.assertEqual(self.box.tail_remaining(), 378)
-        self.assertEqual(self.box.tail_ejection_budget(), 888.)
+        self.assertEqual(self.box.tail_ejection_budget(), 788.)
         # A retry cannot acquire another allowance after using the first.
-        extruder.find_past_position.return_value = 2040.
+        extruder.find_past_position.return_value = 1940.
         self.assertEqual(self.box.tail_ejection_budget(), 0.)
-        self.assertEqual(self.box.tail_budget(), 960.)
+        self.assertEqual(self.box.tail_budget(), 1060.)
         self.assertEqual(self.box.tail_slot, 0)
 
     def test_tail_margin_covers_observed_path_without_other_box(self):
@@ -70,7 +70,7 @@ class CFSLifecycleTests(unittest.TestCase):
         extruder.find_past_position.return_value = 509.2
         # The old bound was 1328.8 mm. The owner cleared the switch by
         # advancing up to another 80 mm, without changing the extruder.
-        self.assertAlmostEqual(self.box.tail_ejection_budget(), 1528.8)
+        self.assertAlmostEqual(self.box.tail_ejection_budget(), 1428.8)
         self.assertAlmostEqual(self.box.tail_budget(), 2490.8)
         # Other boxes cannot expand this tail allowance.
         self.assertEqual(self.box.tail_remaining(), 1023)

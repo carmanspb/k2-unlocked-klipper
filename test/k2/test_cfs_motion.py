@@ -46,7 +46,7 @@ class NozzleCleanCommandTests(unittest.TestCase):
         for physical_tail in (200., 1408.8):
             with self.subTest(physical_tail=physical_tail):
                 engine = mock.Mock()
-                engine.box.tail_ejection_budget.return_value = 1528.8
+                engine.box.tail_ejection_budget.return_value = 1428.8
                 engine.box.printhead_sensor_off = mock.MagicMock()
                 engine.box.part_fan_override = mock.MagicMock()
                 self._mock_tail_feed(engine)
@@ -65,8 +65,11 @@ class NozzleCleanCommandTests(unittest.TestCase):
                                           side_effect=extrude):
                     box_change.BoxChangeEngine._eject_tail(
                         engine, None, None, 1, 0)
-                chunks = int((physical_tail + 99.999) // 100.)
-                self.assertEqual(moves[:-1], [100.] * chunks)
+                if physical_tail == 200.:
+                    self.assertEqual(moves[:-1], [100., 100.])
+                else:
+                    self.assertEqual(moves[:-2], [100.] * 14)
+                    self.assertAlmostEqual(moves[-2], 28.8)
                 self.assertAlmostEqual(moves[-1], 31.2)
                 engine.box.drop_tail.assert_not_called()
                 engine.box.finish_tail.assert_called_once_with(1)

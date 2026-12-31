@@ -123,7 +123,7 @@ PATH_MIN_MM = 300.0
 PATH_SHORT_MM = 300.0
 # A load sample can start at a prefed lane rather than its inlet. The sensor
 # still ends tail ejection early; this margin is separate from retraction.
-TAIL_EJECTION_MARGIN_MM = 500.0
+TAIL_EJECTION_MARGIN_MM = 400.0
 
 CFS_COMMAND_FATAL_STATUSES = frozenset((
     box_protocol.STATUS_STAGE0_SENSOR_TIMEOUT,
