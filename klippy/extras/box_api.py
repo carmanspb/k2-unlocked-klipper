@@ -273,7 +273,8 @@ class CFSAPI:
                            "This refilled slot is no longer available to edit")
 
     def _save_profile(self, slot, normalized, request, refill=False):
-        if request.get("if_revision") != self._profile(slot, refill)["revision"]:
+        if (request.get("if_revision")
+                != self._profile(slot, refill)["revision"]):
             raise APIError("profile_conflict", "Stored profile changed")
         values = self.box.profile(slot)
         # Legacy clients changing material must not inherit a previous
