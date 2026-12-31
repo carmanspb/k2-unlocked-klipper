@@ -179,8 +179,8 @@ class PauseServiceClearanceTest(unittest.TestCase):
                 self.assertAlmostEqual(self.head.commanded_pos[2], self.park_z)
                 self.assertEqual(self.watch._paused_service(0.), 'motion')
                 self.watch.failed_prompt_active = True
-                self.assertEqual(self.watch._paused_service(0.), 'xy')
-                self.jog('Y', model[1] - 100., 'xy')
+                self.assertEqual(self.watch._paused_service(0.), 'motion')
+                self.jog('Y', model[1] - 100.)
 
     @unittest.skipUnless(os.environ.get("K2_CONFIG_CHECKOUT"),
                          "set K2_CONFIG_CHECKOUT for shipped macro integration")

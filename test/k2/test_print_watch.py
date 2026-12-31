@@ -445,6 +445,97 @@ class PrintWatchTests(unittest.TestCase):
                 self.assertEqual(service_ready(0), "unavailable")
                 head.check_busy.return_value = (11., 12., True)
 
+    def test_failed_change_retry_allows_settled_manual_service(self):
+        from extras import box_protocol
+        from extras.box_change import ChangeRequest, ResumeRecovery
+        objects = self.printer.objects
+        pause = objects["pause_resume"] = PauseResume(config_for(
+            self.printer, "pause_resume", {}))
+        objects["print_stats"].state = "paused"
+        box = objects["box"] = mock.Mock(
+            drivers_ready=True, drivers={1: object()}, operation_depth=0,
+            external_slot=4)
+        box.api.active = None
+        box._box_online.return_value = True
+        box.box_replies = {1: SimpleNamespace(
+            box_state=box_protocol.BOX_STATE_IDLE,
+            status=box_protocol.STATUS_OK)}
+        engine = box.change_engine
+        engine.pending = ChangeRequest(
+            target=2, source=0, flush=True, print_context=True,
+            last_step="unload", last_error="Tail not clear")
+        engine.resume_recovery = ResumeRecovery(
+            2, "Tail not clear", True, "Retry")
+        engine.operation.state = "failed"
+        engine.running_operation.return_value = None
+        engine.manual_attendance = engine.filament_prompt_open = None
+        objects["gcode_move"] = mock.Mock(
+            saved_states={"PAUSE_STATE": {"last_position": [1, 2, 20]}})
+        head = objects["toolhead"]
+        position = [1., 2., 20., 0.]
+        head.get_status.return_value = {
+            "homed_axes": "xyz", "position": position}
+        head.check_busy.return_value = (11., 12., True)
+        pause.cmd_PAUSE(mock.Mock())
+        position[2] = 30.
+        ready = self.inspection._paused_service
+        self.assertEqual(ready(0), "motion")
+        # Failed recovery allows only manually requested bounded hotend
+        # motion, not a fresh CFS transaction or a cold extrusion.
+        extruder = objects["extruder"] = mock.Mock()
+        heater = extruder.get_heater.return_value
+        cmd = GCodeCommand(self.printer.gcode, "PRINT_WATCH_SERVICE_EXTRUDE",
+                           "", {"LENGTH": "10", "SPEED": "2"}, False)
+        heater.can_extrude = False
+        box.path_conflict = None
+        with self.assertRaisesRegex(CommandError, "Heat the nozzle"):
+            self.inspection.cmd_PRINT_WATCH_SERVICE_EXTRUDE(cmd)
+        heater.can_extrude = True
+        box.path_conflict = object()
+        with self.assertRaisesRegex(CommandError, "path is not verified"):
+            self.inspection.cmd_PRINT_WATCH_SERVICE_EXTRUDE(cmd)
+        box.path_conflict = None
+        self.inspection.cmd_PRINT_WATCH_SERVICE_EXTRUDE(cmd)
+        head.manual_move.assert_called_once_with([None, None, None, 10.], 2.)
+        self.assertTrue(engine.pause_service_needs_clean)
+        for state in (box_protocol.BOX_STATE_PRINT,
+                      box_protocol.BOX_STATE_ERROR):
+            box.box_replies[1].box_state = state
+            self.assertEqual(ready(0), "xy")
+        for state in (box_protocol.BOX_STATE_PRELOAD,
+                      box_protocol.BOX_STATE_RELOAD,
+                      box_protocol.BOX_STATE_TEST, None):
+            box.box_replies[1].box_state = state
+            self.assertEqual(ready(0), "unavailable")
+        box.box_replies[1].box_state = box_protocol.BOX_STATE_IDLE
+        box._box_online.return_value = False
+        self.assertEqual(ready(0), "unavailable")
+        box._box_online.return_value = True
+        box.api.active = object()
+        self.assertEqual(ready(0), "unavailable")
+        box.api.active = None
+        box.operation_depth = 1
+        self.assertEqual(ready(0), "unavailable")
+        box.operation_depth = 0
+        engine.running_operation.return_value = engine.operation
+        self.assertEqual(ready(0), "unavailable")
+        engine.running_operation.return_value = None
+        engine.operation.state = "running"
+        self.assertEqual(ready(0), "unavailable")
+        engine.operation.state = "failed"
+        head.check_busy.return_value = (13., 12., False)
+        self.assertEqual(ready(0), "unavailable")
+        head.check_busy.return_value = (11., 12., True)
+        position[2] = 29.98
+        self.assertEqual(ready(0), "unavailable")
+        position[2] = 30.
+        pause.cancel_request_pending = True
+        self.assertEqual(ready(0), "unavailable")
+        pause.cancel_request_pending = False
+        self.assertEqual(ready(0), "motion")
+        engine.pending.target = 3
+        self.assertEqual(ready(0), "unavailable")
+
     def test_start_attendance_requires_clearance_and_no_active_file(self):
         objects = self.printer.objects
         objects["print_stats"].state = "standby"

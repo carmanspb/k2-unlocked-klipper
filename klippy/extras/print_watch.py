@@ -5,6 +5,7 @@ import logging
 import math
 import re
 
+from . import box_protocol
 from .print_watch_motion import PrintWatchMotion
 from .pause_resume import MIN_SERVICE_CLEARANCE
 
@@ -230,6 +231,27 @@ class PrintWatch:
         return (align is not None and align.verified_service_clearance(
             MIN_SERVICE_CLEARANCE))
 
+    def _settled_failed_change(self, box, engine):
+        # A retained retry is not an active operation. Permit inspection
+        # only once the failed print-context command has actually ended,
+        # with no API owner or unit still in an automatic motion state.
+        request, recovery, operation = (
+            engine.pending, engine.resume_recovery, engine.operation)
+        if (request is None or recovery is None or operation is None
+                or not request.print_context
+                or request.target != recovery.target
+                or operation.state != "failed"
+                or box.api.active is not None):
+            return False
+        for address in box.drivers:
+            reply = box.box_replies.get(address)
+            if (not box._box_online(address) or reply is None
+                    or reply.box_state not in (box_protocol.BOX_STATE_IDLE,
+                                               box_protocol.BOX_STATE_PRINT,
+                                               box_protocol.BOX_STATE_ERROR)):
+                return False
+        return True
+
     def _paused_service(self, eventtime):
         # Keep the public capability for all *settled* service attendance.
         # This does not manufacture a paused print or release a G-code lock.
@@ -281,7 +303,10 @@ class PrintWatch:
         # A real pause must retain verified clearance relative to the print.
         if head["homed_axes"] != "xyz":
             return "unavailable"
-        if not manual and (engine.resume_recovery or engine.pending):
+        failed_change = (not manual and
+                         self._settled_failed_change(box, engine))
+        if (not manual and not failed_change
+                and (engine.resume_recovery or engine.pending)):
             recovery = engine.resume_recovery
             if not (recovery and recovery.automatic
                     and isinstance(prompt, dict) and not prompt.get("start")
@@ -304,7 +329,15 @@ class PrintWatch:
         if not pause.has_service_clearance(
                 head, MIN_SERVICE_CLEARANCE - POSITION_EPSILON):
             return "unavailable"
-        return "xy" if self.failed_prompt_active else "motion"
+        # A failed retry can leave a unit tracking filament. XY inspection
+        # is safe at clearance, but do not drive filament against a unit
+        # that has not returned to idle.
+        if failed_change and any(
+                (box.box_replies[address].box_state != box_protocol.BOX_STATE_IDLE
+                 or box.box_replies[address].status != box_protocol.STATUS_OK)
+                for address in box.drivers):
+            return "xy"
+        return "motion"
 
     def _service_context(self):
         box = self.printer.lookup_object("box", None)
@@ -314,7 +347,8 @@ class PrintWatch:
         return (engine, getattr(engine, "filament_prompt_open", None),
                 getattr(engine, "manual_attendance", None), saved,
                 getattr(engine, "pending", None),
-                getattr(engine, "operation", None))
+                getattr(engine, "operation", None),
+                getattr(engine, "resume_recovery", None))
 
     def dispatch_manual_service(self, script, client):
         """Guard service RPCs and hand them to a waiting filament owner.
