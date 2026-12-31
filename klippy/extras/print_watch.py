@@ -6,9 +6,9 @@ import math
 import re
 
 from .print_watch_motion import PrintWatchMotion
+from .pause_resume import MIN_SERVICE_CLEARANCE
 
 NO_EXTRUSION_PARK_LIFT = 50.
-MIN_SERVICE_CLEARANCE = 10.
 POSITION_EPSILON = .01
 
 
@@ -235,7 +235,7 @@ class PrintWatch:
         # This does not manufacture a paused print or release a G-code lock.
         pause = self.printer.lookup_object("pause_resume", None)
         if (not pause or pause.cancel_request_pending or self.blocked
-                or self.failed_prompt_active or self.no_extrusion_parking):
+                or self.no_extrusion_parking):
             return "unavailable"
         state = self.printer.lookup_object("print_stats").state
         paused = pause.is_paused and state == "paused"
@@ -304,7 +304,7 @@ class PrintWatch:
         if not pause.has_service_clearance(
                 head, MIN_SERVICE_CLEARANCE - POSITION_EPSILON):
             return "unavailable"
-        return "motion"
+        return "xy" if self.failed_prompt_active else "motion"
 
     def _service_context(self):
         box = self.printer.lookup_object("box", None)
@@ -327,11 +327,12 @@ class PrintWatch:
         attendance = getattr(engine, "manual_attendance", None)
         number = r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?"
         temperature = re.fullmatch(r"M104 S" + number, script)
-        motion = (
-            re.fullmatch(r"PRINT_WATCH_SERVICE_MOVE AXIS=[XY] POSITION="
-                         + number + r" SPEED=" + number, script)
-            or re.fullmatch(r"PRINT_WATCH_SERVICE_EXTRUDE LENGTH="
-                            + number + r" SPEED=" + number, script))
+        xy_move = re.fullmatch(
+            r"PRINT_WATCH_SERVICE_MOVE AXIS=[XY] POSITION="
+            + number + r" SPEED=" + number, script)
+        motion = (xy_move or re.fullmatch(
+            r"PRINT_WATCH_SERVICE_EXTRUDE LENGTH="
+            + number + r" SPEED=" + number, script))
         if not motion and "PRINT_WATCH_SERVICE_" in script.upper():
             raise self.printer.command_error("Invalid filament service command")
         if not isinstance(attendance, dict):
@@ -341,9 +342,10 @@ class PrintWatch:
                                      and prompt.get("kind") == "insert")
             if not (motion or preflight_temperature):
                 return False
+            allowed = ("xy", "motion") if xy_move else ("motion",)
             if (client.is_closed()
                     or self._paused_service(self.reactor.monotonic())
-                    != "motion"):
+                    not in allowed):
                 raise self.printer.command_error(
                     "Filament service is unavailable")
             context = self._service_context()
@@ -353,7 +355,7 @@ class PrintWatch:
                 if (client.is_closed() or any(a is not b for a, b in zip(
                         context, self._service_context()))
                         or self._paused_service(self.reactor.monotonic())
-                        != "motion"):
+                        not in allowed):
                     raise self.printer.command_error(
                         "Filament service is unavailable")
                 self.gcode.run_script_from_command(script)

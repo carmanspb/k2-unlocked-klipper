@@ -675,6 +675,21 @@ class PrintWatchTests(unittest.TestCase):
         self.assertTrue(self.inspection.dispatch_manual_service(script, client))
         objects["gcode"].run_script_from_command.assert_called_once_with(script)
 
+    def test_xy_only_service_does_not_admit_extrusion(self):
+        objects = self.printer.objects
+        engine = mock.Mock(manual_attendance=None,
+                           filament_prompt_open=None)
+        objects["box"] = mock.Mock(change_engine=engine)
+        client = mock.Mock()
+        client.is_closed.return_value = False
+        self.inspection._paused_service = lambda _: "xy"
+        script = "PRINT_WATCH_SERVICE_MOVE AXIS=Y POSITION=2 SPEED=10"
+        self.assertTrue(self.inspection.dispatch_manual_service(script, client))
+        with self.assertRaisesRegex(RuntimeError, "unavailable"):
+            self.inspection.dispatch_manual_service(
+                "PRINT_WATCH_SERVICE_EXTRUDE LENGTH=2 SPEED=1", client)
+        objects["gcode"].run_script_from_command.assert_called_once_with(script)
+
     def test_manual_request_rejects_unsafe_stale_or_disconnected(self):
         from extras.box_change import BoxChangeEngine
         objects = self.printer.objects
