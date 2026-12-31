@@ -7,7 +7,6 @@
 """Read the side-panel RFID reader's cached tag when the MCU signals a scan."""
 
 import logging
-import uuid
 
 from . import box_protocol
 from .serial_485 import build_485_body
@@ -59,8 +58,6 @@ class ExternalRfidReader:
         self.pending = None
         self.last_record = None
         self.resolving = None
-        self.applied_scan_id = uuid.uuid4().hex
-        self.applied_scan_sequence = 0
         notify_pin = config.get("notify_pin", READER_NOTIFY_PIN)
         if not config.getboolean("enabled", True):
             return
@@ -97,8 +94,6 @@ class ExternalRfidReader:
             "notification_asserted": self.notify_asserted,
             "deferred_cache_drain": self.needs_drain,
             "scan_pending": self.pending is not None,
-            "applied_scan_id": self.applied_scan_id,
-            "applied_scan_sequence": self.applied_scan_sequence,
         }
 
     def _context(self):
@@ -235,12 +230,11 @@ class ExternalRfidReader:
             # may be retried by a subsequent presentation.
             if outcome != "failed":
                 self.last_record = raw
-            # Only fresh physical scans with a successful, current profile
-            # resolution are eligible for owner feedback. Explicit cache
-            # reads and the ordinary notification state are not scan events.
+            # A successful current physical scan is distinct from a cached
+            # diagnostic read, and may complete asynchronously.
             if (fresh_scan and outcome == "applied"
                     and generation == self.generation):
-                self.applied_scan_sequence += 1
+                self.printer.send_event("external_rfid_reader:applied")
 
         try:
             self.printer.send_event(

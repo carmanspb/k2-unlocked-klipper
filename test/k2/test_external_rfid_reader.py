@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import test_cfs_lifecycle as lifecycle
-from extras import external_rfid_reader
+from extras import beeper, external_rfid_reader
 from extras.serial_485 import build_485_body, build_485_frame
 
 
@@ -23,6 +23,9 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.config.get.side_effect = lambda name, default: default
         self.config.getboolean.side_effect = lambda name, default: default
         self.reader = external_rfid_reader.load_config(self.config)
+        self.applied = mock.Mock()
+        self.printer.register_event_handler("external_rfid_reader:applied",
+                                            self.applied)
         args = self.printer.objects["buttons"].register_buttons.call_args.args
         self.assertEqual(args[0], ["!PA5"])
         self.notify = args[1]
@@ -56,15 +59,20 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.drain()
 
     def applied_scans(self):
-        return self.reader.get_status(self.reactor.now)["applied_scan_sequence"]
+        return self.applied.call_count
 
-    def test_applied_scan_status_is_ephemeral_and_monotonic(self):
-        status = self.reader.get_status(self.reactor.now)
-        self.assertEqual(status["applied_scan_sequence"], 0)
-        other = external_rfid_reader.load_config(self.config)
-        self.assertNotEqual(other.get_status(0.)["applied_scan_id"],
-                            status["applied_scan_id"])
-        self.assertEqual(other.get_status(0.)["applied_scan_sequence"], 0)
+    def test_successful_scan_schedules_native_bell_not_cached_read(self):
+        bell = beeper.load_config(self.config)
+        self.reader.cmd_RFID_READER_READ(mock.Mock())
+        self.assertFalse(bell.pending)
+        self.send.return_value = build_485_frame(
+            0x11, 0x02, TAP_RECORD.replace(b'#112233', b'#445566'))
+        self.tap()
+        self.assertTrue(bell.pending)
+        with mock.patch.object(beeper, "_open_beeper", return_value=None):
+            bell._pulse(self.reactor.now)
+        self.tap()
+        self.assertFalse(bell.pending)
 
     def test_tap_updates_external_spool_without_cfs(self):
         self.notify(0.0, 0)
