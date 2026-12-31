@@ -1165,8 +1165,40 @@ class CFSAPINativeFeedTests(unittest.TestCase):
         self.assertEqual(self.box.hotend_filament(), original)
         self.assertEqual(self.box.runout_recovery()['target_slot'], 1)
         self.printer.gcode.run_script_from_command.assert_not_called()
-        self.box._clear_runout_state()
+        # Ejection really clears the runout marker before native load heat.
+        # Exercise the real tail routine with only physical I/O substituted.
+        from contextlib import contextmanager
+
+        @contextmanager
+        def empty_tail(*args):
+            yield lambda: None
+            self.box._clear_runout_state()
+
+        pending = engine.pending
+        with (mock.patch.object(self.box, 'release_tail'),
+              mock.patch.object(self.box, 'filament_detected',
+                                return_value=False),
+              mock.patch.object(self.box, 'tail_ejection_feed', empty_tail),
+              mock.patch.object(engine, '_start_heat_home_and_wait'),
+              mock.patch.object(engine, '_move_to_wastebin'),
+              mock.patch.object(engine, '_purge_moves')):
+            engine._eject_tail(command, pending, 0, self.box.fault_generation)
         self.assertEqual(self.box._runout_profile_editable_slots(), [])
+        self.assertEqual(pending.consumed_source_temperature,
+                         (0, original['temperature']))
+        self.assertEqual(engine._purge_temperature(0, 2, pending),
+                         original['temperature'])
+        # Native load, reheat, and direct purge fallback use that same snapshot.
+        with (mock.patch.object(engine, '_move_to_wastebin'),
+              mock.patch.object(engine, '_start_heat') as heat):
+            prepared = engine._prepare_hotend(
+                0, 2, self.box.fault_generation, pending)
+            self.assertEqual(prepared, original['temperature'])
+            self.assertEqual(engine._reheat_after_load(
+                0, 2, prepared, pending), prepared)
+            heat.assert_called_once_with(original['temperature'])
+        # Later jobs see the saved spool profile, not stale outgoing heat.
+        self.assertEqual(engine._purge_temperature(0, 2), 245)
 
     def test_api_cancellation_runs_native_feed_exit_cleanup(self):
         api = self.box.api

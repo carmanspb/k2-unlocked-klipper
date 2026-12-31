@@ -110,6 +110,7 @@ class ChangeRequest:
     chute_flush_volume: object = None
     purge_in_prime_tower: bool = False
     manual_load: bool = False
+    consumed_source_temperature: object = None
 
 
 class Operation:
@@ -1308,7 +1309,7 @@ class BoxChangeEngine:
         if "heat" in steps:
             load_heat = (
                 load_temperature > self._purge_temperature(
-                    source, None
+                    source, None, request
                 ) + TEMP_TOLERANCE
             )
         else:
@@ -1945,7 +1946,7 @@ class BoxChangeEngine:
                     purge_temperature = prepared_temperature
                     if purge_temperature is None:
                         purge_temperature = self._purge_temperature(
-                            source, target)
+                            source, target, request)
                 prepared = False
                 if purging or not request.print_context:
                     prepared = self._prepare_filament(
@@ -2059,7 +2060,7 @@ class BoxChangeEngine:
             rounded = int(round(target))
             if rounded >= self._min_extrude_temp() + TEMP_TOLERANCE + 1.0:
                 return rounded
-        return self._purge_temperature(request.source, request.target)
+        return self._purge_temperature(request.source, request.target, request)
 
     def _min_extrude_temp(self):
         heater = self.printer.lookup_object("extruder").get_heater()
@@ -2126,7 +2127,7 @@ class BoxChangeEngine:
         ):
             self._start_heat_home_and_wait(
                 gcmd,
-                self._purge_temperature(source, None),
+                self._purge_temperature(source, None, request),
                 fault_generation,
                 request,
                 park_at_chute=True,
@@ -2179,6 +2180,12 @@ class BoxChangeEngine:
                     temperature=None):
         """Purge a tail out through the nozzle until the sensor clears."""
         self._check_abort(fault_generation)
+        # Keep the outgoing heat with the request even after ejection clears
+        # runout state and the source inlet may describe a replacement spool.
+        if (request is not None
+                and request.consumed_source_temperature is None):
+            request.consumed_source_temperature = (
+                source, self._purge_temperature(source, None))
         self.box.release_tail(source)
         self._remember_hotend_filament(source)
         with self.box.printhead_sensor_off():
@@ -2187,7 +2194,7 @@ class BoxChangeEngine:
             self._start_heat_home_and_wait(
                 gcmd,
                 (temperature if temperature is not None else
-                 self._purge_temperature(source, None)),
+                 self._purge_temperature(source, None, request)),
                 fault_generation,
                 request,
             )
@@ -2278,7 +2285,7 @@ class BoxChangeEngine:
         # is an extruder move too.
         self._start_heat_home_and_wait(
             gcmd,
-            self._purge_temperature(source, None),
+            self._purge_temperature(source, None, request),
             fault_generation,
             request,
         )
@@ -2363,7 +2370,8 @@ class BoxChangeEngine:
 
     def _load_external(self, gcmd, source, fault_generation, request,
                        resume_attendance=False):
-        temperature = self._purge_temperature(source, self.box.external_slot)
+        temperature = self._purge_temperature(
+            source, self.box.external_slot, request)
         # The user has confirmed insertion. Return to the chute while the
         # nozzle heats, then verify the sensor again before automatic feed.
         early_park = bool(resume_attendance) or (
@@ -2427,7 +2435,7 @@ class BoxChangeEngine:
     def _flush_temperature(self, source, target, request=None):
         if not self._will_purge(request, source, target):
             return self._effective_temp(target)
-        return self._purge_temperature(source, target)
+        return self._purge_temperature(source, target, request)
 
     def _will_purge(self, request, source, target):
         return self._chute_purge_plan(source, target, True, request)[0] > 0.0
@@ -2445,12 +2453,16 @@ class BoxChangeEngine:
         purge, reason = self._purge_plan(source, target, True)
         return purge * self.flush_multiplier, reason
 
-    def _purge_temperature(self, source, target):
+    def _purge_temperature(self, source, target, request=None):
+        consumed = (request.consumed_source_temperature
+                    if request is not None else None)
         source_temp = (
             self._effective_temp(source, source=True)
             if self.box.is_valid_slot(source)
             else None
         )
+        if consumed is not None and consumed[0] == source:
+            source_temp = consumed[1]
         hotend = self.box.hotend_filament()
         if hotend and hotend["temperature"] is not None:
             source_temp = max(source_temp or 0, hotend["temperature"])
@@ -2571,7 +2583,7 @@ class BoxChangeEngine:
         if temperature is None:
             temperature = (self._purge_temperature(
                 source if temperature_source is None else temperature_source,
-                target,
+                target, request,
             ) if purge > 0.0 else self._effective_temp(target))
             self._move_to_wastebin(request)
             self._check_abort(fault_generation)
