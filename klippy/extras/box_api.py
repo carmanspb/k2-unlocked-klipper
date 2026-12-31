@@ -140,6 +140,18 @@ class CFSAPI:
                 "printing",
                 "Pause the print before changing filament or scanning RFID.",
             )
+        engine = self.box.change_engine
+        if (stats is not None and stats.state == "paused"
+                and engine.resume_recovery is not None
+                and engine.pending is not None
+                and engine.pending.print_context
+                and engine.operation is not None
+                and engine.operation.state == "failed"):
+            # A failed print change retains its source/target checkpoint.
+            # Manual nozzle inspection does not grant another automatic
+            # load/unload owner while that retry is outstanding.
+            raise APIError(
+                "busy", "Resolve the interrupted filament change first.")
         homing = self.printer.lookup_object("homing", None)
         check = getattr(homing, "has_active_homing_session", None)
         if callable(check) and check():
