@@ -41,6 +41,36 @@ class NozzleCleanCommandTests(unittest.TestCase):
         self.assertEqual([c.kwargs['final_chunk'] for c in calls],
                          [False, False, True])
 
+    def test_increased_tail_allowance_stops_when_sensor_clears(self):
+        from extras import box_change
+        for physical_tail in (200., 1408.8):
+            with self.subTest(physical_tail=physical_tail):
+                engine = mock.Mock()
+                engine.box.tail_ejection_budget.return_value = 1528.8
+                engine.box.printhead_sensor_off = mock.MagicMock()
+                engine.box.part_fan_override = mock.MagicMock()
+                self._mock_tail_feed(engine)
+                engine.purge_speed = 20.
+                engine._purge_moves = (
+                    box_change.BoxChangeEngine._purge_moves.__get__(engine))
+                moves = []
+                engine.box.filament_detected.side_effect = (
+                    lambda: sum(moves) < physical_tail)
+
+                def extrude(_printer, _gcode, distance, *_args):
+                    moves.append(distance)
+
+                with mock.patch.object(box_change, "activity"), \
+                        mock.patch.object(box_change, "service_extrude",
+                                          side_effect=extrude):
+                    box_change.BoxChangeEngine._eject_tail(
+                        engine, None, None, 1, 0)
+                chunks = int((physical_tail + 99.999) // 100.)
+                self.assertEqual(moves[:-1], [100.] * chunks)
+                self.assertAlmostEqual(moves[-1], 31.2)
+                engine.box.drop_tail.assert_not_called()
+                engine.box.finish_tail.assert_called_once_with(1)
+
     def test_asserted_sensor_stops_at_tail_budget_without_final_feed(self):
         from extras import box_change
 

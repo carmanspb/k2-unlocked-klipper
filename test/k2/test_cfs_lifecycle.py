@@ -50,12 +50,34 @@ class CFSLifecycleTests(unittest.TestCase):
         extruder.find_past_position.return_value = 1152.
         self.assertEqual(self.box.tail_budget(), 1848.)
         self.assertEqual(self.box.tail_remaining(), 378)
-        self.assertEqual(self.box.tail_ejection_budget(), 688.)
+        self.assertEqual(self.box.tail_ejection_budget(), 888.)
         # A retry cannot acquire another allowance after using the first.
-        extruder.find_past_position.return_value = 1840.
+        extruder.find_past_position.return_value = 2040.
         self.assertEqual(self.box.tail_ejection_budget(), 0.)
-        self.assertEqual(self.box.tail_budget(), 1160.)
+        self.assertEqual(self.box.tail_budget(), 960.)
         self.assertEqual(self.box.tail_slot, 0)
+
+    def test_tail_margin_covers_observed_path_without_other_box(self):
+        self.box.drivers = {1: mock.Mock(), 2: mock.Mock()}
+        for length in (1513.8, 1532.2, 1528.5, 1538.):
+            self.box._save_path_length(1, length)
+        for length in (2400., 2500., 2600.):
+            self.box._save_path_length(2, length)
+        self.box._note_tail(0, ran_out_now=True)
+        extruder = self.printer.objects["toolhead"].get_extruder()
+        extruder.find_past_position.return_value = 0.
+        self.box.tail_budget()
+        extruder.find_past_position.return_value = 509.2
+        # The old bound was 1328.8 mm. The owner cleared the switch by
+        # advancing up to another 80 mm, without changing the extruder.
+        self.assertAlmostEqual(self.box.tail_ejection_budget(), 1528.8)
+        self.assertAlmostEqual(self.box.tail_budget(), 2490.8)
+        # Other boxes cannot expand this tail allowance.
+        self.assertEqual(self.box.tail_remaining(), 1023)
+        # Retraction mismatch detection retains its independent tolerance.
+        with mock.patch.object(self.box, "_warn") as warning:
+            self.box._check_retraction(1, 1130.)
+        warning.assert_called_once()
 
     def test_tail_ejection_unknown_path_keeps_global_budget(self):
         self.box.drivers = {1: mock.Mock()}

@@ -121,6 +121,9 @@ PATH_SAMPLES = 5
 PATH_MIN_SAMPLES = 3
 PATH_MIN_MM = 300.0
 PATH_SHORT_MM = 300.0
+# A load sample can start at a prefed lane rather than its inlet. The sensor
+# still ends tail ejection early; this margin is separate from retraction.
+TAIL_EJECTION_MARGIN_MM = 500.0
 
 CFS_COMMAND_FATAL_STATUSES = frozenset((
     box_protocol.STATUS_STAGE0_SENSOR_TIMEOUT,
@@ -4830,8 +4833,9 @@ class Box:
         if len(samples) < PATH_MIN_SAMPLES:
             return hard_limit
         # Use the longest recent valid load rather than the display median.
-        # Allow the same uncertainty as a short measured retraction.
-        measured_limit = max(samples) + PATH_SHORT_MM - self.tail_travel
+        # Cover the unmeasured inlet path and other tail uncertainty.
+        measured_limit = (
+            max(samples) + TAIL_EJECTION_MARGIN_MM - self.tail_travel)
         return max(0.0, min(hard_limit, measured_limit))
 
     def tail_remaining(self):
