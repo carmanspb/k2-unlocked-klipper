@@ -56,8 +56,9 @@ class NozzleCleanCommandTests(unittest.TestCase):
             engine)
         with mock.patch.object(box_change, "activity"), mock.patch.object(
                 box_change, "service_extrude") as extrude:
-            with self.assertRaisesRegex(RuntimeError,
-                                        "printhead sensor still detects"):
+            with self.assertRaisesRegex(
+                    box_change.TailEjectionIncomplete,
+                    "printhead sensor still detects.*unload again"):
                 box_change.BoxChangeEngine._eject_tail(engine, None, None,
                                                        1, 0)
         self.assertEqual([call.args[2] for call in extrude.call_args_list],

@@ -48,6 +48,10 @@ UNLOAD_ESTIMATE_CAP = 0.97
 SERVICE_STATE = "box_change_recovery"
 # What a paused print needs next. Cancelling is always possible and unsaid.
 RETRY_ACTION = "Resume to try again."
+TAIL_PULL_ACTION = (
+    "Resume to prepare the remaining filament for manual removal, "
+    "then follow the prompt.")
+TAIL_CHECK_ACTION = "Check the remaining filament before retrying."
 LOAD_FILAMENT_ACTION = "Load filament, then resume."
 LOAD_SLOT_ACTION = "Load a slot, then resume."
 PULL_EXTERNAL_ACTION = "Pull the filament out of the extruder."
@@ -61,6 +65,10 @@ FILAMENT_PROMPTS = {
     "pull": ("Pull out filament", PULL_EXTERNAL_ACTION),
     "change": ("Change filament", CHANGE_EXTERNAL_ACTION),
 }
+
+
+class TailEjectionIncomplete(RuntimeError):
+    """The printhead sensor did not clear within the tail ejection budget."""
 
 
 class UserStep(Exception):
@@ -1088,7 +1096,9 @@ class BoxChangeEngine:
                     ),
                     feed_tail=False,
                     skip_retract_wipe=wiped,
-                    action=RETRY_ACTION,
+                    action=(TAIL_CHECK_ACTION
+                            if isinstance(exc, TailEjectionIncomplete)
+                            else RETRY_ACTION),
                 )
             finally:
                 self._op_stop("failed")
@@ -1733,14 +1743,14 @@ class BoxChangeEngine:
         return "%s %s" % self._recovery_text()
 
     def recovery_notice(self):
-        """What paused the print, then what it needs: one line each."""
-        return "%s\nPrint paused. %s" % self._recovery_text()
+        """One warning carries both the cause and the next action."""
+        return "%s Print paused. %s" % self._recovery_text()
 
     def _recovery_text(self):
         recovery = self.resume_recovery
         if recovery is None:
             return "Filament recovery is incomplete.", LOAD_SLOT_ACTION
-        reason = recovery.reason.rstrip()
+        reason = " ".join(recovery.reason.splitlines()).rstrip()
         if reason[-1:] not in (".", "!", "?", "]"):
             reason += "."
         return reason, recovery.action
@@ -2218,11 +2228,13 @@ class BoxChangeEngine:
                     while self.box.filament_detected():
                         if remaining <= 0.0:
                             self.box.drop_tail(ejection_failed=True)
-                            raise RuntimeError(
+                            reason = (
                                 "the printhead sensor still detects filament "
-                                "after the allowed tail ejection distance; "
-                                "unload again to pull it out by hand"
+                                "after the attempted flush"
                             )
+                            if request is None or not request.print_context:
+                                reason += "; unload again to pull it out by hand"
+                            raise TailEjectionIncomplete(reason)
                         check_feed()
                         amount = min(PURGE_CHUNK_MM, remaining)
                         purged = self._purge_moves(
@@ -3330,7 +3342,11 @@ class BoxChangeEngine:
                     raise gcmd.error(message)
                 self._warn(message)
                 return False
-            self.block_resume(message)
+            action = None
+            if isinstance(exc, TailEjectionIncomplete):
+                action = (TAIL_CHECK_ACTION if request.kind == "runout"
+                          else TAIL_PULL_ACTION)
+            self.block_resume(message, action=action)
             self._op_stop("failed")
             if not self._is_print_paused():
                 self.box.pause_print()
