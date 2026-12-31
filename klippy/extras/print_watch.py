@@ -333,7 +333,8 @@ class PrintWatch:
         # is safe at clearance, but do not drive filament against a unit
         # that has not returned to idle.
         if failed_change and any(
-                (box.box_replies[address].box_state != box_protocol.BOX_STATE_IDLE
+                (box.box_replies[address].box_state
+                 != box_protocol.BOX_STATE_IDLE
                  or box.box_replies[address].status != box_protocol.STATUS_OK)
                 for address in box.drivers):
             return "xy"

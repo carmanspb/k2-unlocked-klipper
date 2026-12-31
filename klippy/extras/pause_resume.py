@@ -38,9 +38,10 @@ class PauseResume:
                                     desc=self.cmd_CLEAR_PAUSE_help)
         self.gcode.register_command("CANCEL_PRINT", self.cmd_CANCEL_PRINT,
                                     desc=self.cmd_CANCEL_PRINT_help)
-        self.gcode.register_command("ENSURE_PAUSE_SERVICE_CLEARANCE",
-                                    self.cmd_ENSURE_PAUSE_SERVICE_CLEARANCE,
-                                    desc=self.cmd_ENSURE_PAUSE_SERVICE_CLEARANCE_help)
+        self.gcode.register_command(
+            "ENSURE_PAUSE_SERVICE_CLEARANCE",
+            self.cmd_ENSURE_PAUSE_SERVICE_CLEARANCE,
+            desc=self.cmd_ENSURE_PAUSE_SERVICE_CLEARANCE_help)
         webhooks = self.printer.lookup_object('webhooks')
         webhooks.register_endpoint("pause_resume/cancel",
                                    self._handle_cancel_request)

@@ -150,7 +150,8 @@ class CFSAPI:
             # A failed print change retains its source/target checkpoint.
             # Manual nozzle inspection does not grant another automatic
             # load/unload owner while that retry is outstanding.
-            raise APIError("busy", "Resolve the interrupted filament change first.")
+            raise APIError(
+                "busy", "Resolve the interrupted filament change first.")
         homing = self.printer.lookup_object("homing", None)
         check = getattr(homing, "has_active_homing_session", None)
         if callable(check) and check():

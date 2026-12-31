@@ -80,7 +80,8 @@ class PauseServiceClearanceTest(unittest.TestCase):
         bed.last_position = [0.] * 4
         bed.log_fade_complete = False
         bed.gcode = self.printer.gcode
-        bed.splitter = MoveSplitter(config_for(self.printer, "bed_mesh"), bed.gcode)
+        bed.splitter = MoveSplitter(config_for(self.printer, "bed_mesh"),
+                                    bed.gcode)
         bed.splitter.initialize(mesh, bed.fade_target)
         self.head.commanded_pos[2] = 4.25 + mesh.calc_z(x, y)
         zone = self.zone = ExtendedZoneTransform.__new__(ExtendedZoneTransform)
@@ -198,7 +199,8 @@ class PauseServiceClearanceTest(unittest.TestCase):
                 self.setup_transformed_pause_start(model)
                 self.pause.cmd_CLEAR_PAUSE(mock.Mock())
                 device = macros.printer(name)
-                device["gcode"]["commands"]["ENSURE_PAUSE_SERVICE_CLEARANCE"] = {}
+                commands = device["gcode"]["commands"]
+                commands["ENSURE_PAUSE_SERVICE_CLEARANCE"] = {}
                 box = self.printer.objects["box"]
                 box.printer, box.gcode = self.printer, self.printer.gcode
                 box._zone.return_value = self.zone
@@ -222,8 +224,9 @@ class PauseServiceClearanceTest(unittest.TestCase):
                 def run(script):
                     for line in script.splitlines():
                         command, *words = line.split()
-                        args = dict((word.split("=", 1) if "=" in word
-                                     else (word[0], word[1:])) for word in words)
+                        args = dict(
+                            word.split("=", 1) if "=" in word
+                            else (word[0], word[1:]) for word in words)
                         gcmd = GCodeCommand(self.printer.gcode, command, line,
                                             args, False)
                         if command in ("PAUSE", "_SEPARATE_FROM_PRINT",
@@ -254,7 +257,7 @@ class PauseServiceClearanceTest(unittest.TestCase):
                 self.assertAlmostEqual(self.head.commanded_pos[2], self.park_z)
                 self.assertEqual(self.watch._paused_service(0.), "motion")
 
-    def test_clearance_correction_never_exceeds_travel_or_invalid_reference(self):
+    def test_clearance_correction_respects_travel_and_reference(self):
         self.setup_pause((133., 378., 355., 400., 352.5),
                          simulated_park=False)
         self.pause.cmd_CLEAR_PAUSE(mock.Mock())
