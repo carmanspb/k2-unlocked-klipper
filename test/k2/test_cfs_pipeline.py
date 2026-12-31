@@ -1726,7 +1726,7 @@ class CFSPipelineTests(unittest.TestCase):
         live = box.BoxSnapshot(loaded_slot=0, filament_detected=True)
         engine._capture_service_origin = mock.Mock()
         engine._remember_hotend_filament = mock.Mock()
-        engine._purge_temperature = lambda source, target: 220
+        engine._purge_temperature = lambda source, target, request=None: 220
         engine._cutter_ready = lambda: True
         self.box.tail_loaded = lambda snapshot: False
         self.box.filament_detected = lambda: True
