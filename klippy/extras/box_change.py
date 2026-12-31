@@ -2233,7 +2233,8 @@ class BoxChangeEngine:
                                 "after the attempted flush"
                             )
                             if request is None or not request.print_context:
-                                reason += "; unload again to pull it out by hand"
+                                reason += ("; unload again to pull it out "
+                                           "by hand")
                             raise TailEjectionIncomplete(reason)
                         check_feed()
                         amount = min(PURGE_CHUNK_MM, remaining)
