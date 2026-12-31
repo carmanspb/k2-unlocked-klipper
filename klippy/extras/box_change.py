@@ -1734,8 +1734,9 @@ class BoxChangeEngine:
         return "%s %s" % self._recovery_text()
 
     def recovery_notice(self):
-        """What paused the print, then what it needs: one line each."""
-        return "%s\nPrint paused. %s" % self._recovery_text()
+        """Emit the actual recovery error once, without a second notice."""
+        reason, _action = self._recovery_text()
+        return " ".join(reason.splitlines())
 
     def _recovery_text(self):
         recovery = self.resume_recovery
