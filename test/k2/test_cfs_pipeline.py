@@ -831,8 +831,8 @@ class CFSPipelineTests(unittest.TestCase):
               mock.patch.object(box_change, "service_extrude") as extrude):
             self.assertFalse(engine.change(cmd, 1, flush=True))
         self.assertEqual([call.args[2] for call in extrude.call_args_list],
-                         [100.] * 6 + [88.])
-        self.assertEqual(clean.call_count, 7)
+                         [100.] * 30)
+        self.assertEqual(clean.call_count, 30)
         self.assertTrue(self.controller.sensor)
         self.assertEqual(self.controller.stages, [])
         self.assertNotIn(True, self.controller.tracking_requests)
