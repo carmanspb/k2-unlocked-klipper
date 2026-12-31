@@ -1155,8 +1155,8 @@ class CFSAPINativeFeedTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 'profile_conflict')
         request['if_revision'] = api.profile(get)['revision']
 
-        for attr, value in (('rfid_pending', {0}), ('rfid_busy', {0}),
-                            ('rfid_identified', {0})):
+        for attr, value in (('rfid_busy', {0}), ('rfid_identified', {0}),
+                            ('rfid_forced', (0,))):
             with mock.patch.object(self.box, attr, value):
                 with self.assertRaises(box_api.APIError) as caught:
                     api.profile(request)
@@ -1219,6 +1219,83 @@ class CFSAPINativeFeedTests(unittest.TestCase):
             heat.assert_called_once_with(original['temperature'])
         # Later jobs see the saved spool profile, not stale outgoing heat.
         self.assertEqual(engine._purge_temperature(0, 2), 245)
+
+    def test_refilled_source_manual_cas_supersedes_deferred_rfid(self):
+        from extras import box_protocol as protocol
+
+        command = pipeline.CFSPipelineTests.configure_hotend(self)
+        stats = self.printer.objects['print_stats']
+        stats.state, stats.print_start_time = 'printing', 100.
+        engine = self.box.change_engine
+        old = dict(material='PLA', color='#C12E1F', target_temp=220)
+        self.box.set_profile(0, old)
+        self.box.set_profile(3, old)
+        engine.change(command, 0, flush=True)
+        original = self.box.hotend_filament()
+        engine.mapping_filename = 'mapped.gcode'
+        engine.tool_map = {0: 0, 1: 1, 2: 2}
+        self.box.snapshot = replace(self.box.snapshot, data_ready=True,
+                                    path_box=1, slot_mask=0b1001,
+                                    status_code=protocol.STATUS_RUNOUT)
+        self.box.read_live_state = lambda **kw: self.box.snapshot
+        self.assertEqual(self.box.runout_recovery()['target_slot'], 3)
+        self.box.store.set_setting('rfid_insert_reading_enabled', True)
+        self.box.rfid_presence[1] = 0b1001
+        self.box._reconcile_presence(1, 0b1000)
+        with mock.patch.object(self.box, '_query_rfid_sample',
+                               return_value=None):
+            self.box._reconcile_presence(1, 0b1001)
+            for _ in range(60):
+                self.assertEqual(self.box._read_rfid_result(0), 'error')
+        self.assertIn(0, self.box.rfid_pending)
+        self.assertEqual(self.box._runout_profile_editable_slots(), [0])
+        api = self.box.api
+        query = dict(api_version=1, slot=0, refill=True)
+        current = api.profile(query)
+        request = dict(query, topology=current['topology'],
+                       if_revision=current['revision'],
+                       changes=dict(material='PETG', color='#00FF00'))
+        # A result already in the transport can return after the explicit
+        # manual save, but its original token is no longer current.
+        def late_sample(slot):
+            self.assertEqual(slot, 0)
+            self.assertEqual(api.profile(request)['profile']['color'],
+                             '#00FF00')
+            return 'X' * 40, {'mat_id': '101001'}
+        with mock.patch.object(self.box, '_query_rfid_sample',
+                               side_effect=late_sample), \
+                mock.patch.object(self.box, '_apply_rfid_record') as apply:
+            self.assertEqual(self.box._read_rfid_result(0), 'stale')
+            apply.assert_not_called()
+        self.assertNotIn(0, self.box.rfid_pending)
+        self.assertIn(0, self.box.rfid_manual_refill)
+        with mock.patch.object(self.box, '_query_rfid_sample') as read:
+            for event in (1, 3):
+                self.box._handle_slot_events(1, (event, 0, 0, 0))
+            read.assert_not_called()
+        self.assertEqual(self.box.profile(0)['color'], '#00FF00')
+        self.assertEqual(self.box.hotend_filament(), original)
+        self.assertEqual(self.box.runout_recovery()['target_slot'], 3)
+        # A removal event can reveal a real swap between presence polls.
+        self.box._handle_slot_events(1, (2, 0, 0, 0))
+        self.assertNotIn(0, self.box.rfid_manual_refill)
+        # A rapid re-insertion can leave the sampled mask unchanged.
+        with mock.patch.object(self.box, '_query_rfid_sample',
+                               return_value=('busy', None)):
+            self.box._handle_slot_events(1, (1, 0, 0, 0))
+            self.assertEqual(self.box._read_rfid_result(0), 'busy')
+        self.assertNotIn(0, self.box.rfid_manual_refill)
+        self.assertIn(0, self.box.rfid_pending)
+        self.assertFalse(self.box.profile(0)['material'])
+        self.assertEqual(self.box._runout_profile_editable_slots(), [])
+        with mock.patch.object(self.box, '_query_rfid_sample',
+                               return_value=None):
+            self.assertEqual(self.box._read_rfid_result(0), 'error')
+        self.assertEqual(self.box._runout_profile_editable_slots(), [])
+        with mock.patch.object(self.box, '_query_rfid_sample',
+                               return_value=('none', None)):
+            self.assertEqual(self.box._read_rfid_result(0), 'none')
+        self.assertEqual(self.box._runout_profile_editable_slots(), [0])
 
     def test_api_cancellation_runs_native_feed_exit_cleanup(self):
         api = self.box.api

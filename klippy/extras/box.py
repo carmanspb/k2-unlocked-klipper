@@ -842,6 +842,8 @@ class Box:
         self.rfid_presence = {}
         self.rfid_pending = set()
         self.rfid_busy = set()
+        # A manual refill profile owns this physical insertion until removal.
+        self.rfid_manual_refill = set()
         self.rfid_forced = ()
         self.rfid_snapshot = {}
         self.rfid_seen_invalid = set()
@@ -1193,6 +1195,7 @@ class Box:
         self.drivers_ready = False
         self.box_last.clear()
         self.rfid_presence.clear()
+        self.rfid_manual_refill.clear()
         self._initialize_rfid()
         if (generation != self._connection_generation
                 or self.printer.is_shutdown()):
@@ -1425,6 +1428,7 @@ class Box:
         self.last_fatal_reason = "CFS transport disconnected"
         self.spoolman_generation += 1
         self.spoolman_tokens.clear()
+        self.rfid_manual_refill.clear()
         self.serial = None
         self.rfid_busy.clear()
         self.rfid_forced = ()
@@ -2896,7 +2900,7 @@ class Box:
                     and engine.resume_recovery.target == slot)
                 or slot in self.rfid_identified
                 or self.rfid_percent.get(slot) is not None
-                or slot in self.rfid_pending or slot in self.rfid_busy
+                or slot in self.rfid_busy
                 or slot in self.rfid_forced):
             return []
         return [slot]
@@ -2969,7 +2973,7 @@ class Box:
         if self.operation_depth or self.change_engine.running_operation():
             raise gcmd.error("Wait for the filament operation to finish")
 
-    def save_manual_profile(self, slot, profile):
+    def save_manual_profile(self, slot, profile, refill=False):
         previous = self.profile(slot)
         external_changed = slot == self.external_slot and any(
             profile[field] != previous[field]
@@ -2980,6 +2984,11 @@ class Box:
             profile.pop("rfid_reserve", None)
         self.set_profile(slot, profile)
         self._invalidate_spoolman(slot)
+        if refill:
+            # This explicit metadata CAS supersedes a queued insertion read.
+            # The generation above invalidates a result already in flight.
+            self._clear_rfid_watch(slot)
+            self.rfid_manual_refill.add(slot)
         if external_changed:
             self.unknown_rfid.pop(EXTERNAL_PROFILE_KEY, None)
 
@@ -3349,11 +3358,16 @@ class Box:
         self.rfid_seen_invalid.discard(slot)
 
     def _snapshot_rfid_cache(self, slot):
+        key = self._runtime_slot_key(slot)
+        token = self.spoolman_tokens.get(key)
+        generation = self.spoolman_generation
         try:
             sample = self._query_rfid_sample(slot)
         except Exception:
             return
-        if sample is None:
+        if (sample is None or slot in self.rfid_manual_refill
+                or generation != self.spoolman_generation
+                or token != self.spoolman_tokens.get(key)):
             return
         if sample[0].lower() == "busy":
             self.rfid_busy.add(slot)
@@ -3370,6 +3384,7 @@ class Box:
         self._save_rfid_percentage(slot, None)
 
     def _rfid_inserted(self, slot):
+        self.rfid_manual_refill.discard(slot)
         self._invalidate_rfid_identity(slot)
         self._invalidate_spoolman(slot)
         self._clear_rfid_watch(slot)
@@ -3385,6 +3400,7 @@ class Box:
             self._snapshot_rfid_cache(slot)
 
     def _rfid_removed(self, slot):
+        self.rfid_manual_refill.discard(slot)
         self._clear_rfid_watch(slot)
         self._invalidate_rfid_identity(slot)
         self._invalidate_spoolman(slot)
@@ -3422,6 +3438,11 @@ class Box:
             # reader or apply a cached result to a known-empty inlet.
             if (event in (1, 3) and address in self.rfid_presence
                     and not self.rfid_presence[address] & (1 << local)):
+                continue
+            # Ignore duplicate insertion/results after a manual save.
+            # A removal event may reveal a real swap between mask samples
+            # and must still invalidate this physical insertion.
+            if slot in self.rfid_manual_refill and event in (1, 3):
                 continue
             if event == 1:
                 # Presence polling can see this insertion before its event.
@@ -3470,6 +3491,8 @@ class Box:
                  if self._address_slot(slot)[0] == address}
         if not slots:
             return
+        generation = self.spoolman_generation
+        tokens = dict(self.spoolman_tokens)
         try:
             reply = driver.query_rfid_records(timeout=0.5)
         except Exception:
@@ -3477,10 +3500,17 @@ class Box:
         if reply is None or reply.status != box_protocol.STATUS_OK:
             return
         for slot in slots:
+            key = self._runtime_slot_key(slot)
+            if (slot in self.rfid_manual_refill
+                    or generation != self.spoolman_generation
+                    or tokens.get(key) != self.spoolman_tokens.get(key)):
+                continue
             _, local = self._address_slot(slot)
             name = box_protocol.RFID_SLOT_NAMES[local]
+            if name not in reply.records:
+                continue
             sample = (
-                reply.records.get(name, "").strip("\x00"),
+                reply.records[name].strip("\x00"),
                 reply.fields.get(name),
             )
             if sample[0].lower() == "busy":
@@ -3757,15 +3787,17 @@ class Box:
             return None
         name = box_protocol.RFID_SLOT_NAMES[local]
         reply = driver.query_rfid_records(1 << local, timeout=0.5)
-        if reply is None or reply.status != box_protocol.STATUS_OK:
+        if (reply is None or reply.status != box_protocol.STATUS_OK
+                or name not in reply.records):
             return None
         return (
-            reply.records.get(name, "").strip("\x00"),
+            reply.records[name].strip("\x00"),
             reply.fields.get(name),
         )
 
     def _read_rfid_result(self, slot):
-        self.rfid_busy.discard(slot)
+        if slot in self.rfid_manual_refill:
+            return "stale"
         generation = self.spoolman_generation
         token = self.spoolman_tokens.get(self._runtime_slot_key(slot))
         sample = self._query_rfid_sample(slot)
@@ -3775,6 +3807,7 @@ class Box:
             return "stale"
         if sample is None:
             return "error"
+        self.rfid_busy.discard(slot)
         record, fields = sample
         if record.lower() == "busy":
             if slot in self.rfid_pending:
@@ -5883,6 +5916,7 @@ class Box:
         # occupied slots. Reconnecting does not trigger a scan.
         first = (address - 1) * SLOTS_PER_BOX
         for slot in range(first, first + SLOTS_PER_BOX):
+            self.rfid_manual_refill.discard(slot)
             self._clear_rfid_watch(slot)
             self._forget_rfid_identity(slot)
             self._invalidate_spoolman(slot)

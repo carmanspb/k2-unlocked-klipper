@@ -297,7 +297,7 @@ class CFSAPI:
             values["target_temp"] = None
         values.update(normalized)
         try:
-            self.box.save_manual_profile(slot, values)
+            self.box.save_manual_profile(slot, values, refill=refill)
         except OSError as exc:
             raise APIError("persistence_failed", str(exc)) from exc
         return self._profile(slot, refill)
