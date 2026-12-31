@@ -215,6 +215,17 @@ Control characters and unknown fields are rejected. Updates merge only
 these fields and preserve native spool linkage/RFID provenance. A stale
 revision returns `profile_conflict`; backend ownership returns `busy`.
 
+During a print, only the verified reinserted inlet listed in
+`box.runout_profile_editable_slots` may use a refill-scoped profile update.
+Use `refill: true` and the slot's `runout_profile_revision` and
+`runout_profile_topology` as `if_revision` and `topology`. The same
+revision and topology are available from a refill-scoped profile read.
+Reinsertion invalidates the revision even if the previous profile was empty.
+The save runs without entering the G-code motion queue. It rechecks eligibility,
+preserves the consumed filament identity and does not change the active tool map
+or permit any other filament operation. A closed refill window returns
+`print_slot_locked`; reload the slot details before retrying.
+
 The native store stages the entire slot map, including any linkage
 changes, then atomically replaces the JSON file. Persistence failure rolls
 back memory and returns `persistence_failed`. Successful writes invalidate

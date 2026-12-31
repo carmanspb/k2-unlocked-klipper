@@ -4,6 +4,7 @@
 import copy
 import json
 from pathlib import Path
+from dataclasses import replace
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -1093,6 +1094,131 @@ class CFSAPITests(unittest.TestCase):
 class CFSAPINativeFeedTests(unittest.TestCase):
     def setUp(self):
         pipeline.CFSPipelineTests.setUp(self)
+
+    def test_refilled_source_profile_save_does_not_wait_for_tail_flush(self):
+        from extras import box_protocol as protocol
+        from extras.box_change import ChangeRequest
+
+        command = pipeline.CFSPipelineTests.configure_hotend(self)
+        stats = self.printer.objects['print_stats']
+        stats.state, stats.print_start_time = 'printing', 100.
+        heater = self.printer.objects['heaters'].lookup_heater('extruder')
+        heater.min_extrude_temp, heater.max_temp = 170., 350.
+        api = self.box.api
+        engine = self.box.change_engine
+        old = dict(material='PLA', color='#FFFF00', target_temp=220)
+        green = dict(material='PLA', color='#00FF00', target_temp=220)
+        self.box.set_profile(0, old)
+        self.box.set_profile(1, old)
+        self.box.set_profile(2, green)
+        engine.change(command, 0, flush=True)
+        original = self.box.hotend_filament()
+        engine.mapping_filename = 'mapped.gcode'
+        engine.tool_map = {0: 0, 1: 2}
+        self.box.snapshot = replace(
+            self.box.snapshot, data_ready=True, path_box=1,
+            status_code=protocol.STATUS_RUNOUT, slot_mask=0b111)
+        self.box.read_live_state = lambda **kw: self.box.snapshot
+        self.assertEqual(self.box.runout_recovery()['target_slot'], 1)
+        self.box.store.set_setting('rfid_insert_reading_enabled', False)
+        self.box.rfid_presence[1] = 0b111
+        self.box._reconcile_presence(1, 0b110)
+        self.assertEqual(self.box._runout_profile_editable_slots(), [])
+        self.box._reconcile_presence(1, 0b111)
+        self.assertEqual(self.box.profile(0)['material'], '')
+
+        # The current T1 operation owns motion and its original target.
+        engine.pending = ChangeRequest(2, 0, True, True,
+                                       source_tool=0, target_tool=1)
+        engine._op_start('change', 0, 2, ('unload', 'load'))
+        engine._op_step('unload')
+        mutex = self.printer.gcode.get_mutex.return_value = Mutex()
+        mutex.busy = True
+        self.box.operation_depth = 1
+        self.assertEqual(self.box._runout_profile_editable_slots(), [0])
+        self.assertEqual(self.box.get_status(0.)[
+            'runout_profile_editable_slots'], [0])
+        get = dict(api_version=1, slot=0, refill=True)
+        current = api.profile(get)
+        record = self.box.get_status(0.)['slots'][0]
+        self.assertEqual(record['runout_profile_revision'], current['revision'])
+        self.assertEqual(record['runout_profile_topology'], current['topology'])
+        request = dict(get, topology=current['topology'],
+                       if_revision=current['revision'],
+                       changes=dict(material='PLA', color='#FFFF00',
+                                    target_temp=245))
+        # Same blank profile after a re-insertion must not accept stale UI.
+        self.box._reconcile_presence(1, 0b110)
+        self.box._reconcile_presence(1, 0b111)
+        with self.assertRaises(box_api.APIError) as caught:
+            api.profile(request)
+        self.assertEqual(caught.exception.code, 'profile_conflict')
+        request['if_revision'] = api.profile(get)['revision']
+
+        for attr, value in (('rfid_pending', {0}), ('rfid_busy', {0}),
+                            ('rfid_identified', {0})):
+            with mock.patch.object(self.box, attr, value):
+                with self.assertRaises(box_api.APIError) as caught:
+                    api.profile(request)
+                self.assertEqual(caught.exception.code, 'print_slot_locked')
+        with mock.patch.object(engine.pending, 'target', 0):
+            with self.assertRaises(box_api.APIError):
+                api.profile(request)
+        with self.assertRaises(box_api.APIError):
+            api.profile(dict(request, slot=2))
+        with self.assertRaises(box_api.APIError):
+            api.profile(dict(request, topology='obsolete'))
+        with self.assertRaises(box_api.APIError) as caught:
+            api.profile(dict(request, refill=False))
+        self.assertEqual(caught.exception.code, 'busy')
+
+        self.printer.gcode.run_script_from_command.reset_mock()
+        result = api.profile(request)
+        self.assertEqual(result['profile']['color'], '#FFFF00')
+        self.assertEqual(result['profile']['target_temperature'], 245)
+        self.assertTrue(mutex.busy)
+        self.assertEqual(self.box.operation_depth, 1)
+        self.assertEqual(engine.pending.target, 2)
+        self.assertEqual(engine.tool_map, {0: 0, 1: 2})
+        self.assertEqual(engine._purge_temperature(0, None),
+                         original['temperature'])
+        self.assertEqual(self.box.hotend_filament(), original)
+        self.assertEqual(self.box.runout_recovery()['target_slot'], 1)
+        self.printer.gcode.run_script_from_command.assert_not_called()
+        # Ejection really clears the runout marker before native load heat.
+        # Exercise the real tail routine with only physical I/O substituted.
+        from contextlib import contextmanager
+
+        @contextmanager
+        def empty_tail(*args):
+            yield lambda: None
+            self.box._clear_runout_state()
+
+        pending = engine.pending
+        with (mock.patch.object(self.box, 'release_tail'),
+              mock.patch.object(self.box, 'filament_detected',
+                                return_value=False),
+              mock.patch.object(self.box, 'tail_ejection_feed', empty_tail),
+              mock.patch.object(engine, '_start_heat_home_and_wait'),
+              mock.patch.object(engine, '_move_to_wastebin'),
+              mock.patch.object(engine, '_purge_moves')):
+            engine._eject_tail(command, pending, 0, self.box.fault_generation)
+        self.assertEqual(self.box._runout_profile_editable_slots(), [])
+        self.assertEqual(pending.consumed_source_temperature,
+                         (0, original['temperature']))
+        self.assertEqual(engine._purge_temperature(0, 2, pending),
+                         original['temperature'])
+        # Native load, reheat, and direct purge fallback use that same snapshot.
+        with (mock.patch.object(engine, '_move_to_wastebin'),
+              mock.patch.object(engine, '_start_heat') as heat):
+            prepared = engine._prepare_hotend(
+                0, 2, self.box.fault_generation, pending)
+            self.assertEqual(prepared, original['temperature'])
+            self.assertEqual(engine._reheat_after_load(
+                0, 2, prepared, pending), prepared)
+            heat.assert_called_once_with(original['temperature'])
+        # Later jobs see the saved spool profile, not stale outgoing heat.
+        self.assertEqual(engine._purge_temperature(0, 2), 245)
 
     def test_api_cancellation_runs_native_feed_exit_cleanup(self):
         api = self.box.api

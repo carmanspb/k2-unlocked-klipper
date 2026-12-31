@@ -154,6 +154,13 @@ permits motion. The ordinary `print_locked_slots` assignment list is unchanged,
 and clearing an assigned slot remains blocked. A stale or unavailable snapshot
 returns an empty editable list. This is not permission to remap tools or move filament.
 
+During a print with a verified CFS runout, the particular source inlet may be
+refilled before the old filament has left the nozzle. The
+`runout_profile_editable_slots` status identifies that reinserted slot when a
+manual metadata save is available. Current target, RFID holds, tool
+assignments and all other filament operations remain guarded. The consumed
+source keeps its original profile for runout matching.
+
 Disconnect invalidates operations, stops polling and cancels deferred runout. A new
 connection refreshes identity reservations from the persisted store. Results
 from an earlier connection cannot restore readiness after disconnect.
