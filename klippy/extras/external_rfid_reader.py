@@ -210,7 +210,7 @@ class ExternalRfidReader:
             logging.warning("Side RFID read failed: %s", error)
             return "read failed (see klippy.log)", None
 
-    def _publish(self, record, context):
+    def _publish(self, record, context, *, fresh_scan=False):
         if context != self._context():
             return "printer state changed"
         raw = record["record_ascii"]
@@ -218,6 +218,7 @@ class ExternalRfidReader:
             return "profile resolution pending"
         request = (raw, object())
         self.resolving = request
+        generation = self.generation
 
         def resolved(outcome):
             if self.resolving is not request or outcome == "pending":
@@ -229,6 +230,11 @@ class ExternalRfidReader:
             # may be retried by a subsequent presentation.
             if outcome != "failed":
                 self.last_record = raw
+            # A successful current physical scan is distinct from a cached
+            # diagnostic read, and may complete asynchronously.
+            if (fresh_scan and outcome == "applied"
+                    and generation == self.generation):
+                self.printer.send_event("external_rfid_reader:applied")
 
         try:
             self.printer.send_event(
@@ -294,7 +300,7 @@ class ExternalRfidReader:
                      or self.resolving[0] != record["record_ascii"])
                 and (cache_cleared
                      or record["record_ascii"] != self.last_record)):
-            self._publish(record, context)
+            self._publish(record, context, fresh_scan=True)
             self.pending = None
             return self.reactor.NEVER
         # A repeated cache record can precede the new tag. Retry without

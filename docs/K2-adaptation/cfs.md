@@ -64,6 +64,16 @@ If no notification has been observed, use the diagnostic command while idle.
 A successful scan uses the CFS material mapping, even when filament is unloaded.
 The base K2 has no side-panel reader.
 
+A fresh physical scan emits an internal `external_rfid_reader:applied`
+event only after its profile is successfully applied, including asynchronous
+Spoolman resolution. Cached diagnostic reads, deferred drains, duplicate
+records and unresolved or failed scans do not emit this event.
+
+The optional `[beeper]` module uses the native Linux input beeper for a short
+confirmation cue on this event. It is independent of the touchscreen and
+remains silent on kernels without the supported beeper. Set `enabled: False`
+in a `[beeper]` section in `printer-overrides.cfg` to mute the cue.
+
 ## Controller and profile contract
 
 `[box]` requires the shared `serial_485 serial485` transport and compatible
