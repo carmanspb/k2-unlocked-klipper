@@ -36,7 +36,7 @@ filament service, and active-print tool changes.
   5 minutes** uses the configured soak duration. Exact multiples of one
   minute are shown in minutes. If nozzle preparation takes the first
   12 seconds of a 90-second soak, the next status reads **Heat soaking
-  the bed — 1 min 18 sec remaining**. The live activity updates once per
+  the bed: 1 min 18 sec remaining**. The live activity updates once per
   whole remaining second, using minutes and seconds above one minute and
   seconds below it. Only starting the soak writes a console message. If
   the bed temperature drifts too far, the soak starts over and the full

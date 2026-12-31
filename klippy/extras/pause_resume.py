@@ -8,6 +8,9 @@ import logging
 import math
 
 
+MIN_SERVICE_CLEARANCE = 10.
+
+
 class PauseResume:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -35,6 +38,10 @@ class PauseResume:
                                     desc=self.cmd_CLEAR_PAUSE_help)
         self.gcode.register_command("CANCEL_PRINT", self.cmd_CANCEL_PRINT,
                                     desc=self.cmd_CANCEL_PRINT_help)
+        self.gcode.register_command(
+            "ENSURE_PAUSE_SERVICE_CLEARANCE",
+            self.cmd_ENSURE_PAUSE_SERVICE_CLEARANCE,
+            desc=self.cmd_ENSURE_PAUSE_SERVICE_CLEARANCE_help)
         webhooks = self.printer.lookup_object('webhooks')
         webhooks.register_endpoint("pause_resume/cancel",
                                    self._handle_cancel_request)
@@ -84,6 +91,31 @@ class PauseResume:
             return False
         z = head["position"][2]
         return math.isfinite(z) and z - reference[1] >= minimum
+
+    cmd_ENSURE_PAUSE_SERVICE_CLEARANCE_help = (
+        "Complete physical clearance after parking a paused print")
+    def cmd_ENSURE_PAUSE_SERVICE_CLEARANCE(self, gcmd):
+        # Mesh and thermal transforms can consume part of the G-code lift
+        # during parking. Correct only the shortfall in machine space.
+        if not self.is_paused or self.cancel_request_pending:
+            return
+        reference = self._service_reference
+        if reference is None:
+            return
+        head = self.printer.lookup_object("toolhead")
+        status = head.get_status(self.printer.get_reactor().monotonic())
+        if (status["homed_axes"] != "xyz"
+                or self.printer.lookup_object("gcode_move").saved_states.get(
+                    "PAUSE_STATE") is not reference[0]):
+            return
+        z = status["position"][2]
+        target = reference[1] + MIN_SERVICE_CLEARANCE
+        if (not math.isfinite(z) or not math.isfinite(target)
+                or target > status["axis_maximum"][2] or target <= z):
+            return
+        speed = gcmd.get_float("SPEED", above=0.)
+        head.manual_move([None, None, target], speed)
+        head.wait_moves()
 
     def _handle_cancel_request(self, web_request):
         if self.cancel_request_pending:

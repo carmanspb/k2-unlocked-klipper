@@ -290,14 +290,13 @@ its inlet is empty. The incoming lane is not selected until the printhead
 sensor has cleared and the old controller has acknowledged idle. An already
 refilled inlet is not reselected for tail ejection.
 
-During tail ejection for a CFS change, a live runout with at least three
-valid recent measured load paths uses the longest observed path plus the
-existing 300 mm path tolerance, less the executed net extrusion since
-runout. The existing 3 m net travel ceiling caps every ejection and is the
-fallback when the path or origin is unknown. The printhead sensor must
-clear before another filament feeds.
-If it remains asserted at the limit, the change stops and the remaining
-filament is handled as external for manual removal.
+During tail ejection for a CFS change, the printhead sensor controls when
+extrusion ends; each ejection has a 3 m limit, independent of the measured
+load path and the net extrusion since runout. After the sensor clears,
+another 80 mm passes the remaining filament through the hotend.
+If the sensor remains asserted at the limit, the change stops and the
+remaining filament is handled as external for manual removal. Another
+filament cannot feed until the path is verified clear.
 
 ## Validation and hardware qualification
 

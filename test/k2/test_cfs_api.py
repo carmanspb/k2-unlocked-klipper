@@ -608,6 +608,26 @@ class CFSAPITests(unittest.TestCase):
         self.engine.unload.assert_not_called()
         self.box.physical_load.assert_not_called()
 
+    def test_failed_print_change_keeps_automatic_manual_requests_locked(self):
+        from extras.box_change import ChangeRequest, ResumeRecovery
+        self.printer.objects["print_stats"].state = "paused"
+        self.box.pause_resume.is_paused = True
+        self.engine.pending = ChangeRequest(
+            target=2, source=0, flush=True, print_context=True,
+            last_step="unload", last_error="Tail not clear")
+        self.engine.resume_recovery = ResumeRecovery(
+            2, "Tail not clear", True, "Retry")
+        self.engine.operation = SimpleNamespace(state="failed")
+        for operation in ("load", "unload", "rfid_refresh"):
+            with self.subTest(operation=operation):
+                self.assert_error("busy", self.api.submit,
+                                  self.request(operation))
+        self.assert_error("busy", self.api.require_manual_operation,
+                          unload=True)
+        self.engine.pending = self.engine.resume_recovery = None
+        self.engine.operation = None
+        self.assertIsNone(self.api.require_manual_operation())
+
     def test_gcode_manual_controls_delegate_while_paused(self):
         self.printer.objects['print_stats'].state = 'paused'
         load = GCodeCommand(self.printer.gcode, 'BOX_SELECT_SLOT', '',

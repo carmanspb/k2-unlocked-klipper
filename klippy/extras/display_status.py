@@ -116,7 +116,7 @@ class Activity:
                 minutes, seconds = divmod(seconds, 60)
                 interval = (f'{minutes} min {seconds} sec' if minutes
                             else f'{seconds} sec')
-                label = f'{label} — {interval} remaining'
+                label = f'{label}: {interval} remaining'
             else:
                 count, unit = seconds, 'second'
                 if seconds % 60 == 0:

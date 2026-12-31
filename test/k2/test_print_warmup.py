@@ -110,7 +110,7 @@ class PrintWarmupTest(unittest.TestCase):
             "Heating bed to 80 °C",
             "Heat soaking the bed for 5 minutes",
         ])
-        self.assertTrue(all(text.startswith("Heat soaking the bed — ")
+        self.assertTrue(all(text.startswith("Heat soaking the bed: ")
                             for text in seen[2:]))
         self.assertIsNone(display.get_status(self.now)["activity"])
 
@@ -200,11 +200,11 @@ class PrintWarmupTest(unittest.TestCase):
         self.reactor.pause.side_effect = observe
         for elapsed, expected in (
                 (0., "Heat soaking the bed for 90 seconds"),
-                (12., "Heat soaking the bed — 1 min 18 sec remaining"),
+                (12., "Heat soaking the bed: 1 min 18 sec remaining"),
                 (0.25, "Heat soaking the bed for 90 seconds"),
-                (30., "Heat soaking the bed — 1 min 0 sec remaining"),
-                (31., "Heat soaking the bed — 59 sec remaining"),
-                (89.25, "Heat soaking the bed — 1 sec remaining")):
+                (30., "Heat soaking the bed: 1 min 0 sec remaining"),
+                (31., "Heat soaking the bed: 59 sec remaining"),
+                (89.25, "Heat soaking the bed: 1 sec remaining")):
             with self.subTest(elapsed=elapsed):
                 self.advance(0.)
                 seen.clear()
@@ -236,12 +236,12 @@ class PrintWarmupTest(unittest.TestCase):
         self.assertEqual([time for time, _ in texts], list(range(90)))
         self.assertEqual(texts[:2], [
             (0., "Heat soaking the bed for 90 seconds"),
-            (1., "Heat soaking the bed — 1 min 29 sec remaining")])
+            (1., "Heat soaking the bed: 1 min 29 sec remaining")])
         self.assertEqual(texts[30:32], [
-            (30., "Heat soaking the bed — 1 min 0 sec remaining"),
-            (31., "Heat soaking the bed — 59 sec remaining")])
+            (30., "Heat soaking the bed: 1 min 0 sec remaining"),
+            (31., "Heat soaking the bed: 59 sec remaining")])
         self.assertEqual(texts[-1],
-                         (89., "Heat soaking the bed — 1 sec remaining"))
+                         (89., "Heat soaking the bed: 1 sec remaining"))
         self.assertEqual(self.soak_console_messages(),
                          ["Heat soaking the bed for 90 seconds"])
 
@@ -259,10 +259,10 @@ class PrintWarmupTest(unittest.TestCase):
         self.assertEqual(len(statuses), 300)
         self.assertEqual(texts[:2], [
             (0., "Heat soaking the bed for 5 minutes"),
-            (1., "Heat soaking the bed — 4 min 59 sec remaining")])
+            (1., "Heat soaking the bed: 4 min 59 sec remaining")])
         self.assertEqual(texts[240:242], [
-            (240., "Heat soaking the bed — 1 min 0 sec remaining"),
-            (241., "Heat soaking the bed — 59 sec remaining")])
+            (240., "Heat soaking the bed: 1 min 0 sec remaining"),
+            (241., "Heat soaking the bed: 59 sec remaining")])
         self.assertEqual(self.soak_console_messages(),
                          ["Heat soaking the bed for 5 minutes"])
 
@@ -279,12 +279,12 @@ class PrintWarmupTest(unittest.TestCase):
             lambda now: (60. if 25. <= now < 40. else 70., 70.))
         texts, _ = self.watch_status(70.)
         self.assertEqual(dict(texts)[24.],
-                         "Heat soaking the bed — 1 min 6 sec remaining")
+                         "Heat soaking the bed: 1 min 6 sec remaining")
         self.assertEqual(dict(texts)[25.], "Heating bed to 70 °C")
         self.assertEqual(dict(texts)[40.],
                          "Heat soaking the bed for 90 seconds")
         self.assertEqual(dict(texts)[41.],
-                         "Heat soaking the bed — 1 min 29 sec remaining")
+                         "Heat soaking the bed: 1 min 29 sec remaining")
         self.assertEqual(self.soak_console_messages(),
                          ["Heat soaking the bed for 90 seconds"] * 2)
         self.assertEqual(self.now, 130.)
@@ -334,7 +334,7 @@ class PrintWarmupTest(unittest.TestCase):
         self.reactor.pause.side_effect = observe
         self.warmup.warmup(command, 70., 0., True, prepare)
         self.assertEqual(list(dict.fromkeys(seen)), [
-            'Heat soaking the bed — %d sec remaining' % left
+            'Heat soaking the bed: %d sec remaining' % left
             for left in range(30, 0, -1)])
         self.assertEqual(self.now, 90.)
 
