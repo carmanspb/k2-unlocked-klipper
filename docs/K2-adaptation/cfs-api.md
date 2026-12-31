@@ -223,7 +223,10 @@ revision and topology are available from a refill-scoped profile read.
 Reinsertion invalidates the revision even if the previous profile was empty.
 The save runs without entering the G-code motion queue. It rechecks eligibility,
 preserves the consumed filament identity and does not change the active tool map
-or permit any other filament operation. A closed refill window returns
+or permit any other filament operation. A queued RFID insertion read may
+be superseded by an explicit manual save; a busy or forced read remains
+locked. The save retires the insertion's reader watch and ignores its late
+results until the inlet is removed and reinserted. A closed refill window returns
 `print_slot_locked`; reload the slot details before retrying.
 
 The native store stages the entire slot map, including any linkage
