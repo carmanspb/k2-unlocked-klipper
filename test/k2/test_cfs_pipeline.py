@@ -812,14 +812,23 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertEqual(self.box.change_engine.tool_map, {0: 1})
 
     def _deferred_replacement_rfid(self, material, color, record='R' * 40,
-                                   reserve=''):
+                                   reserve='', drain=False):
         def defer():
             self.box.rfid_pending.add(1)
+            if drain:
+                self.box.rfid_seen_invalid.add(1)
             driver = self.box.drivers[1]
-            driver.query_rfid_records = mock.Mock(return_value=SimpleNamespace(
-                status=0, records={'B': record}, fields={'B': dict(
-                    mat_id='TEST01', color=color, reserve=reserve,
-                    supplier='test')}))
+            def query(*args, **kwargs):
+                # Keep the replacement read busy through live-state reads.
+                # Disabling tracking in physical_load lets the very next
+                # _query_box_snapshot drain finish it, before force-read.
+                value = ('busy' if drain and self.controller.tracking
+                         else record)
+                return SimpleNamespace(status=0, records={'B': value},
+                                       fields={'B': dict(
+                                           mat_id='TEST01', color=color,
+                                           reserve=reserve, supplier='test')})
+            driver.query_rfid_records = mock.Mock(side_effect=query)
             driver.force_rfid_read = mock.Mock(return_value=SimpleNamespace(
                 status=0))
         with (mock.patch.object(self.box, '_resolve_rfid', return_value=(
@@ -855,6 +864,39 @@ class CFSPipelineTests(unittest.TestCase):
             thread.return_value.start.assert_called_once()
         self.assertEqual(self.controller.stages, [])
         self.assertIn(1, self.box.rfid_pending)
+        self.assertEqual(self.box.change_engine.tool_map, {0: 0})
+
+    def test_automatic_replacement_same_rfid_from_state_drain(self):
+        self.assertTrue(self._deferred_replacement_rfid(
+            'PLA', '111111', drain=True))
+        self.box.drivers[1].force_rfid_read.assert_not_called()
+        self.assertIn(4, self.controller.stages)
+        self.assertEqual(self.box.change_engine.tool_map, {0: 1})
+
+    def test_automatic_replacement_changed_rfid_from_state_drain(self):
+        self.assertFalse(self._deferred_replacement_rfid(
+            'PETG', '222222', drain=True))
+        self.box.drivers[1].force_rfid_read.assert_not_called()
+        self.assertEqual(self.controller.stages, [])
+        self.assertEqual(self.box.change_engine.tool_map, {0: 0})
+
+    def test_automatic_replacement_unresolved_spoolman_from_state_drain(self):
+        with mock.patch('extras.box.threading.Thread') as thread:
+            self.assertFalse(self._deferred_replacement_rfid(
+                'PLA', '111111', reserve='00000042', drain=True))
+            thread.return_value.start.assert_called_once()
+        self.box.drivers[1].force_rfid_read.assert_not_called()
+        self.assertIn(1, self.box.spoolman_unresolved)
+        self.assertEqual(self.controller.stages, [])
+        self.assertEqual(self.box.change_engine.tool_map, {0: 0})
+
+    def test_automatic_replacement_prior_unresolved_profile_blocks_feed(self):
+        def prior_lookup():
+            # The tag's pending watch may already have been cleared by a
+            # previous state drain, before the caller reaches physical_load.
+            self.box.spoolman_unresolved.add(1)
+        self.assertFalse(self._automatic_replacement_after_tail(prior_lookup))
+        self.assertEqual(self.controller.stages, [])
         self.assertEqual(self.box.change_engine.tool_map, {0: 0})
 
     def test_automatic_replacement_removed_before_feed_stage(self):

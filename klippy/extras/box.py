@@ -861,6 +861,7 @@ class Box:
         self.next_idle_snapshot = 0.0
         self.spoolman_generation = 0
         self.spoolman_tokens = {}
+        self.spoolman_unresolved = set()
         self.clog_event_count = 0
         self.clog_baseline = None
         self.last_clog = {"extruder_mm": None, "encoder_mm": None}
@@ -1469,6 +1470,7 @@ class Box:
         self.last_fatal_reason = "CFS transport disconnected"
         self.spoolman_generation += 1
         self.spoolman_tokens.clear()
+        self.spoolman_unresolved.clear()
         self.rfid_manual_refill.clear()
         self.serial = None
         self.rfid_busy.clear()
@@ -3769,6 +3771,7 @@ class Box:
         self.spoolman_tokens[slot_key] = (
             self.spoolman_tokens.get(slot_key, 0) + 1
         )
+        self.spoolman_unresolved.discard(slot_key)
 
     def _apply_rfid_record(self, slot, record, fields, on_resolved=None):
         record = record.rstrip("\x00")
@@ -4130,6 +4133,9 @@ class Box:
         display_slot = self._runtime_slot(slot_key)
         token = self.spoolman_tokens.get(slot_key, 0) + 1
         self.spoolman_tokens[slot_key] = token
+        # A tag is detected before its linked material/color is resolved.
+        # An automatic replacement must not trust an older slot profile.
+        self.spoolman_unresolved.add(slot_key)
         generation = self.spoolman_generation
         external_context = None
         if slot_key == EXTERNAL_PROFILE_KEY:
@@ -4266,6 +4272,10 @@ class Box:
                     self._warn("RFID metadata could not be saved: %s" % exc)
                     _klog("RFID metadata failed", level=logging.exception)
                 finally:
+                    if (outcome == "applied"
+                            and generation == self.spoolman_generation
+                            and self.spoolman_tokens.get(slot_key) == token):
+                        self.spoolman_unresolved.discard(slot_key)
                     if on_resolved is not None:
                         on_resolved(outcome)
 
@@ -6306,7 +6316,10 @@ class Box:
             raise BoxError("Matching replacement %s is no longer present"
                            % self.slot_label(slot))
         if (slot in self.rfid_pending or slot in self.rfid_busy
-                or slot in self.rfid_forced or not all(identity)
+                or slot in self.rfid_forced
+                or self._runtime_slot_key(slot) in self.spoolman_unresolved
+                or self._runtime_slot_key(slot) in self.unknown_rfid
+                or not all(identity)
                 or self.filament_identity(slot) != identity):
             raise BoxError("Matching replacement %s filament identity changed"
                            " or could not be verified" % self.slot_label(slot))
@@ -6403,13 +6416,19 @@ class Box:
                         "%s deferred RFID read failed: %s; loading without"
                         " metadata" % (self.slot_label(slot), exc)
                     )
-                if (replacement_identity is not None
-                        and outcome[-1:] != ["applied"]):
-                    # A pending asynchronous Spoolman lookup, invalid tag,
-                    # busy reader or absent sample must not authorize feed.
-                    self.rfid_pending.add(slot)
-                    raise BoxError("Matching replacement RFID identity"
-                                   " could not be verified")
+                if replacement_identity is not None:
+                    # State-query draining can complete a tag read before
+                    # the forced-read branch runs. Accept the verified
+                    # result, not an unresolved lookup or stale profile.
+                    key = self._runtime_slot_key(slot)
+                    drained = (not outcome and slot not in self.rfid_pending
+                               and slot in self.rfid_identified
+                               and key not in self.spoolman_unresolved
+                               and key not in self.unknown_rfid)
+                    if not drained and outcome[-1:] != ["applied"]:
+                        self.rfid_pending.add(slot)
+                        raise BoxError("Matching replacement RFID identity"
+                                       " could not be verified")
                 if replacement_identity is None:
                     self._clear_rfid_watch(slot)
             load_encoder_start = self._optional_encoder(driver)
