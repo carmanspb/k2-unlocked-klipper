@@ -1836,7 +1836,7 @@ class BoxChangeEngine:
         if already_prepared:
             self._check_abort(fault_generation)
             (
-                self.box.activate_tracking(target)
+                self.box.activate_tracking(target, prepared_source=True)
                 if self.box.is_physical_slot(target)
                 else None
             )

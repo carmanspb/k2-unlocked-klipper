@@ -6701,9 +6701,28 @@ class Box:
             "buffer retract (%s)" % context,
         )
 
-    def activate_tracking(self, slot):
+    def activate_tracking(self, slot, prepared_source=False):
         driver, address, local = self._driver_for_slot(slot)
+        source = self._runout_print_source if prepared_source else None
+        if source is not None:
+            epoch, owner, material, color = source
+            # Only the no-op change of a verified prepared path can carry
+            # the already consumed material across a tracking renewal.
+            if (epoch != self.change_engine._print_epoch()
+                    or not self.change_engine._is_print_active()
+                    or self.runout_active or self.tracking_owner != owner
+                    or owner.address != address or owner.slot != slot
+                    or self.path_owner != slot):
+                source = None
         self._set_tracking(driver, address, local, "enable CFS tracking")
+        if (source is not None and self._runout_print_source == source
+                and epoch == self.change_engine._print_epoch()
+                and self.change_engine._is_print_active()
+                and self.tracking_owner is not None
+                and self.tracking_owner.address == address
+                and self.tracking_owner.slot == self.path_owner == slot):
+            self._runout_print_source = (
+                epoch, self.tracking_owner, material, color)
         self.enable_filament_sensor()
         self.snapshot = replace(
             self.snapshot,

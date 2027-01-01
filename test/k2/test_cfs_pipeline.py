@@ -718,6 +718,72 @@ class CFSPipelineTests(unittest.TestCase):
         self.box._reset_runout_defer()
         self.assertIsNone(self.box._runout_print_source)
 
+    def test_duplicate_prepared_tool_retains_runout_identity(self):
+        command = self.configure_hotend()
+        stats = self.printer.objects['print_stats']
+        stats.state, stats.print_start_time = 'printing', 100.
+        stats.info_current_layer = 1
+        engine = self.box.change_engine
+        profile = dict(material='PLA', color='#C12E1F', target_temp=220)
+        self.box.set_profile(0, profile)
+        self.box.set_profile(3, profile)
+        self.controller.slot_mask = 0b1001
+        self.box.rfid_presence[1] = 0b1001
+        engine.mapping_filename = 'mapped.gcode'
+        engine.tool_map = {1: 0, 2: 2}
+        engine.change(command, 0, flush=True, logical_tool=1)
+        original = self.box._runout_print_source
+        self.assertEqual(original[1], self.box.tracking_owner)
+        # The file repeats T1 after its normal initial preparation. This
+        # really re-arms the same CFS lane and renews its tracking owner.
+        engine.change(command, 0, flush=True, logical_tool=1)
+        current = self.box._runout_print_source
+        self.assertNotEqual(original[1], self.box.tracking_owner)
+        self.assertEqual(current, (original[0], self.box.tracking_owner,
+                                   original[2], original[3]))
+        self.assertIn(
+            mock.call('T1 (CFS unit 1, slot 1) already loaded and primed'),
+            command.respond_info.call_args_list)
+        # The controller returns real six-byte RS485 status and inlet mask
+        # replies, including the outgoing inlet becoming empty mid-print.
+        del self.box.read_live_state
+        self.controller.slot_mask = 0b1000
+        self.controller.state_status = protocol.STATUS_RUNOUT
+        live = self.box.read_live_state()
+        self.assertEqual(self.box._runout_status(
+            self.box._slot_statuses(live), live)['chain'], [3])
+        self.assertEqual(self.box.runout_recovery()['target_slot'], 3)
+        self.box.store.set_setting('rfid_insert_reading_enabled', False)
+        self.controller.slot_mask = 0b1001
+        self.box.read_live_state()
+        self.assertEqual(self.box._runout_profile_editable_slots(), [0])
+        self.box.set_profile(0, dict(material='PETG', color='#00FF00'))
+        self.assertEqual(self.box.runout_recovery()['target_slot'], 3)
+        self.controller.sensor = self.controller.path_present = False
+        self.box._printhead_cleared()
+        self.assertEqual(self.box.runout_recovery()['target_slot'], 3)
+
+    def test_tracking_renewal_without_prepared_identity_cannot_rebind(self):
+        command = self.configure_hotend()
+        stats = self.printer.objects['print_stats']
+        stats.state, stats.print_start_time = 'printing', 100.
+        self.box.set_profile(0, dict(material='PLA', color='#C12E1F'))
+        self.box.change_engine.change(command, 0, flush=True)
+        original = self.box._runout_print_source
+        # A generic renewal is not the verified already-prepared T branch.
+        self.box.activate_tracking(0)
+        self.assertEqual(self.box._runout_print_source, original)
+        self.box.activate_tracking(0, prepared_source=True)
+        self.assertEqual(self.box._runout_print_source, original)
+        # A different print never inherits a prior print's identity even
+        # if its captured owner is otherwise the same lane.
+        self.box._runout_print_source = (original[0], self.box.tracking_owner,
+                                       original[2], original[3])
+        previous = self.box._runout_print_source
+        stats.print_start_time = 200.
+        self.box.activate_tracking(0, prepared_source=True)
+        self.assertEqual(self.box._runout_print_source, previous)
+
     def test_runout_without_matching_candidate_keeps_same_slot_resume(self):
         command = self.configure_hotend()
         stats = self.printer.objects['print_stats']
