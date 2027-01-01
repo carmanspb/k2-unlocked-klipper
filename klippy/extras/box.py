@@ -2621,6 +2621,7 @@ class Box:
         slot = gcmd.get_int(
             "SLOT", 0, minval=0, maxval=MAX_ADDRESSES * SLOTS_PER_BOX - 1
         )
+        self.change_engine.illuminate_filament_service()
         try:
             already_loaded = self.physical_load(slot)
         except Exception as exc:
@@ -2788,7 +2789,7 @@ class Box:
         try:
             if self.unload_after_print_enabled:
                 self.change_engine.unload(
-                    gcmd, cfs_only=True, cool_nozzle=False)
+                    gcmd, cfs_only=True, cool_nozzle=False, user_service=False)
         finally:
             self.gcode.run_script_from_command("M104 S0")
 

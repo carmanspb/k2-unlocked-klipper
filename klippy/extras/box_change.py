@@ -483,6 +483,17 @@ class BoxChangeEngine:
             )
             return False
 
+    def illuminate_filament_service(self):
+        """Light manual nozzle service without overriding later user control."""
+        if self.printer.lookup_object("output_pin chamber_led", None) is None:
+            return
+        try:
+            self.gcode.run_script_from_command("SET_PIN PIN=chamber_led VALUE=1")
+        except self.printer.command_error:
+            # A failed optional light must not prevent filament service or
+            # prevent the printer from capturing a manual/fault pause.
+            logging.warning("Unable to illuminate filament service", exc_info=True)
+
     def select_slot(self, gcmd, slot, flush=True, chute_flush_volume=None):
         """Load a physical slot, whatever the print's map says."""
         return self.change(
@@ -759,6 +770,8 @@ class BoxChangeEngine:
             )
         else:
             shown, shown_tool = None, None
+        if manual_load:
+            self.illuminate_filament_service()
         self._op_start(
             (
                 request.kind
@@ -856,7 +869,7 @@ class BoxChangeEngine:
 
     def unload(
         self, gcmd, manual=False, cfs_only=False, expected_slot=None,
-        cool_nozzle=True, partial_recovery_slot=None,
+        cool_nozzle=True, partial_recovery_slot=None, user_service=True,
     ):
         """Complete user-facing unload for physical or external filament.
 
@@ -901,6 +914,8 @@ class BoxChangeEngine:
             raise gcmd.error(
                 "Printhead filament sensor state is unavailable"
             )
+        if user_service:
+            self.illuminate_filament_service()
         self._op_start(
             "unload",
             live.loaded_slot,
@@ -1473,6 +1488,7 @@ class BoxChangeEngine:
         }
 
     def capture_pause(self, _gcmd=None):
+        self.illuminate_filament_service()
         self.pause_retract = None
         self.pause_prime_completed = False
         self.pause_service_needs_clean = False
