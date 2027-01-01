@@ -995,14 +995,15 @@ class CFSLifecycleTests(unittest.TestCase):
         self.box.address_manager.enumerate = mock.Mock(return_value=(
             SimpleNamespace(errors=(), online={}, known={})))
         self.box._initialize_rfid = mock.Mock()
+        self.box.next_idle_snapshot = 105.
         self.printer.send_event('serial_485:ready')
         self.printer.reactor.callbacks[-1](100.)
         self.assertTrue(self.box.drivers_ready)
         self.assertTrue(self.box.klippy_ready)
         self.assertEqual(self.box.path_owner, 2)
-        self.assertNotEqual(
-            self.printer.reactor.timers[self.box.poll_timer],
-            self.printer.reactor.NEVER)
+        self.assertEqual(self.box.next_idle_snapshot, 0.)
+        self.assertEqual(self.printer.reactor.timers[self.box.poll_timer],
+                         self.printer.reactor.NOW)
 
     def test_klipper_disconnect_still_clears_terminal_state(self):
         self.box.klippy_ready = True

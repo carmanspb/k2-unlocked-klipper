@@ -49,7 +49,8 @@ class StartupTests(unittest.TestCase):
         self.sd.cmd_SDCARD_PRINT_FILE(self.cmd)
         self.sd.do_resume.assert_called_once()
 
-    def sample(self, delay=0., *, preloading=(), conflict=False, fault=None):
+    def sample(self, delay=0., *, preloading=(), conflict=False, fault=None,
+               poll=False):
         self.printer.reactor.now += delay
         replies = {}
         for address in self.box.drivers:
@@ -66,11 +67,71 @@ class StartupTests(unittest.TestCase):
                                   return_value=(False, None)):
             for driver in self.box.drivers.values():
                 driver.query_buffer = mock.Mock(return_value=None)
-            self.box.read_live_state(strict=False)
+            if poll:
+                self.box._poll(self.printer.reactor.now)
+            else:
+                self.box.read_live_state(strict=False)
         return self.box.get_status(0.)
+
+    def test_initial_poll_is_due_when_both_ready_in_either_order(self):
+        for count in (0, 1, 4):
+            for ready_first in (False, True):
+                with self.subTest(count=count, ready_first=ready_first):
+                    self.setUp()
+                    b, reactor = self.box, self.printer.reactor
+                    # A previous transport epoch's idle deadline must not
+                    # turn this into a presence-only first poll.
+                    b.next_idle_snapshot = reactor.now + box.IDLE_POLL
+                    with mock.patch.object(b, 'read_live_state') as read:
+                        if ready_first:
+                            b._klippy_ready()
+                        else:
+                            self.enumerate_units(count)
+                        self.assertEqual(reactor.timers[b.poll_timer],
+                                         reactor.NEVER)
+                        if ready_first:
+                            self.enumerate_units(count)
+                        else:
+                            b._klippy_ready()
+                        self.assertEqual(reactor.timers[b.poll_timer],
+                                         reactor.NOW)
+                        self.assertEqual(b.next_idle_snapshot, 0.)
+                        read.assert_not_called()
+                    self.assertEqual(reactor.now, 100.)
+                    status = self.sample(poll=True)
+                    self.assertTrue(status['data_ready'])
+                    self.assertEqual(status['cfs_ready'], count == 0)
+                    if count:
+                        self.assertFalse(self.sample(5.)['cfs_ready'])
+                        self.assertTrue(self.sample(5.)['cfs_ready'])
+
+    def test_first_poll_yields_to_exclusive_operation(self):
+        self.box._klippy_ready()
+        self.enumerate_units(2)
+        self.box.operation_depth = 1
+        with mock.patch.object(self.box, 'read_live_state') as read:
+            self.assertEqual(self.box._poll(100.), 100.25)
+            read.assert_not_called()
+        self.assertFalse(self.box.get_status(0.)['cfs_ready'])
+        self.box.operation_depth = 0
+        self.assertFalse(self.sample(.25, poll=True)['cfs_ready'])
+        self.assertFalse(self.sample(5.)['cfs_ready'])
+        self.assertTrue(self.sample(5.)['cfs_ready'])
+
+    def test_disconnect_during_ready_event_does_not_arm_stale_poll(self):
+        self.box._klippy_ready()
+        self.printer.register_event_handler('box:ready',
+                                            self.box._transport_disconnect)
+        self.enumerate_units(1)
+        self.assertFalse(self.box.drivers_ready)
+        self.assertEqual(self.printer.reactor.timers[self.box.poll_timer],
+                         self.printer.reactor.NEVER)
 
     def test_two_units_delayed_preload_blocks_until_stable(self):
         self.enumerate_units(2)
+        self.box._klippy_ready()
+        self.assertEqual(self.printer.reactor.timers[self.box.poll_timer],
+                         self.printer.reactor.NOW)
         status = self.sample()
         self.assertTrue(status['driver_ready'])
         self.assertTrue(status['data_ready'])
