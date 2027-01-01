@@ -575,7 +575,8 @@ class CFSLifecycleTests(unittest.TestCase):
         self.box._install_runout_source_observer(103.)
         self.assertIs(helper._runout_event_handler, first_handler)
         helper.note_filament_present(103., False)
-        self.assertTrue(self.box.runout_defer_active)
+        self.assertTrue(self.box._sensor_runout_cfs)
+        self.assertFalse(self.box.runout_defer_active)
         self.box._printhead_cleared.assert_called_once()
         self.box.cancel_runout_defer()
         self.assertFalse(self.box.runout_defer_active)
@@ -745,7 +746,21 @@ class CFSLifecycleTests(unittest.TestCase):
         self.printer.gcode.run_script_from_command.assert_called_once_with(
             'PAUSE\n_RUNOUT_REFILL\nM400')
 
-    def install_deferred_runout_sensor(self, external=False):
+    def test_external_runout_with_cfs_attached_preserves_stock_pause(self):
+        self.box.drivers = {1: mock.Mock()}
+        self.box.last_loaded_slot = self.box.external_slot
+        helper, _ = self.install_deferred_runout_sensor(
+            external=True, distance=0., dispatch=False, stock_pause=True)
+        self.assertFalse(self.box._sensor_runout_cfs)
+        self.assertFalse(self.box.runout_defer_active)
+        self.printer.reactor.callbacks.pop()(103.)
+        pause = self.printer.objects['pause_resume']
+        pause.send_pause_command.assert_called_once()
+        self.printer.gcode.run_script_from_command.assert_called_once_with(
+            'PAUSE\n_RUNOUT_REFILL\nM400')
+
+    def install_deferred_runout_sensor(self, external=False, distance=50.,
+                                        dispatch=True, stock_pause=False):
         if not external:
             self.box.drivers = {1: mock.Mock()}
         printer = self.printer
@@ -768,12 +783,14 @@ class CFSLifecycleTests(unittest.TestCase):
         helper._handle_ready()
         printer.objects[section] = SimpleNamespace(runout_helper=helper)
         self.box._printhead_cleared = mock.Mock()
-        self.box.runout_defer_distance = 50.
+        self.box.runout_defer_distance = distance
+        helper.runout_pause = stock_pause
         extruder = printer.objects['toolhead'].get_extruder()
         extruder.find_past_position.return_value = 100.
         self.box._install_runout_source_observer(103.)
         helper.note_filament_present(103., False)
-        printer.reactor.callbacks.pop()(103.)
+        if dispatch:
+            printer.reactor.callbacks.pop()(103.)
         return helper, extruder
 
     def test_stale_sensor_callback_does_not_cancel_replacement_runout(self):
@@ -794,7 +811,7 @@ class CFSLifecycleTests(unittest.TestCase):
             self.assertIs(self.box._deferred_runout_handler, current_handler)
 
     def test_runout_distance_fallback_counts_executed_net_extrusion(self):
-        helper, extruder = self.install_deferred_runout_sensor()
+        helper, extruder = self.install_deferred_runout_sensor(stock_pause=True)
         extruder.find_past_position.return_value = 80.
         self.assertLess(self.box._poll_deferred_runout(104.),
                         self.printer.reactor.NEVER)
@@ -805,20 +822,111 @@ class CFSLifecycleTests(unittest.TestCase):
         self.assertEqual(self.box._poll_deferred_runout(106.),
                          self.printer.reactor.NEVER)
         self.printer.gcode.run_script_from_command.assert_called_once_with(
-            'BOX_RUNOUT_CHECK\nM400')
+            'BOX_RUNOUT_CHECK')
         self.assertFalse(self.box.runout_defer_active)
+        pause = self.printer.objects['pause_resume']
+        pause.send_pause_command.assert_not_called()
 
     def test_infill_dispatch_cancels_distance_fallback(self):
         helper, extruder = self.install_deferred_runout_sensor()
-        self.printer.gcode.run_script.side_effect = (
-            lambda script: self.box.cancel_runout_defer())
         self.box._observe_sd_line(';TYPE:Internal infill')
-        self.printer.gcode.run_script.assert_called_once_with(
+        self.printer.gcode.run_script_from_command.assert_called_once_with(
             'BOX_RUNOUT_CHECK')
         extruder.find_past_position.return_value = 200.
         self.assertEqual(self.box._poll_deferred_runout(104.),
                          self.printer.reactor.NEVER)
-        self.assertEqual(self.printer.gcode.run_script.call_count, 1)
+        self.assertEqual(
+            self.printer.gcode.run_script_from_command.call_count, 1)
+
+    def test_zero_distance_cfs_runout_never_prepause_or_double_dispatch(self):
+        helper, _ = self.install_deferred_runout_sensor(
+            distance=0., dispatch=False, stock_pause=True)
+        stats = self.printer.objects['print_stats']
+        pause = self.printer.objects['pause_resume']
+        callback = self.printer.reactor.callbacks.pop()
+        self.assertFalse(self.box.runout_defer_active)
+        # The sparse marker can be processed while the stock callback waits.
+        self.box._observe_sd_line(';TYPE:Sparse infill')
+        self.printer.gcode.run_script_from_command.assert_not_called()
+        self.box.change_engine.runout = mock.Mock(return_value=True)
+        self.printer.gcode.run_script_from_command.side_effect = (
+            lambda script: self.box.cmd_runout(mock.Mock()))
+        callback(103.)
+        self.box._observe_sd_line(';TYPE:Sparse infill')
+        self.printer.gcode.run_script_from_command.assert_called_once_with(
+            'BOX_RUNOUT_CHECK')
+        self.box.change_engine.runout.assert_called_once()
+        pause.send_pause_command.assert_not_called()
+        self.assertEqual(stats.state, 'printing')
+        self.assertFalse(pause.is_paused)
+        self.assertLess(helper.min_event_systime, self.printer.reactor.NEVER)
+
+    def test_sparse_dispatch_claims_before_queued_stock_callback(self):
+        helper, _ = self.install_deferred_runout_sensor(
+            dispatch=False, stock_pause=True)
+        pause = self.printer.objects['pause_resume']
+        callback = self.printer.reactor.callbacks.pop()
+        from contextlib import contextmanager
+        @contextmanager
+        def mutex():
+            # The stock callback runs while sparse infill is waiting for
+            # the G-code mutex, exactly where the pre-pause used to win.
+            callback(103.)
+            yield
+        self.printer.gcode.get_mutex.return_value = mutex()
+        self.box._observe_sd_line(';TYPE:Sparse infill')
+        self.printer.gcode.run_script_from_command.assert_called_once_with(
+            'BOX_RUNOUT_CHECK')
+        pause.send_pause_command.assert_not_called()
+        self.assertFalse(self.box.runout_defer_active)
+        self.assertLess(helper.min_event_systime, self.printer.reactor.NEVER)
+
+    def test_cfs_dispatch_respects_pause_or_cancel_at_mutex(self):
+        from contextlib import contextmanager
+        for action in ('pause', 'cancel'):
+            with self.subTest(action=action):
+                pause = self.printer.objects['pause_resume']
+                pause.pause_command_sent = pause.cancel_request_pending = False
+                helper, _ = self.install_deferred_runout_sensor(
+                    distance=0., dispatch=False, stock_pause=True)
+                callback = self.printer.reactor.callbacks.pop()
+                self.printer.gcode.run_script_from_command.reset_mock()
+                @contextmanager
+                def mutex():
+                    if action == 'pause':
+                        pause.pause_command_sent = True
+                    else:
+                        pause.cancel_request_pending = True
+                    yield
+                self.printer.gcode.get_mutex.return_value = mutex()
+                callback(103.)
+                self.printer.gcode.run_script_from_command.assert_not_called()
+                pause.send_pause_command.assert_not_called()
+                self.assertLess(helper.min_event_systime,
+                                self.printer.reactor.NEVER)
+
+    def test_service_sensor_edge_cannot_start_second_runout(self):
+        helper, _ = self.install_deferred_runout_sensor(
+            distance=0., dispatch=False, stock_pause=True)
+        callback = self.printer.reactor.callbacks.pop()
+        self.box.change_engine.runout = mock.Mock(return_value=True)
+        def command(script):
+            self.box.change_engine.pending = SimpleNamespace(
+                runout_recovery=True)
+            # A later sensor callback during service must not reset the
+            # ownership of the first automatic runout.
+            self.box._handle_filament_runout(104., 'filament_sensor')
+            helper._runout_event_handler(
+                104., self.printer.objects['print_stats'].print_start_time)
+            self.box.change_engine.pending = None
+            return self.box.cmd_runout(mock.Mock())
+        self.printer.gcode.run_script_from_command.side_effect = command
+        callback(103.)
+        self.printer.gcode.run_script_from_command.assert_called_once_with(
+            'BOX_RUNOUT_CHECK')
+        self.box.change_engine.runout.assert_called_once()
+        pause = self.printer.objects['pause_resume']
+        pause.send_pause_command.assert_not_called()
 
     def test_transport_loss_pauses_without_erasing_job_recovery(self):
         engine = self.box.change_engine
