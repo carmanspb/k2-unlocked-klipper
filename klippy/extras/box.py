@@ -1470,10 +1470,10 @@ class Box:
         self.last_fatal_reason = "CFS transport disconnected"
         self.spoolman_generation += 1
         self.spoolman_tokens.clear()
-        self.spoolman_unresolved.clear()
         self.rfid_manual_refill.clear()
         self.serial = None
         self.rfid_busy.clear()
+        self.spoolman_unresolved.clear()
         self.rfid_forced = ()
         # Nothing is polled after this; report no data rather than the last.
         self.drivers_ready = False
