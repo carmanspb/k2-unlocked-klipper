@@ -3036,8 +3036,9 @@ class Box:
             # The generation above invalidates a result already in flight.
             self._clear_rfid_watch(slot)
             self.rfid_manual_refill.add(slot)
-        if external_changed:
-            self.unknown_rfid.pop(EXTERNAL_PROFILE_KEY, None)
+        if self.is_physical_slot(slot) or external_changed:
+            # An explicitly saved profile supersedes unmapped RFID metadata.
+            self.unknown_rfid.pop(self._runtime_slot_key(slot), None)
 
     def cmd_slot_set(self, gcmd):
         slot = gcmd.get_int(

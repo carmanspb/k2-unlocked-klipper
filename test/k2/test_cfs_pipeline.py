@@ -718,16 +718,19 @@ class CFSPipelineTests(unittest.TestCase):
         self.box._reset_runout_defer()
         self.assertIsNone(self.box._runout_print_source)
 
-    def _automatic_replacement_after_tail(self, change_target):
+    def _automatic_replacement_after_tail(self, change_target,
+                                          before_print=None):
         command = self.configure_hotend()
         stats = self.printer.objects['print_stats']
-        stats.state, stats.print_start_time = 'printing', 100.
         engine = self.box.change_engine
         profile = dict(material='PLA', color='#111111', target_temp=220)
         self.controller.slot_mask = 0b11
         self.box.rfid_presence[1] = 0b11
         self.box.set_profile(0, profile)
         self.box.set_profile(1, profile)
+        if before_print is not None:
+            before_print()
+        stats.state, stats.print_start_time = 'printing', 100.
         engine.mapping_filename = 'mapped.gcode'
         engine.tool_map = {0: 0}
         engine.change(command, 0, flush=True, logical_tool=0)
@@ -898,6 +901,25 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertFalse(self._automatic_replacement_after_tail(prior_lookup))
         self.assertEqual(self.controller.stages, [])
         self.assertEqual(self.box.change_engine.tool_map, {0: 0})
+
+    def test_automatic_replacement_explicitly_saved_unmapped_rfid(self):
+        def manual_save():
+            self.box._record_unknown_rfid(
+                1, 'UNKNOWN', 'UNKNOWN', 'R' * 40, {'mat_id': 'UNKNOWN'})
+            self.box.save_manual_profile(
+                1, dict(material='PLA', color='#111111'))
+        self.assertTrue(self._automatic_replacement_after_tail(
+            lambda: None, before_print=manual_save))
+        self.assertNotIn(1, self.box.unknown_rfid)
+        self.assertIn(4, self.controller.stages)
+
+    def test_automatic_replacement_unmapped_rfid_not_manually_saved(self):
+        def unresolved():
+            self.box._record_unknown_rfid(
+                1, 'UNKNOWN', 'UNKNOWN', 'R' * 40, {'mat_id': 'UNKNOWN'})
+        self.assertFalse(self._automatic_replacement_after_tail(
+            lambda: None, before_print=unresolved))
+        self.assertEqual(self.controller.stages, [])
 
     def test_automatic_replacement_removed_before_feed_stage(self):
         def remove_after_stage_zero():
