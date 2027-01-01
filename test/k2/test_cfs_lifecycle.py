@@ -342,6 +342,11 @@ class CFSLifecycleTests(unittest.TestCase):
             self.box._handle_slot_events(1, (3, 0, 0, 0))
             apply.assert_called_once()
         self.assertFalse(self.box.get_status(1)["slots"][0]["rfid_pending"])
+        self.box.set_profile(0, dict(material="PLA", color="#ABCDEF"))
+        driver.query_rfid_records.reset_mock()
+        self.box._handle_slot_events(1, (1, 0, 0, 0))
+        driver.query_rfid_records.assert_not_called()
+        self.assertEqual(self.box.profile(0)["color"], "#ABCDEF")
 
     def test_insertion_read_tracks_busy_record_and_clears_on_removal(self):
         driver = mock.Mock()
@@ -489,6 +494,39 @@ class CFSLifecycleTests(unittest.TestCase):
         self.box.set_profile(3, dict(material="PETG", color="#123456"))
         self.box._reconcile_presence(1, 9)
         self.assertEqual(self.box.profile(3)["material"], "PETG")
+
+    def test_duplicate_insertion_after_manual_profile_is_not_new_spool(self):
+        self.box.drivers = {1: mock.Mock()}
+        self.box.box_ids = {1: bytes(range(12))}
+        self.box.store.set_setting("rfid_insert_reading_enabled", False)
+        self.box._reconcile_presence(1, 0)
+        self.box._reconcile_presence(1, 1)
+        self.box.save_manual_profile(
+            0, dict(material="PLA", color="#C12E1F"))
+        for _ in range(2):
+            self.box._handle_slot_events(1, (1, 0, 0, 0))
+            self.assertEqual(self.box.profile(0)["color"], "#C12E1F")
+        # A removal/reinsertion can happen entirely between mask samples.
+        self.box._handle_slot_events(1, (2, 0, 0, 0))
+        self.box._handle_slot_events(1, (1, 0, 0, 0))
+        self.assertFalse(self.box.profile(0)["material"])
+
+    def test_duplicate_insertion_after_no_tag_and_manual_profile(self):
+        self.box.drivers = {1: mock.Mock()}
+        self.box.box_ids = {1: bytes(range(12))}
+        self.box.store.set_setting("rfid_insert_reading_enabled", True)
+        with mock.patch.object(self.box, "_query_rfid_sample",
+                               return_value=("none", None)) as read:
+            self.box._reconcile_presence(1, 0)
+            self.box._reconcile_presence(1, 1)
+            self.assertEqual(self.box._read_rfid_result(0), "none")
+            self.assertNotIn(0, self.box.rfid_pending)
+            self.box.save_manual_profile(
+                0, dict(material="PETG", color="#123456"))
+            read.reset_mock()
+            self.box._handle_slot_events(1, (1, 0, 0, 0))
+            read.assert_not_called()
+        self.assertEqual(self.box.profile(0)["color"], "#123456")
 
     def test_insertion_without_tag_does_not_restore_old_color(self):
         driver = mock.Mock()
