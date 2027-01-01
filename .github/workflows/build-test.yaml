@@ -70,6 +70,20 @@ jobs:
         KLIPPER_CI_REUSE_VENV: ${{ steps.python-env.outputs.cache-hit }}
       run: ./scripts/ci-install.sh
 
+    - name: Check out Hardware Bus test provider
+      uses: actions/checkout@v5
+      with:
+        repository: carmanspb/k2-unlocked-hardware-bus
+        ref: ${{ (github.base_ref == 'main' || github.ref_name == 'main') && 'main' || 'develop' }}
+        path: .hardware-bus-checkout
+        persist-credentials: false
+
+    - name: Build native Hardware Bus test daemon
+      run: |
+        make -C .hardware-bus-checkout all build/recovery-v1.conf
+        echo "K2_BUS_BIN=$GITHUB_WORKSPACE/.hardware-bus-checkout/build/k2-hardware-bus" >> "$GITHUB_ENV"
+        echo "K2_BUS_POLICY=$GITHUB_WORKSPACE/.hardware-bus-checkout/build/recovery-v1.conf" >> "$GITHUB_ENV"
+
     - name: Test
       run: ./scripts/ci-build.sh 2>&1
 

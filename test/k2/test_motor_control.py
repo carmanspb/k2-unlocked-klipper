@@ -215,8 +215,16 @@ class Printer:
         self.objects["stepper_enable"].get_status.return_value = {
             "steppers": {"stepper_x": False, "extruder": False}}
         self.objects["pins"] = mock.Mock()
-        self.objects["pins"].setup_pin.side_effect = (
-            lambda *a: mock.Mock(get_mcu=lambda: self.objects["mcu"]))
+        gpio_levels = {}
+        def setup_pin(_kind, desc):
+            oid = len(gpio_levels)
+            gpio_levels[oid] = 0
+            pin = mock.Mock(get_mcu=lambda: self.objects["mcu"], _oid=oid)
+            invert = desc.startswith("!")
+            pin.set_digital.side_effect = lambda when, value: gpio_levels.__setitem__(
+                oid, value ^ invert)
+            return pin
+        self.objects["pins"].setup_pin.side_effect = setup_pin
         self.objects["pins"].parse_pin.side_effect = (
             lambda desc, **kw: {
                 "invert": desc.startswith("!"),
@@ -227,13 +235,19 @@ class Printer:
         self.objects["mcu"] = mock.Mock()
         self.objects["mcu"].estimated_print_time.side_effect = lambda t: t
         query = self.objects["mcu"].lookup_query_command.return_value
-        query.send.return_value = {"status": 0}
+        query.send.side_effect = lambda args: {"status": gpio_levels[args[0]]}
         self.nozzle = self.objects["mcu nozzle_mcu"] = Nozzle(
             self, self.firmware)
         bus = self.objects["serial_485 serial485"] = mock.Mock()
         bus.cmd_send_data_with_response.side_effect = (
             lambda packet, timeout=1., attempts=1:
             self.firmware.reply(packet))
+        bus.send_periodic_protection.side_effect = (
+            lambda packet, timeout: bus.cmd_send_data_with_response(
+                packet, timeout, attempts=1))
+        bus.send_event_protection.side_effect = (
+            lambda packet, timeout: bus.cmd_send_data_with_response(
+                packet, timeout, attempts=1))
         bus._status_fields.return_value = {"connected": True}
         bus.priority_requests.side_effect = nullcontext
 
@@ -251,6 +265,10 @@ class Printer:
 
     def register_event_handler(self, name, callback):
         self.events.setdefault(name, []).append(callback)
+
+    def send_event(self, name, *args):
+        for callback in self.events.get(name, []):
+            callback(*args)
 
     def get_state_message(self):
         return self.state, self.state
@@ -355,6 +373,8 @@ class ProtocolTests(unittest.TestCase):
             0x82, 0x11, b"\x02")
         with self.assertRaisesRegex(RuntimeError, "ack mismatch"):
             motor.MotorFirmwareClient(transport).set_stall_mode(0x82, 1)
+        # Invalid semantic ACK is not safe proof that a write did not happen.
+        self.assertEqual(transport.send.call_count, 1)
 
 
 class HostTests(unittest.TestCase):
@@ -383,7 +403,10 @@ class HostTests(unittest.TestCase):
                 ('test', mock.Mock(side_effect=RuntimeError('failure'))),)):
             ctl._startup_handler(self.printer.reactor.monotonic())
         self.assertIsNone(ctl.startup_completion_token())
-        self.printer.send_event.assert_not_called()
+        self.assertEqual(self.printer.send_event.call_args_list, [
+            mock.call("motor_control:bus_strap_state", "invalidated"),
+            mock.call("motor_control:bus_strap_state", "invalidated")])
+        self.printer.send_event.reset_mock()
         ctl.auto_retry = False
         with mock.patch.object(ctl, '_startup_steps', return_value=(
                 ('test', mock.Mock(side_effect=RuntimeError('failure'))),)):
@@ -396,6 +419,9 @@ class HostTests(unittest.TestCase):
         self.printer.send_event.reset_mock()
         ctl._reset_startup_state()
         self.assertIsNone(ctl.startup_completion_token())
+        self.printer.send_event.assert_called_once_with(
+            "motor_control:bus_strap_state", "invalidated")
+        self.printer.send_event.reset_mock()
         with mock.patch.object(ctl, '_startup_steps', return_value=()):
             ctl._startup_handler(self.printer.reactor.monotonic())
         self.assertTrue(ctl.is_ready)
@@ -404,6 +430,118 @@ class HostTests(unittest.TestCase):
             'motor_control:startup_settled')
         ctl._handle_shutdown()
         self.assertIsNone(ctl.startup_completion_token())
+
+    def test_automatic_startup_waits_for_actual_mcu_motion_boundary(self):
+        ctl = self.control
+        reactor = self.printer.reactor
+        toolhead = self.printer.objects["toolhead"]
+        # The ready callback can precede a reserved print-time watermark.
+        # It is not a serial motor failure and must not consume a retry.
+        toolhead.check_busy.side_effect = lambda now: (100.25, now, True)
+        ctl._handle_serial485_ready()
+        generation = ctl._startup_generation
+        before = list(self.printer.firmware.requests)
+        self.assertAlmostEqual(ctl._startup_handler(100.), 100.25)
+        self.assertEqual(ctl._startup_auto_retry_count, 0)
+        self.assertEqual(ctl._startup_step_index, 0)
+        self.assertEqual(ctl._startup_generation, generation)
+        self.assertEqual(ctl._startup_error, "")
+        self.assertEqual(self.printer.firmware.requests, before)
+        self.assertFalse(ctl.pin_manager._strapped)
+        toolhead.flush_step_generation.assert_not_called()
+        self.printer.gcode.respond_info.assert_not_called()
+        # A fresh watermark can move during the first wait. Recompute the
+        # boundary from actual current facts, with no periodic fixed delay.
+        reactor.now = 100.25
+        toolhead.check_busy.side_effect = lambda now: (100.4, now, True)
+        self.assertAlmostEqual(ctl._startup_handler(100.25), 100.4)
+        self.assertEqual(ctl._startup_auto_retry_count, 0)
+        self.assertEqual(self.printer.firmware.requests, before)
+        reactor.now = 100.4
+        for _ in range(20):
+            if ctl._startup_handler(reactor.monotonic()) == reactor.NEVER:
+                break
+        self.assertTrue(ctl.is_ready, ctl._startup_error)
+        self.assertEqual(ctl._startup_auto_retry_count, 0)
+        self.assertIn("attempt 1", self.printer.gcode.respond_info.call_args.args[0])
+        self.assertIsNone(ctl._startup_motion_waiting)
+
+    def test_automatic_startup_boundary_does_not_authorize_motion(self):
+        # Each variant must retain the original failure semantics and
+        # never transmit or manipulate motor discovery pins.
+        for block in ("lookahead", "enabled", "printing", "paused", "homing", "cleanup"):
+            with self.subTest(block=block):
+                printer = Printer()
+                ctl = motor.MotorControl(make_config(printer))
+                for callback in printer.nozzle.callbacks:
+                    callback()
+                ctl.auto_retry = False
+                printer.objects["toolhead"].check_busy.return_value = (
+                    101., 100., block != "lookahead")
+                if block == "enabled":
+                    printer.objects["stepper_enable"].get_status.return_value = {
+                        "steppers": {"stepper_x": True}}
+                if block in ("printing", "paused"):
+                    stats = printer.objects["print_stats"] = mock.Mock()
+                    stats.get_status.return_value = {"state": block}
+                if block == "homing":
+                    ctl.is_homing = True
+                ctl._handle_serial485_ready()
+                if block == "cleanup":
+                    ctl._fault_cleanup_pending = True
+                before = list(printer.firmware.requests)
+                self.assertEqual(ctl._startup_handler(100.), printer.reactor.NEVER)
+                self.assertFalse(ctl.is_ready)
+                self.assertTrue(ctl._startup_complete)
+                self.assertEqual(printer.firmware.requests, before)
+                self.assertFalse(ctl.pin_manager._strapped)
+                self.assertIsNone(ctl._startup_motion_waiting)
+
+    def test_startup_boundary_rechecks_authority_before_first_motor_io(self):
+        ctl = self.control
+        ctl.auto_retry = False
+        toolhead = self.printer.objects["toolhead"]
+        toolhead.check_busy.side_effect = lambda now: (100.25, now, True)
+        ctl._handle_serial485_ready()
+        self.assertAlmostEqual(ctl._startup_handler(100.), 100.25)
+        self.printer.reactor.now = 100.25
+        stats = self.printer.objects["print_stats"] = mock.Mock()
+        stats.get_status.return_value = {"state": "printing"}
+        before = list(self.printer.firmware.requests)
+        self.assertEqual(ctl._startup_handler(100.25), self.printer.reactor.NEVER)
+        self.assertFalse(ctl.is_ready)
+        self.assertIn("during a print", ctl._startup_error)
+        self.assertEqual(self.printer.firmware.requests, before)
+        self.assertFalse(ctl.pin_manager._strapped)
+
+    def test_startup_boundary_restart_cancels_before_pin_ownership(self):
+        ctl = self.control
+        toolhead = self.printer.objects["toolhead"]
+        toolhead.check_busy.return_value = (101., 100., True)
+        ctl._handle_serial485_ready()
+        before = list(self.printer.firmware.requests)
+        self.assertAlmostEqual(ctl._startup_handler(100.), 101.)
+        self.assertIsNone(ctl._startup_step_completion)
+        ctl._handle_request_restart(100.)
+        self.assertEqual(self.printer.reactor.timers[ctl._startup_timer],
+                         self.printer.reactor.NEVER)
+        self.assertEqual(ctl._startup_handler(101.), self.printer.reactor.NEVER)
+        self.assertFalse(ctl.pin_manager._strapped)
+        self.assertEqual(self.printer.firmware.requests, before)
+        self.assertEqual(ctl._startup_auto_retry_count, 0)
+
+    def test_startup_boundary_shutdown_cancels_before_pin_ownership(self):
+        ctl = self.control
+        toolhead = self.printer.objects["toolhead"]
+        toolhead.check_busy.return_value = (101., 100., True)
+        ctl._handle_serial485_ready()
+        before = list(self.printer.firmware.requests)
+        self.assertAlmostEqual(ctl._startup_handler(100.), 101.)
+        ctl._handle_shutdown()
+        self.assertIsNone(ctl._startup_motion_waiting)
+        self.assertEqual(ctl._startup_handler(101.), self.printer.reactor.NEVER)
+        self.assertFalse(ctl.pin_manager._strapped)
+        self.assertEqual(self.printer.firmware.requests, before)
 
     def test_cold_start_initializes_all_axes_without_flash_writes(self):
         self.start()
@@ -474,7 +612,12 @@ class HostTests(unittest.TestCase):
             if not running_step and not self.control._startup_complete:
                 running_step = True
                 try:
-                    self.control._startup_handler(deadline)
+                    # The real reactor completion wakes on terminal startup,
+                    # rather than requiring multiple polling pauses. The
+                    # host test double advances actual pending startup stages.
+                    for _ in range(20):
+                        if self.control._startup_handler(deadline) == self.printer.reactor.NEVER:
+                            break
                 finally:
                     running_step = False
 
@@ -571,7 +714,8 @@ class HostTests(unittest.TestCase):
                     option.split("_")[1])] if option.endswith("_dir") else 0)
                 for option, _level in manager.dir_sequence)
             with mock.patch.object(manager, "_read_pin_levels",
-                                   return_value=measured):
+                                   side_effect=[measured, manager.dir_sequence,
+                                                measured]):
                 manager.set_motor_pin_dir()
                 self.assertEqual(manager.normal_sequence, measured)
                 manager.set_motor_pin_normal()
@@ -637,12 +781,36 @@ class HostTests(unittest.TestCase):
         for pin in manager.outputs.values():
             pin.set_digital.assert_not_called()
 
+    def test_discovery_strap_events_follow_verified_readback(self):
+        manager = self.control.pin_manager
+        events = mock.Mock()
+        self.printer.send_event = events
+        manager.set_motor_pin_dir()
+        manager.set_motor_pin_normal()
+        self.assertEqual(events.call_args_list, [
+            mock.call("motor_control:bus_strap_state", "unknown"),
+            mock.call("motor_control:bus_strap_state", "held"),
+            mock.call("motor_control:bus_strap_state", "restored")])
+
+    def test_discovery_failed_strap_never_signals_held(self):
+        manager = self.control.pin_manager
+        self.printer.send_event = mock.Mock()
+        before = tuple((option, 0) for option, _ in manager.dir_sequence)
+        with mock.patch.object(manager, "_read_pin_levels",
+                               side_effect=[before, before, before]):
+            with self.assertRaisesRegex(RuntimeError, "strap did not match"):
+                manager.set_motor_pin_dir()
+            manager.set_motor_pin_normal()
+        self.assertEqual(self.printer.send_event.call_args_list, [
+            mock.call("motor_control:bus_strap_state", "unknown"),
+            mock.call("motor_control:bus_strap_state", "restored")])
+
     def test_discovery_rejects_restore_level_mismatch(self):
         manager = self.control.pin_manager
         before = tuple((option, 0) for option, _level in manager.dir_sequence)
         after = tuple((option, 1) for option, _level in manager.dir_sequence)
         with mock.patch.object(manager, "_read_pin_levels",
-                               side_effect=[before, after]):
+                               side_effect=[before, manager.dir_sequence, after]):
             manager.set_motor_pin_dir()
             with self.assertRaisesRegex(RuntimeError, "restore did not match"):
                 manager.set_motor_pin_normal()
@@ -1088,6 +1256,85 @@ class HostTests(unittest.TestCase):
         self.assertFalse(self.control.is_ready)
         self.assertIn("both 32-bit masks", self.control._startup_error)
 
+    def test_periodic_scope_has_single_read_and_actual_stall_is_distinct(self):
+        self.start()
+        bus = self.printer.objects["serial_485 serial485"]
+        bus.send_periodic_protection.reset_mock()
+        self.control._process_protection_poll()
+        calls = bus.send_periodic_protection.call_args_list
+        self.assertEqual(len(calls), len(self.control.kinematic_axes))
+        self.assertTrue(all(bytes(c.args[0])[2:] == b"\x00\x0c\x0b"
+                            for c in calls))
+        bus.send_periodic_protection.reset_mock()
+        callbacks=len(self.printer.reactor.callbacks)
+        self.control.note_stall_pin_event("x", 1, 110.)
+        self.assertEqual(len(self.printer.reactor.callbacks),callbacks+1)
+        self.printer.reactor.callbacks[-1](110.)
+        bus.send_periodic_protection.assert_not_called()
+        bus.send_event_protection.assert_called_once()
+        self.assertIsNone(self.printer.shutdown)
+
+    def test_verified_unexpected_kinematic_fault_still_shuts_down(self):
+        self.start()
+        self.printer.firmware.errors[0x82] = 1 << 8
+        bus = self.printer.objects["serial_485 serial485"]
+        callbacks=len(self.printer.reactor.callbacks)
+        self.control.note_stall_pin_event("x", 1, 110.)
+        self.assertEqual(len(self.printer.reactor.callbacks),callbacks+1)
+        self.printer.reactor.callbacks[-1](110.)
+        bus.send_event_protection.assert_called_once()
+        self.assertIsNotNone(self.printer.shutdown)
+        self.assertFalse(self.control.motor_fault_detail["x"].get("unverified", False))
+
+    def test_unexpected_kinematic_conflict_uses_existing_shutdown_no_retry(self):
+        self.start()
+        bus = self.printer.objects["serial_485 serial485"]
+        bus.send_event_protection.side_effect = serial_485.BusProtectionLeaseConflict(
+            "unresolved extended lease; no request sent")
+        emergency = mock.Mock()
+        independent_mcu = SimpleNamespace(
+            _emergency_stop_cmd=emergency, _is_shutdown=False)
+        self.printer.register_event_handler(
+            "klippy:shutdown",
+            lambda: mcu.MCUConnectHelper._shutdown(independent_mcu))
+        bus.cmd_send_data_with_response.reset_mock()
+        callbacks=len(self.printer.reactor.callbacks)
+        self.control.note_stall_pin_event("x", 1, 110.)
+        self.assertEqual(len(self.printer.reactor.callbacks),callbacks+1)
+        self.printer.reactor.callbacks[-1](110.)
+        bus.send_event_protection.assert_called_once()
+        bus.cmd_send_data_with_response.assert_not_called()
+        emergency.send.assert_called_once_with()
+        self.assertIn("lease_conflict", self.printer.shutdown)
+        self.assertTrue(self.control.motor_fault_detail["x"]["unverified"])
+
+    def test_homing_cutter_startup_and_inactive_do_not_use_event_admission(self):
+        self.start()
+        bus = self.printer.objects["serial_485 serial485"]
+        bus.send_event_protection.reset_mock()
+        self.control.is_homing = True
+        self.control.note_stall_pin_event("x", 1, 109.)
+        self.printer.reactor.callbacks[-1](109.)
+        self.control.is_homing = False
+        self.control.note_stall_pin_event("x", 0, 110.)
+        self.control.is_check_cut_pos_start = True
+        self.control.note_stall_pin_event("x", 1, 111.)
+        self.assertTrue(self.control.cut_state)
+        self.control.is_check_cut_pos_start = False
+        self.control._startup_complete = False
+        self.control.note_stall_pin_event("x", 1, 112.)
+        bus.send_event_protection.assert_not_called()
+        self.assertIsNone(self.printer.shutdown)
+
+    def test_periodic_timeout_sends_once_and_stops(self):
+        self.start()
+        bus = self.printer.objects["serial_485 serial485"]
+        bus.send_periodic_protection.reset_mock()
+        bus.send_periodic_protection.side_effect = lambda packet, timeout: None
+        self.control._process_protection_poll()
+        self.assertEqual(bus.send_periodic_protection.call_count, 1)
+        self.assertIsNotNone(self.printer.shutdown)
+
     def test_invalid_periodic_protection_cannot_be_ignored(self):
         self.start()
         self.control.query_protection_status = mock.Mock(
@@ -1244,7 +1491,7 @@ class MotorRestartLifecycleTests(unittest.TestCase):
                 late_io.append("read")
                 raise RuntimeError("GPIO read after disconnect")
             reads += 1
-            if phase == "restore_readback" and reads == 2:
+            if phase == "restore_readback" and reads == 3:
                 schedule_trigger()
                 reactor.pause(reactor.monotonic() + .01)
             return tuple((option, levels[option]) for option, _ in

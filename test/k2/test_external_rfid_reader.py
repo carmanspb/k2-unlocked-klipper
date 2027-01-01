@@ -1,12 +1,14 @@
 from dataclasses import replace
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 import test_cfs_lifecycle as lifecycle
 from extras import beeper, external_rfid_reader, motor_control
-import test_serial_485 as serial_tests
-from extras.serial_485 import build_485_body, build_485_frame
+from hardware_bus_native_fixture import Fixture
+from extras.serial_485 import (build_485_body, build_485_frame, BusDeferred,
+                               BusReadAmbiguous, BusReadFenced)
 
 
 TAP_RECORD = (
@@ -44,8 +46,8 @@ class ExternalRfidReaderTests(unittest.TestCase):
 
     def complete_cfs_startup(self, count=0, errors=()):
         online = {i: bytes([i]) * 12 for i in range(1, count + 1)}
-        result = SimpleNamespace(errors=errors, online=online, known=online)
-        with mock.patch.object(self.box.address_manager, 'enumerate',
+        result = SimpleNamespace(evidence={}, errors=errors, online=online, known=online)
+        with mock.patch.object(self.box, '_native_startup',
                                return_value=result), \
                 mock.patch.object(self.box, '_initialize_rfid'):
             self.box._enumerate(self.reactor.now,
@@ -55,6 +57,7 @@ class ExternalRfidReaderTests(unittest.TestCase):
         control = motor_control.MotorControl.__new__(motor_control.MotorControl)
         control.printer = self.printer
         control._startup_generation = 1
+        control._homing_startup_waiters = []
         control._startup_complete = False
         control._startup_restart_pending = False
         control._startup_transport_stopped = False
@@ -192,6 +195,85 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.assertLessEqual(self.reactor.now, start + 2.)
         self.assertLessEqual(self.send.call_count, 4)
         self.assertIsNone(self.reader.pending)
+
+    def test_typed_defer_keeps_fresh_attempt_without_consuming_budget(self):
+        self.bus.try_send_data_with_response.side_effect = [
+            BusDeferred("pre tx"), (True, build_485_frame(0x11,0x02,TAP_RECORD))]
+        self.notify(self.reactor.now,True)
+        self.step()
+        self.assertIsNotNone(self.reader.pending)
+        self.assertEqual(self.reader.pending[2],0)
+        self.assertEqual(self.applied_scans(),0)
+        self.drain()
+        self.assertEqual(self.applied_scans(),1)
+
+    def test_optional_read_fence_holds_latch_without_replay_or_pause(self):
+        for failure in (BusReadAmbiguous("owned read"), BusReadFenced("no tx")):
+            with self.subTest(failure=failure):
+                self.reader.read_fenced=False
+                self.reader.needs_drain=False
+                self.setup_cfs_activity(printing=True)
+                self.box.pause_print=mock.Mock()
+                read=self.bus.try_send_data_with_response
+                read.reset_mock()
+                read.side_effect=failure
+                self.notify(self.reactor.now,True)
+                self.drain()
+                self.assertEqual(read.call_count,1)
+                self.assertTrue(self.reader.read_fenced)
+                self.assertTrue(self.reader.needs_drain)
+                self.assertTrue(self.reader.get_status(0.)['scan_pending'])
+                self.assertEqual(self.applied_scans(),0)
+                for _ in range(3):
+                    self.printer.send_event("box:poll_sample",self.box,None)
+                    self.drain()
+                self.notify(self.reactor.now,False)
+                self.notify(self.reactor.now,True)
+                self.drain()
+                # Reader-local reconnect doesn't prove remote key closure.
+                # A real shared-bus disconnect is separately safety-relevant.
+                self.reader._transport_disconnect("test")
+                self.reader._ready()
+                self.drain()
+                self.reader.cmd_RFID_READER_READ(mock.Mock())
+                self.assertEqual(read.call_count,1)
+                self.assertTrue(self.reader.needs_drain)
+                self.box.pause_print.assert_not_called()
+
+    def test_native_optional_missing_cache_holds_notification_without_wire_replay(self):
+        worker=Fixture()
+        self.addCleanup(worker.close)
+        worker.start_background()
+        worker.device.on_write=lambda wire: None
+        self.reader.serial=worker.bus
+        self.setup_cfs_activity(printing=True)
+        self.box.pause_print=mock.Mock()
+        self.tap()
+        # An idle probe can meet the native quiet boundary even when the
+        # synthetic reactor clock advanced. Wait for actual admission via
+        # existing poll events, not by asserting a particular wall gap.
+        deadline=time.monotonic()+2.
+        while not self.reader.read_fenced and not worker.device.writes:
+            self.assertLess(time.monotonic(),deadline)
+            self.printer.send_event("box:poll_sample",self.box,None)
+            self.drain()
+            if not worker.device.writes:
+                time.sleep(.005)
+        self.assertTrue(self.reader.read_fenced)
+        self.assertTrue(self.reader.needs_drain)
+        self.assertEqual(len(worker.device.writes),1)
+        self.assertEqual(worker.device.writes[0][4],0x02)
+        self.assertEqual(self.applied_scans(),0)
+        for _ in range(3):
+            self.printer.send_event("box:poll_sample",self.box,None)
+            self.drain()
+        self.notify(self.reactor.now,False)
+        self.notify(self.reactor.now,True)
+        self.drain()
+        self.reader.cmd_RFID_READER_READ(mock.Mock())
+        self.assertEqual(len(worker.device.writes),1)
+        self.assertTrue(self.reader.needs_drain)
+        self.box.pause_print.assert_not_called()
 
     def test_busy_bus_waits_without_enqueuing(self):
         self.bus.try_send_data_with_response.side_effect = (
@@ -968,11 +1050,12 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.assertEqual(self.applied_scans(), 0)
 
     def test_busy_startup_drain_waits_for_actual_worker_admission(self):
-        # Reproduce the R12 latch with real worker admission, not a mocked
-        # success/failure flag. An open transaction session blocks the read.
-        worker = serial_tests.RequestTests()
-        worker.setUp()
-        self.addCleanup(worker.tearDown)
+        # Reproduce the R12 latch with actual native-daemon admission,
+        # not a mocked flag. An open transaction session blocks the read.
+        # PTY reply data is synthetic; this exercises the real transport.
+        worker = Fixture()
+        self.addCleanup(worker.close)
+        worker.start_background()
         worker.device.on_write = lambda wire: worker.device.rx.put(
             build_485_frame(0x11, 0x02, TAP_RECORD))
         self.printer.send_event('serial_485:disconnect', 'test')
@@ -989,8 +1072,15 @@ class ExternalRfidReaderTests(unittest.TestCase):
             self.assertIsNone(self.reader.pending)
             self.assertEqual(self.reactor.timers[self.reader.timer],
                              self.reactor.NEVER)
-        self.printer.send_event('box:poll_sample', self.box, None)
-        self.drain()
+        deadline = time.monotonic() + 1.
+        while not worker.device.writes:
+            self.printer.send_event('box:poll_sample', self.box, None)
+            self.drain()
+            if not worker.device.writes:
+                self.assertTrue(self.reader.needs_drain)
+                self.assertIsNone(self.reader.pending)
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.005)
         self.assertEqual(len(worker.device.writes), 1)
         self.assertFalse(self.reader.needs_drain)
         self.assertEqual(self.applied_scans(), 0)

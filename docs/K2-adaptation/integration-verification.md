@@ -23,7 +23,15 @@ existing Cartographer scan macros remain in `k2-unlocked-cartographer`.
 Run from the fork root in its Python environment:
 
 ```sh
+# Compile the native test peer in an adjacent Hardware Bus checkout.
+make -C ../k2-unlocked-hardware-bus all build/recovery-v1.conf
+export K2_BUS_BIN="$(realpath ../k2-unlocked-hardware-bus/build/k2-hardware-bus)"
+export K2_BUS_POLICY="$(realpath ../k2-unlocked-hardware-bus/build/recovery-v1.conf)"
+export K2_KLIPPY_SOURCE="$PWD/klippy"
 python -m unittest discover -s test/k2
+python test/hardware_bus/test_cfs_lifecycle_client.py
+python test/hardware_bus/test_motor_client.py
+python test/hardware_bus/test_motor_native_client.py
 python klippy/klippy.py --import-test
 ./scripts/check_whitespace.sh
 git diff --check

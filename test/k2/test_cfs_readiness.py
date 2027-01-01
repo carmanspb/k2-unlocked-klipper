@@ -29,9 +29,9 @@ class StartupTests(unittest.TestCase):
 
     def enumerate_units(self, count, errors=()):
         online = {i: bytes([i]) * 12 for i in range(1, count + 1)}
-        self.box.address_manager.enumerate = mock.Mock(
+        self.box._native_startup = mock.Mock(
             return_value=SimpleNamespace(
-                errors=errors, online=online, known=online))
+                evidence={}, errors=errors, online=online, known=online))
         self.box._initialize_rfid = mock.Mock()
         self.box._serial_ready()
         self.printer.reactor.callbacks[-1](self.printer.reactor.now)
@@ -214,18 +214,20 @@ class StartupTests(unittest.TestCase):
             self.assertFalse(self.box.get_status(0.)['cfs_ready'])
 
     def test_discovery_exposes_verified_addresses_progressively(self):
-        client = mock.Mock()
-
-        def query(address):
-            status = self.box.get_status(0.)
-            self.assertFalse(status['cfs_ready'])
-            self.assertEqual([unit['address'] for unit in status['boxes']],
-                             list(range(1, address)))
-            return SimpleNamespace(uniid=bytes([address]) * 12, mode=0)
-        client.query.side_effect = query
+        def initialize(on_verified, retained_ids=None):
+            online = {}
+            for address in range(1, 5):
+                status = self.box.get_status(0.)
+                self.assertFalse(status['cfs_ready'])
+                self.assertEqual([unit['address'] for unit in status['boxes']],
+                                 list(range(1, address)))
+                online[address] = bytes([address]) * 12
+                on_verified(dict(online))
+            return SimpleNamespace(evidence={}, errors=(), online=online,
+                                   known=online)
         self.box._initialize_rfid = mock.Mock()
-        with mock.patch.object(protocol, 'AutoAddressClient',
-                               return_value=client):
+        with mock.patch.object(self.box, '_native_startup',
+                               side_effect=initialize):
             self.box._enumerate(100.)
         self.assertEqual(self.box.address_errors, ())
         self.assertEqual(len(self.box.get_status(0.)['boxes']), 4)
