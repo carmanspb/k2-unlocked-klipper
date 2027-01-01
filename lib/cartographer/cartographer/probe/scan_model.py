@@ -145,6 +145,10 @@ class ScanModelSelectorMixin(ModelSelectorMixin[ScanModel, ScanModelConfiguratio
     @abstractmethod
     def get_compensation_model(self) -> TemperatureCompensationModel | None: ...
 
+    def load_session_model(self, config: ScanModelConfiguration) -> None:
+        """Use a fitted model without replacing any configured model."""
+        self._loaded_model = self._create_model(config)
+
     @override
     def _create_model(self, config: ScanModelConfiguration) -> ScanModel:
         return ScanModel(config, self.get_compensation_model())

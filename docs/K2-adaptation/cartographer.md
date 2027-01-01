@@ -24,8 +24,12 @@ offsets, and verified mesh bounds in printer-local configuration.
 Keep PRTouch as the registered probe and set `register_as_probe: False` in
 `[cartographer]`. Use the Cartographer scan overlay and its commissioning
 macros from [K2 Unlocked Config](https://github.com/carmanspb/k2-unlocked-config#existing-cartographer-scan-workflow).
-The overlay refreshes the reference calibration before scanning and preserves
-native probing through `BED_MESH_CALIBRATE METHOD=automatic`.
+The overlay refreshes the reference calibration before scanning with
+`CARTOGRAPHER_SCAN_CALIBRATE METHOD=reference_runtime`. This uses the fitted
+model for the current session without staging `SAVE_CONFIG` changes or
+replacing the saved model. Commissioning uses `METHOD=reference` to stage
+model changes for `SAVE_CONFIG`. Native probing remains available through
+`BED_MESH_CALIBRATE METHOD=automatic`.
 
 The scan uses the nozzle-contact Z reference established by PRTouch at the
 configured mesh reference point. The plugin honors the configured travel

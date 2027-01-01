@@ -86,30 +86,31 @@ class KlipperConfiguration(Configuration):
         self.touch = replace(_touch_global, models=touch_models)
 
     @override
+    def prepare_scan_model(self, config: ScanModelConfiguration) -> ScanModelConfiguration:
+        # Both persistent and session-only models carry the current versions.
+        mcu_version = self._mcu.get_mcu_version()
+        if mcu_version is None:
+            msg = "Cannot prepare scan model: Cartographer MCU is not connected"
+            raise RuntimeError(msg)
+        return replace(
+            config,
+            version_info=ModelVersionInfo(
+                software_version=__version__,
+                mcu_version=mcu_version,
+            ),
+        )
+
+    @override
     def save_scan_model(self, config: ScanModelConfiguration) -> None:
+        updated_config = self.prepare_scan_model(config)
         save = partial(self._config.set, f"{self.scan_model_prefix} {config.name}")
         _key = partial(get_option_name, ScanModelConfiguration)
         save(_key("coefficients"), ",".join(map(str, config.coefficients)))
         save(_key("domain"), ",".join(map(str, config.domain)))
         save(_key("z_offset"), round(config.z_offset, 3))
         save(_key("reference_temperature"), round(config.reference_temperature, 2))
-
-        # Version info fields are part of ModelVersionInfo, not individual option() fields
-        sw_version = __version__
-        mcu_version = self._mcu.get_mcu_version()
-        if mcu_version is None:
-            msg = "Cannot save model: Cartographer MCU is not connected"
-            raise RuntimeError(msg)
-        save("software_version", sw_version)
-        save("mcu_version", mcu_version)
-
-        updated_config = replace(
-            config,
-            version_info=ModelVersionInfo(
-                software_version=sw_version,
-                mcu_version=mcu_version,
-            ),
-        )
+        save("software_version", updated_config.version_info.software_version)
+        save("mcu_version", updated_config.version_info.mcu_version)
         self.scan.models[config.name] = updated_config
 
     @override
