@@ -39,9 +39,21 @@ overrides and verifies calibration readbacks.
 
 The `motor_control` status object's `motor_ready` remains false until these
 steps succeed. Missing motors, persistent protection errors, failed overrides
-or unreadable/invalid calibration prevent readiness. Startup retries are
-bounded and failures are reported through `MOTOR_STATUS` and the console.
-Neither loading the module nor ordinary startup saves controller flash.
+or unreadable/invalid calibration prevent readiness. Report terminal failures
+through `MOTOR_STATUS` and the console. Startup sends the no-acknowledgement
+wake broadcast once, then probes each expected address once. A missing or
+ambiguous response does not justify repeating the wake or restarting the
+whole sequence. Existing verified protection-clear steps remain available
+when a controller explicitly reports a fault. Resolve unverified outcomes
+before starting another operation; an idle manual startup is not evidence
+that a fenced response is safe to reuse.
+Before startup XY motion, Klipper completes the scheduled standard-MCU enable
+and stepper reset operations and rechecks the motion boundary. The Hardware Bus
+service waits for verified enabled status using its versioned readiness policy.
+It reports a device deadline or uncertainty explicitly; Klipper never repeats
+that observation or adds a fixed enable dwell. The same condition applies when
+homing must enable either XY motor. Neither loading the module nor ordinary
+startup saves controller flash.
 The reference's automatic extruder flash-default repair was excluded.
 Discovery and startup retry require an idle motion queue and disabled motors;
 printing, paused jobs, active homing and pending fault cleanup block them.

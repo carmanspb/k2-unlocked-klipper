@@ -1642,9 +1642,9 @@ class Box:
     def _unavailable_status(self):
         if not self.drivers_ready:
             return dict(self._startup_status(), partial_unload_available=False)
-        return dict(cfs_ready=False, partial_unload_available=False,
-                    startup_phase="error",
-                    startup_error="Unable to read CFS status")
+        return dict(self._topology_status(), cfs_ready=False,
+                    partial_unload_available=False, startup_phase="error",
+                    startup_error=self._startup_error or "Unable to read CFS status")
 
     def _empty_status(self):
         """Every field clients read unconditionally, nothing to show.
@@ -2437,6 +2437,19 @@ class Box:
         else:
             self._stable_since = (signature, previous[1], now)
 
+    def _topology_status(self):
+        # Native settled inventory/facts do not establish completion of
+        # stock automatic preload or safe ownership of the shared path.
+        if not self.drivers_ready:
+            phase = "discovering"
+        elif k2_hardware_bus_cfs.TOPOLOGY_EXPIRED in self.address_errors:
+            phase = "expired"
+        elif self.address_errors:
+            phase = "error"
+        else:
+            phase = "ready"
+        return dict(topology_ready=phase == "ready", topology_phase=phase)
+
     def _startup_status(self):
         if not self.drivers_ready:
             phase = "discovering"
@@ -2446,8 +2459,8 @@ class Box:
             phase = "initializing"
         else:
             phase = "ready"
-        return dict(cfs_ready=phase == "ready", startup_phase=phase,
-                    startup_error=self._startup_error)
+        return dict(self._topology_status(), cfs_ready=phase == "ready",
+                    startup_phase=phase, startup_error=self._startup_error)
 
     def startup_blocker(self):
         if not self._startup_status()["cfs_ready"]:

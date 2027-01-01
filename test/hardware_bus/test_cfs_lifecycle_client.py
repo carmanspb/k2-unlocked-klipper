@@ -54,6 +54,25 @@ def test_failed_snapshot_does_not_publish_partial_topology():
     assert changed.errors == (cfs.IDENTITY_CHANGED,) and not changed.online
 
 
+def test_expired_snapshot_and_reclaim_never_publish_topology():
+    known = {3:b"c"*12}
+    result = cfs.decode_snapshot(snapshot(phase=cfs.CFS_EXPIRED,
+                                          count=0, first=device()), known)
+    assert not result.online and not result.evidence
+    assert result.known == known and result.errors == (cfs.TOPOLOGY_EXPIRED,)
+    with unittest.TestCase().assertRaises(ValueError):
+        cfs.decode_snapshot(snapshot(phase=cfs.CFS_EXPIRED), known)
+    class Client:
+        def _invoke(self, fn):
+            return fn()
+        def _ensure_context(self):
+            return 1
+        def _rpc(self, kind, payload, budget, **kwargs):
+            assert kind == cfs.CFS_RECLAIM and budget == cfs.CFS_BUDGET
+            return cfs.IPC_NOT_READY, b""
+    assert cfs.reclaim(Client(), known) == ((), (cfs.TOPOLOGY_EXPIRED,))
+
+
 INVALID_PAYLOADS = [
     b"",
     snapshot()[:-1],
@@ -114,6 +133,7 @@ def test_exact_revalidation():
 if __name__ == "__main__":
     test_init_payload_and_snapshot()
     test_failed_snapshot_does_not_publish_partial_topology()
+    test_expired_snapshot_and_reclaim_never_publish_topology()
     test_invalid_snapshot()
     test_invalid_persisted_identity()
     test_exact_revalidation()

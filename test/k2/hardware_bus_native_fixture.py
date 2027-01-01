@@ -56,10 +56,11 @@ class Device:
 
 
 class Printer:
-    def __init__(self, loop):
+    def __init__(self, loop, motor_addresses, belt_addresses):
         self.loop = loop
         self.events = {}
         self.motor = SimpleNamespace(
+            axes=SimpleNamespace(serial_target_addrs=lambda: motor_addresses),
             _startup_generation=1, _startup_started=True,
             _startup_complete=True, startup_completion_token=lambda: 1)
         self.box = SimpleNamespace(
@@ -74,6 +75,9 @@ class Printer:
             "homing": SimpleNamespace(has_active_homing_session=lambda: False),
             "print_stats": SimpleNamespace(state="standby"),
         }
+        if belt_addresses:
+            self.objects["k2_belt_tension"] = SimpleNamespace(
+                addresses=belt_addresses)
 
     def get_reactor(self): return self.loop
     def lookup_object(self, name, default=None): return self.objects.get(name, default)
@@ -106,13 +110,17 @@ class Fixture:
         binary = os.environ.get("K2_BUS_BIN")
         if not binary:
             raise RuntimeError("K2_BUS_BIN must name compiled native daemon")
-        self.proc = subprocess.Popen(
-            [binary, "--emulator-protocol", os.ttyname(self.slave),
-             self.endpoint, "--emulator-model", model, "--synthetic-pty"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        args = [binary, "--emulator-protocol", os.ttyname(self.slave),
+                self.endpoint, "--synthetic-pty"]
+        if model is not None:
+            args += ["--emulator-model", model]
+        self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
         self.device = Device(self.master)
         self.loop = loop or SelectReactor()
-        self.printer = Printer(self.loop)
+        motor_addresses = [0x81,0x82,0x83,0x84] if model == "plus" else [0x81,0x82]
+        belt_addresses = {"X":0x21,"Y":0x22} if model == "plus" else {}
+        self.printer = Printer(self.loop, motor_addresses, belt_addresses)
         self.bus = None
         self.thread = None
         self.errors = []

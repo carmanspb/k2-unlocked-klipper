@@ -6,5 +6,5 @@ from .k2_hardware_bus_client import (
     build_485_frame, check_485_frame_crc, get_address_desc, get_func_desc,
     K2HardwareBusClient, Serial_485_Wrapper, load_config_prefix,
     BusDeferred, BusReadFenced, BusReadAmbiguous, BusReadTimeout,
-    BusProtectionLeaseConflict,
+    BusProtectionLeaseConflict, BusDriverNotReady,
 )

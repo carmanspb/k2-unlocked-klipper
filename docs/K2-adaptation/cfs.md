@@ -135,8 +135,15 @@ identity even when its displayed slot changes with online topology.
 
 Clients can display verified CFS addresses during discovery and fill in
 slots as inlet readings arrive. `driver_ready` means enumeration and RFID
-initialization finished. `data_ready` describes the current sensor snapshot.
-Use `box.cfs_ready` to decide when to offer printing and filament operations.
+initialization finished. `topology_ready` means the native service
+completed verified inventory and initial device facts without topology
+errors. Its `topology_phase` distinguishes `discovering`, `ready`,
+`expired` and `error`. Expiration is a bounded native service failure,
+not completion; no new driver mapping is published from it.
+`data_ready` describes the current sensor snapshot. Topology readiness
+does not establish safe shared filament path or completion of stock
+automatic preload. Use `box.cfs_ready` to decide when to offer printing
+and filament operations.
 The `startup_phase` field reports `discovering`, `initializing`, `ready` or
 `error`. Show `startup_error` when present.
 

@@ -4,6 +4,7 @@
 
 import configparser
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from test_managed_homing import EventPrinter
@@ -35,6 +36,18 @@ class BeltTensionTest(unittest.TestCase):
     def reply(self, address, function, payload):
         body = bytes((len(payload) + 3, 0, function)) + payload
         return bytes((0xf7, address)) + body + bytes((crc8(body),))
+
+    def test_configured_belt_capability_is_actual_device_addresses(self):
+        from extras.k2_hardware_bus_client import K2HardwareBusClient
+        printer = self.driver.printer
+        printer.objects["motor_control"] = SimpleNamespace(axes=SimpleNamespace(
+            serial_target_addrs=lambda:[0x81,0x82,0x83,0x84]))
+        printer.objects["k2_belt_tension"] = self.driver
+        owner = SimpleNamespace(printer=printer,
+            _capability_mask=K2HardwareBusClient._capability_mask)
+        self.assertEqual(K2HardwareBusClient._configured_capabilities(owner), (15,3))
+        printer.objects.pop("k2_belt_tension")
+        self.assertEqual(K2HardwareBusClient._configured_capabilities(owner), (15,0))
 
     def test_enabled_adjustment_requires_configured_travel(self):
         with self.assertRaisesRegex(

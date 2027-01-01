@@ -128,6 +128,95 @@ def test_periodic_and_typed_outcomes():
     else: raise AssertionError("old protocol version accepted")
 
 
+
+def test_driver_readiness_one_service_request_and_typed_results():
+    body=bus.build_485_body(0x82,5,b"\x04")
+    ready=bus.build_485_frame(0x82,5,b"\x00\x01\x01")
+    calls=[]
+    failures=[]
+    owner=SimpleNamespace(
+        reactor=SimpleNamespace(monotonic=lambda:0.),
+        _critical_wire_budget=bus.K2HardwareBusClient._critical_wire_budget,
+        _timeout_is_legacy_none=bus.K2HardwareBusClient._timeout_is_legacy_none,
+        _decode_wire_reply=bus.K2HardwareBusClient._decode_wire_reply,
+        _waiting_context=lambda body,deadline:1,
+        _transport_failure=lambda *args:failures.append(args),
+        _stats={"admission_busy":0,"admitted_timeouts":0,
+                "pre_tx_deferred":0,"read_fenced":0,"read_ambiguous":0})
+    def run(status, reply, *, driver_ready=True):
+        def rpc(kind,payload,budget,**kwargs):
+            calls.append((bus.TRANSACTION.unpack_from(payload),budget,kwargs))
+            return status,reply
+        owner._rpc=rpc
+        return bus.K2HardwareBusClient._do_wire(
+            owner,body,300,1,0,False,False,False,
+            (0,bytes(12),0),None,False,driver_ready=driver_ready)
+    assert run(bus.OK,ready)==(True,ready)
+    request,budget,kwargs=calls[-1]
+    assert request[2:5]==(300,1,bus.REQ_DRIVER_READY)
+    assert budget==bus.DRIVER_READY_POLICY_MAX+bus.CONTROL_BUDGET
+    assert kwargs['critical']
+    for status,exc in ((bus.NOT_READY,bus.BusDriverNotReady),
+                       (bus.TIMEOUT,bus.BusReadTimeout),
+                       (bus.AMBIGUOUS,bus.BusReadAmbiguous),
+                       (bus.FENCED,bus.BusReadFenced)):
+        try: run(status,b"")
+        except exc: pass
+        else: raise AssertionError("readiness failure not surfaced")
+    assert len(calls)==5 and not failures
+    for status,reply,flag in ((bus.NOT_READY,ready,True),
+                              (bus.NOT_READY,b"",False),
+                              (bus.OK,bus.build_485_frame(0x82,5,b"\x01\x00\x00"),True)):
+        try: run(status,reply,driver_ready=flag)
+        except RuntimeError: pass
+        else: raise AssertionError("invalid readiness completion accepted")
+    assert len(failures)==3
+    owner._prepare_body=lambda data:data
+    for invalid in (bus.build_485_body(0x83,5,b"\x04"),
+                    bus.build_485_body(0x81,5,b"\x01"),
+                    bus.build_485_body(0x81,0xc,b"\x0b")):
+        try: bus.K2HardwareBusClient._submit_wire(owner,invalid,1.,1,driver_ready=True)
+        except ValueError: pass
+        else: raise AssertionError("invalid readiness operation admitted")
+    for version in (1,2,3):
+        try: bus._decode(bus.HEADER.pack(b"K2",version,bus.COMPLETE,bus.OK,0,0,1))
+        except ValueError: pass
+        else: raise AssertionError("mixed readiness ABI accepted")
+
+
+def test_capability_declaration_from_constructed_extras_only():
+    motor=SimpleNamespace(axes=SimpleNamespace(serial_target_addrs=lambda:[0x82,0x81,0x83,0x84]))
+    belt=SimpleNamespace(addresses={"X":0x21,"Y":0x22})
+    objects={"motor_control":motor,"k2_belt_tension":belt}
+    owner=SimpleNamespace(printer=SimpleNamespace(
+        lookup_object=lambda name,default=None:objects.get(name,default)),
+        _capability_mask=bus.K2HardwareBusClient._capability_mask)
+    read=lambda:bus.K2HardwareBusClient._configured_capabilities(owner)
+    assert read()==(15,3)
+    objects.pop("k2_belt_tension")
+    motor.axes.serial_target_addrs=lambda:[0x81,0x82]
+    assert read()==(3,0)
+    # A generic supported capability shape is not a model approval.
+    motor.axes.serial_target_addrs=lambda:[0x81,0x82,0x83]
+    assert read()==(7,0)
+    for invalid in ([],[0x81],[0x81,0x82,0x82], [0x81,0x82,0x85],
+                    [0x81,0x82,True]):
+        motor.axes.serial_target_addrs=lambda invalid=invalid:invalid
+        try:read()
+        except RuntimeError:pass
+        else:raise AssertionError("invalid motor capability accepted")
+    motor.axes.serial_target_addrs=lambda:[0x81,0x82]
+    objects["k2_belt_tension"]=belt
+    for addresses in ({},{"X":0x21,"Y":0x21},{"X":0x23}, {"X":True}):
+        belt.addresses=addresses
+        try:read()
+        except RuntimeError:pass
+        else:raise AssertionError("invalid belt capability accepted")
+    objects.pop("motor_control")
+    try:read()
+    except RuntimeError:pass
+    else:raise AssertionError("missing motor config accepted")
+
 def make_snapshot(epoch, inventory, uid, phase=4):
     from extras.k2_hardware_bus_cfs import HEAD, DEVICE
     verified = DEVICE.pack(1,2,2,4,4,0,0,0,uid)+bytes(2)
@@ -215,7 +304,8 @@ def test_progress_validation():
 def test_context_scopes():
     from extras.k2_hardware_bus_context import capture_context
     motor = SimpleNamespace(_startup_generation=8, _startup_started=True,
-                             _startup_complete=True,
+                             _startup_complete=True, is_ready=True,
+                             motor_params_init=True,
                              startup_completion_token=lambda: 8)
     engine = SimpleNamespace(running_operation=lambda: False,
                              pending=None, resume_recovery=None)
@@ -237,6 +327,13 @@ def test_context_scopes():
     flags, mg, cg = capture_context(client)
     assert (mg, cg) == (8, 4)
     assert flags & bus.CTX_IDLE and flags & bus.CTX_STRAP_RESTORED
+    assert flags & bus.CTX_MOTOR_READY
+    motor.is_ready = False
+    assert not capture_context(client)[0] & bus.CTX_MOTOR_READY
+    motor.is_ready = True
+    motor.motor_params_init = False
+    assert not capture_context(client)[0] & bus.CTX_MOTOR_READY
+    motor.motor_params_init = True
     stats.state = "paused"
     engine.resume_recovery = object()
     flags, _, _ = capture_context(client)
@@ -347,7 +444,7 @@ def test_reactor_exchange(fault_mode=None,fault_reason=2):
                         seen.append(kind)
                         payload, status = b"", bus.OK
                         if kind == bus.HELLO:
-                            assert data == b"K"
+                            assert data == b"K\x0f\x03"
                             if fault_mode=="eof":
                                 return
                             if fault_mode=="fault":
@@ -359,7 +456,7 @@ def test_reactor_exchange(fault_mode=None,fault_reason=2):
                             # a fresh principal and should not emit ready.
                             payload = bus.HELLO_SNAPSHOT.pack(
                                 123,456,1,1 if fault_mode=="bad_snapshot" else 0,
-                                0,15,3)
+                                0,3 if fault_mode=="capability_mismatch" else 15,3)
                         elif kind == bus.PING:
                             payload = bus.HELLO_STATE.pack(123,456)
                         elif kind == bus.SET_CONTEXT:
@@ -406,6 +503,12 @@ def test_reactor_exchange(fault_mode=None,fault_reason=2):
             def lookup_object(self, name, default=None):
                 if name == "gcode":
                     return SimpleNamespace(register_command=lambda *args, **kwargs: None)
+                if name == "motor_control":
+                    return SimpleNamespace(axes=SimpleNamespace(
+                        serial_target_addrs=lambda:[0x81,0x82,0x83,0x84]),
+                        startup_completion_token=lambda:None)
+                if name == "k2_belt_tension":
+                    return SimpleNamespace(addresses={"X":0x21,"Y":0x22})
                 return default
             def register_event_handler(self, event, callback):
                 handlers.setdefault(event, []).append(callback)
@@ -506,6 +609,8 @@ def test_reactor_exchange(fault_mode=None,fault_reason=2):
 if __name__ == "__main__":
     test_reply_validation()
     test_periodic_and_typed_outcomes()
+    test_driver_readiness_one_service_request_and_typed_results()
+    test_capability_declaration_from_constructed_extras_only()
     test_progress_validation()
     test_context_scopes()
     test_scoped_mutation_authority()
@@ -514,6 +619,6 @@ if __name__ == "__main__":
     test_reactor_exchange(fault_reason=9)
     test_reactor_exchange(fault_reason=10)
     test_reactor_exchange(fault_reason=11)
-    for mode in ("eof","bad_snapshot","fault"):
+    for mode in ("eof","bad_snapshot","capability_mismatch","fault"):
         test_reactor_exchange(mode)
     print("motor client IPC tests passed")

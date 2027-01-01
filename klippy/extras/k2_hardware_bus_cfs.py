@@ -7,8 +7,10 @@ import struct
 from .k2_hardware_bus_codec import build_485_body, check_485_frame_crc
 
 CFS_INIT, CFS_RECLAIM = 11, 13
-CFS_SETTLED, CFS_FAILED, CFS_IDENTITY_CHANGED = 4, 5, 6
+CFS_SETTLED, CFS_FAILED, CFS_IDENTITY_CHANGED, CFS_EXPIRED = 4, 5, 6, 9
+IPC_NOT_READY = 11
 IDENTITY_CHANGED = "CFS identity changed during an active job"
+TOPOLOGY_EXPIRED = "CFS topology initialization expired; topology not verified"
 LOADER_BLOCKED = "CFS is in loader mode; end the active job and reconnect when the printer is idle"
 FACT_UNKNOWN, FACT_PENDING, FACT_OBSERVED, FACT_FAILED, FACT_SKIPPED = range(5)
 UID_BYTES = 12
@@ -16,13 +18,12 @@ MAX_DEVICES = 4
 HEAD = struct.Struct("<BQQB")
 DEVICE = struct.Struct("<8B12s")
 FRAME_SIZE = struct.Struct("<H")
-# Bounded liveness deadline, never spent sleeping: two complete inventories
-# (4 addressed + 3 collections each), two address/verification passes,
-# startup state tasks, optional global transition, and client overhead.
-INVENTORY_BUDGET = 4 * .5 + 3 * 2.
-ASSIGN_BUDGET = 2 * 4 * (1. + .5)
-STATES_BUDGET = 2 * 4 * 4 * 1.
-CFS_BUDGET = 2 * INVENTORY_BUDGET + ASSIGN_BUDGET + STATES_BUDGET + .05 + 1.
+# The service owns the actual absolute cutoff (policy max 60s). An
+# already admitted request must close legally even when that cutoff is
+# reached. Client liveness covers the max single remaining wire lease
+# (1s TX + .05 drain + 2s discovery + .05 closing) and 1s control margin.
+# This is not a sleep or a second readiness decision.
+CFS_BUDGET = 60. + 1. + .05 + 2. + .05 + 1.
 
 
 @dataclass(frozen=True)
@@ -102,7 +103,7 @@ def decode_snapshot(payload, known):
     if len(payload) < HEAD.size:
         raise ValueError("truncated native CFS snapshot")
     phase, epoch, generation, count = HEAD.unpack_from(payload)
-    if phase not in (CFS_SETTLED, CFS_FAILED, CFS_IDENTITY_CHANGED) or not epoch or not generation:
+    if phase not in (CFS_SETTLED, CFS_FAILED, CFS_IDENTITY_CHANGED, CFS_EXPIRED) or not epoch or not generation:
         raise ValueError("invalid native CFS terminal snapshot")
     online, evidence, reservations = {}, {}, validate_known(known)
     pos = HEAD.size
@@ -140,6 +141,10 @@ def decode_snapshot(payload, known):
         evidence[address] = DeviceEvidence(*facts, slots, hubs, frame)
     if pos != len(payload) or len(online) != count:
         raise ValueError("invalid native CFS snapshot cardinality")
+    if phase == CFS_EXPIRED:
+        if online or evidence:
+            raise ValueError("expired native CFS contains stale topology")
+        return LifecycleResult({}, reservations, (TOPOLOGY_EXPIRED,), {}, generation)
     if phase != CFS_SETTLED:
         # Partial identities remain diagnostics only; they cannot authorize
         # a new driver mapping or change a saved identity reservation.
@@ -194,6 +199,12 @@ def reclaim(client, lost):
         status, reply = client._rpc(CFS_RECLAIM, payload, CFS_BUDGET, control=True)
         if status == 7:
             return (), (LOADER_BLOCKED,)
+        if status == IPC_NOT_READY:
+            if reply:
+                exc = ValueError("expired native CFS reclaim contains evidence")
+                client._transport_failure("reader_error", exc)
+                raise RuntimeError(str(exc)) from exc
+            return (), (TOPOLOGY_EXPIRED,)
         if status == 5:
             # Recovery authority disappeared before the next safe action.
             # The target remains lost; ordinary polling can retry when the

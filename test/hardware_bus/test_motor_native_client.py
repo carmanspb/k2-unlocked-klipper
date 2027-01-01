@@ -18,7 +18,8 @@ from types import SimpleNamespace
 from test_motor_client import bus
 
 
-def run_native(quiesce=False, unexpected_wake=False, periodic_recovery=False, periodic_failure=False):
+def run_native(quiesce=False, unexpected_wake=False, periodic_recovery=False,
+               periodic_failure=False, driver_ready=False):
     klippy = os.environ.get("K2_KLIPPY_SOURCE")
     binary = os.environ.get("K2_BUS_BIN")
     if not (klippy and binary):
@@ -62,6 +63,12 @@ def run_native(quiesce=False, unexpected_wake=False, periodic_recovery=False, pe
                             # Pinned startup parser requires address/status.
                             reply = bus.build_485_frame(addr, fn,
                                                         bytes([addr]))
+                        elif driver_ready and fn == 5:
+                            assert addr == 0x81 and payload == b"\x04"
+                            sample = (b"\x00\x00\x00"
+                                      if seen.count((addr,fn,payload)) == 1
+                                      else b"\x00\x01\x01")
+                            reply = bus.build_485_frame(addr, fn, sample)
                         else:
                             if quiesce and fn == 8:
                                 time.sleep(.03)
@@ -90,7 +97,8 @@ def run_native(quiesce=False, unexpected_wake=False, periodic_recovery=False, pe
 
         r = reactor.SelectReactor()
         handlers = {}
-        motor = SimpleNamespace(_startup_generation=1, _startup_started=True,
+        motor = SimpleNamespace(axes=SimpleNamespace(serial_target_addrs=lambda:[0x81,0x82,0x83,0x84]),
+                                _startup_generation=1, _startup_started=True,
                                 _startup_complete=False,
                                 startup_completion_token=lambda: (1 if motor._startup_complete else None))
         box = SimpleNamespace(_connection_generation=1, operation_depth=0,
@@ -99,6 +107,7 @@ def run_native(quiesce=False, unexpected_wake=False, periodic_recovery=False, pe
                               drivers_ready=False, external_rfid_context=lambda now: None)
         objects = {"gcode": SimpleNamespace(register_command=lambda *args, **kwargs: None),
                    "motor_control": motor, "box": box,
+                   "k2_belt_tension": SimpleNamespace(addresses={"X":0x21,"Y":0x22}),
                    "homing": SimpleNamespace(has_active_homing_session=lambda: False),
                    "toolhead": SimpleNamespace(check_busy=lambda now: (now, now, True)),
                    "print_stats": SimpleNamespace(state="standby")}
@@ -147,6 +156,13 @@ def run_native(quiesce=False, unexpected_wake=False, periodic_recovery=False, pe
                         bus.build_485_body(0x81, 0xe, b"\x02"))
                     assert result and result[1] == 0x81
                 printer.send_event("motor_control:bus_strap_state", "restored")
+                if driver_ready:
+                    # One real ABI request returns only after the service
+                    # observes explicit not-ready then ready on closed leases.
+                    result = client.wait_motor_driver_ready(
+                        bus.build_485_body(0x81, 5, b"\x04"), .3)
+                    assert result == bus.build_485_frame(0x81, 5, b"\x00\x01\x01")
+                    assert seen.count((0x81, 5, b"\x04")) == 2
                 motor._startup_complete=True
                 printer.send_event("motor_control:startup_settled")
                 # CFS initialization remains incomplete; motor protection
@@ -230,6 +246,8 @@ def run_native(quiesce=False, unexpected_wake=False, periodic_recovery=False, pe
             expected = [(0xff, 0xe, b"\x01"), (0x81, 0xe, b"\x02"),
                         (0x81, 0xc, b"\x0b"), (0x81, 0xc, b"\x0b"),
                         (0x81, 8, b"\x11")]
+            if driver_ready:
+                expected[2:2] = [(0x81,5,b"\x04")] * 2
             if periodic_failure:
                 expected = expected[:3]
             if quiesce:
@@ -255,4 +273,5 @@ if __name__ == "__main__":
     run_native(quiesce=True, unexpected_wake=True)
     run_native(periodic_recovery=True)
     run_native(periodic_failure=True)
+    run_native(driver_ready=True)
     print("motor native client tests passed")

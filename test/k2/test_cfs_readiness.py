@@ -45,7 +45,10 @@ class StartupTests(unittest.TestCase):
         self.sd._reset_file.assert_not_called()
         self.assertFalse(self.box.get_status(0.)['cfs_ready'])
         self.enumerate_units(0)
-        self.assertTrue(self.box.get_status(0.)['cfs_ready'])
+        status = self.box.get_status(0.)
+        self.assertTrue(status['topology_ready'])
+        self.assertEqual(status['topology_phase'], 'ready')
+        self.assertTrue(status['cfs_ready'])
         self.sd.cmd_SDCARD_PRINT_FILE(self.cmd)
         self.sd.do_resume.assert_called_once()
 
@@ -105,6 +108,26 @@ class StartupTests(unittest.TestCase):
                         self.assertFalse(self.sample(5.)['cfs_ready'])
                         self.assertTrue(self.sample(5.)['cfs_ready'])
 
+    def test_native_topology_ready_is_distinct_from_path_admission(self):
+        self.enumerate_units(1)
+        status = self.sample()
+        self.assertTrue(status['topology_ready'])
+        self.assertEqual(status['topology_phase'], 'ready')
+        self.assertFalse(status['cfs_ready'])
+        self.assertEqual(status['startup_phase'], 'initializing')
+
+    def test_native_topology_expiration_keeps_path_unavailable(self):
+        self.enumerate_units(0, errors=(box.k2_hardware_bus_cfs.TOPOLOGY_EXPIRED,))
+        status = self.box.get_status(0.)
+        self.assertFalse(status['topology_ready'])
+        self.assertEqual(status['topology_phase'], 'expired')
+        self.assertFalse(status['cfs_ready'])
+        self.assertIn('expired', status['startup_error'])
+        unavailable = self.box._unavailable_status()
+        self.assertEqual(unavailable['topology_phase'], 'expired')
+        self.assertFalse(unavailable['topology_ready'])
+        self.assertFalse(unavailable['cfs_ready'])
+
     def test_first_poll_yields_to_exclusive_operation(self):
         self.box._klippy_ready()
         self.enumerate_units(2)
@@ -152,6 +175,51 @@ class StartupTests(unittest.TestCase):
         self.assertFalse(self.sample(5.)['cfs_ready'])
         self.assertFalse(self.sample(5.)['cfs_ready'])
         self.assertTrue(self.sample(5.)['cfs_ready'])
+
+    def test_stock_idle_and_empty_mask_can_precede_automatic_preload(self):
+        # Frozen stock G32/153 Pro4 trace, real 0A normal and event frames.
+        # Initial IDLE (including the undocumented zero activity byte)
+        # precedes populated inlet detection and autonomous movement.
+        # Event 3 is RFID result, not a preload terminal.
+        self.enumerate_units(1)
+        initial = protocol.decode_box_state(
+            bytes.fromhex("f70109000a192200000000b3"), 1)
+        insertion = protocol.decode_box_state(
+            bytes.fromhex("f70107300a0101000016"), 1)
+        moving = protocol.decode_box_state(
+            bytes.fromhex("f70109000a192201000100b0"), 1)
+        rfid_result = protocol.decode_box_state(
+            bytes.fromhex("f70107300a0300000051"), 1)
+        later = protocol.decode_box_state(
+            bytes.fromhex("f70109000a192202000200b5"), 1)
+        idle = protocol.decode_box_state(
+            bytes.fromhex("f70109000a192200000000b3"), 1)
+        self.assertEqual(initial.box_state, protocol.BOX_STATE_IDLE)
+        self.assertEqual(initial.downstream_mask, 0)
+        self.assertEqual(insertion.slot_events, (1, 1, 0, 0))
+        self.assertIsNone(rfid_result.box_state)
+        self.assertEqual(rfid_result.slot_events, (3, 0, 0, 0))
+        self.assertEqual(moving.box_state, protocol.BOX_STATE_IDLE)
+        self.assertEqual(later.box_state, protocol.BOX_STATE_IDLE)
+
+        def observed(reply, presence, delay=0.):
+            self.printer.reactor.now += delay
+            self.box.rfid_presence[1] = presence
+            driver = self.box.drivers[1]
+            driver.query_buffer = mock.Mock(return_value=None)
+            with mock.patch.object(self.box, '_query_box_snapshot',
+                                   return_value=reply), \
+                    mock.patch.object(self.box, 'get_filament_sensor_state',
+                                      return_value=(False, None)):
+                self.box.read_live_state(strict=False)
+            return self.box.get_status(0.)
+
+        self.assertFalse(observed(initial, 0)['cfs_ready'])
+        self.assertFalse(observed(moving, 3, 5.)['cfs_ready'])
+        self.assertFalse(observed(later, 3, 5.)['cfs_ready'])
+        self.assertFalse(observed(idle, 3, 5.)['cfs_ready'])
+        self.assertFalse(observed(idle, 3, 5.)['cfs_ready'])
+        self.assertTrue(observed(idle, 3, 5.)['cfs_ready'])
 
     def test_fourth_unit_fault_holds_startup_and_can_recover(self):
         self.enumerate_units(4)

@@ -103,8 +103,8 @@ class NativeTransportTests(unittest.TestCase):
         self.assertEqual([(f[1],f[4]) for f in self.device.writes],
                          [(0x21,0),(0x21,8)])
 
-    def test_belt_model_without_capability_rejects_read_no_tx(self):
-        for model in ("pro","base"):
+    def test_undeclared_belt_capability_rejects_read_no_tx(self):
+        for model in ("pro",None):
             with self.subTest(model=model):
                 f=Fixture(model=model)
                 try:
@@ -115,6 +115,37 @@ class NativeTransportTests(unittest.TestCase):
                     self.assertEqual(f.device.writes,[])
                 finally:
                     f.close()
+
+    def test_generic_configured_capability_rebind_after_clean_quiesce(self):
+        # No emulator board model: actual declared capability is authoritative
+        # for the principal generation, without claiming physical Base support.
+        f=Fixture(model=None)
+        self.addCleanup(f.close)
+        f.start_background()
+        first=f.bus
+        self.assertEqual((first._expected_motors,first._expected_belts),(3,0))
+        generation=first._generation
+        done=threading.Event()
+        failures=[]
+
+        def handoff(_now):
+            try:
+                self.assertTrue(first._quiesce_if_safe())
+                f.printer.motor.axes.serial_target_addrs=lambda:[0x81,0x82,0x83]
+                f.printer.objects["k2_belt_tension"]=type("Belt",(),{
+                    "addresses":{"X":0x21}})()
+                f.bus=None
+                f.connect()
+                self.assertNotEqual(f.bus._generation,generation)
+                self.assertEqual((f.bus._expected_motors,f.bus._expected_belts),(7,1))
+            except BaseException as error:
+                failures.append(error)
+            finally:
+                done.set()
+        f.loop.register_async_callback(handoff)
+        self.assertTrue(done.wait(5.))
+        self.assertFalse(failures,failures)
+        self.assertEqual(f.device.writes,[])
 
     def test_invalid_wait_parameters_no_transmission(self):
         for timeout in (0., -1., float("nan"), float("inf")):

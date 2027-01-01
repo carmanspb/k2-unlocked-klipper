@@ -18,6 +18,7 @@ CTX_SHUTDOWN = 1 << 9
 CTX_PAUSED = 1 << 10
 CTX_RECLAIM_SAFE = 1 << 11
 CTX_MOTOR_TERMINAL = 1 << 16
+CTX_MOTOR_READY = 1 << 17
 
 
 def capture_context(client):
@@ -86,6 +87,9 @@ def capture_context(client):
                 flags |= CTX_STRAP_RESTORED
     if motor is not None and motor.startup_completion_token() is not None:
         flags |= CTX_MOTOR_TERMINAL
+        if (getattr(motor, "is_ready", False)
+                and getattr(motor, "motor_params_init", False)):
+            flags |= CTX_MOTOR_READY
         if box is not None and getattr(box, "drivers_ready", False):
             flags |= CTX_STARTUP_TERMINAL
     # Never label background/unknown work idle merely because it is not
