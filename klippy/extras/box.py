@@ -864,6 +864,7 @@ class Box:
         self.next_idle_snapshot = 0.0
         self.spoolman_generation = 0
         self.spoolman_tokens = {}
+        self.spoolman_unresolved = set()
         self.clog_event_count = 0
         self.clog_baseline = None
         self.last_clog = {"extruder_mm": None, "encoder_mm": None}
@@ -1477,6 +1478,7 @@ class Box:
         self.rfid_manual_refill.clear()
         self.serial = None
         self.rfid_busy.clear()
+        self.spoolman_unresolved.clear()
         self.rfid_forced = ()
         # Nothing is polled after this; report no data rather than the last.
         self.drivers_ready = False
@@ -2180,11 +2182,15 @@ class Box:
                 "loaded_slot": runout["loaded_slot"],
                 "target_slot": None,
             }
+        target = runout["chain"][0]
+        replacement = next(item for item in physical if item["index"] == target)
         return {
             "recoverable": True,
             "reason": "matching replacement slot found",
             "loaded_slot": runout["loaded_slot"],
-            "target_slot": runout["chain"][0],
+            "target_slot": target,
+            "replacement_identity": (
+                replacement["material"], replacement["color"]),
         }
 
     def _clog_status(self):
@@ -3035,8 +3041,9 @@ class Box:
             # The generation above invalidates a result already in flight.
             self._clear_rfid_watch(slot)
             self.rfid_manual_refill.add(slot)
-        if external_changed:
-            self.unknown_rfid.pop(EXTERNAL_PROFILE_KEY, None)
+        if self.is_physical_slot(slot) or external_changed:
+            # An explicitly saved profile supersedes unmapped RFID metadata.
+            self.unknown_rfid.pop(self._runtime_slot_key(slot), None)
 
     def cmd_slot_set(self, gcmd):
         slot = gcmd.get_int(
@@ -3773,6 +3780,7 @@ class Box:
         self.spoolman_tokens[slot_key] = (
             self.spoolman_tokens.get(slot_key, 0) + 1
         )
+        self.spoolman_unresolved.discard(slot_key)
 
     def _apply_rfid_record(self, slot, record, fields, on_resolved=None):
         record = record.rstrip("\x00")
@@ -4135,6 +4143,9 @@ class Box:
         display_slot = self._runtime_slot(slot_key)
         token = self.spoolman_tokens.get(slot_key, 0) + 1
         self.spoolman_tokens[slot_key] = token
+        # A tag is detected before its linked material/color is resolved.
+        # An automatic replacement must not trust an older slot profile.
+        self.spoolman_unresolved.add(slot_key)
         generation = self.spoolman_generation
         external_context = None
         if slot_key == EXTERNAL_PROFILE_KEY:
@@ -4271,6 +4282,10 @@ class Box:
                     self._warn("RFID metadata could not be saved: %s" % exc)
                     _klog("RFID metadata failed", level=logging.exception)
                 finally:
+                    if (outcome == "applied"
+                            and generation == self.spoolman_generation
+                            and self.spoolman_tokens.get(slot_key) == token):
+                        self.spoolman_unresolved.discard(slot_key)
                     if on_resolved is not None:
                         on_resolved(outcome)
 
@@ -6306,7 +6321,22 @@ class Box:
                 self._warn("Unable to deliver CFS feed stop after failure")
             raise
 
-    def physical_load(self, slot, fault_generation=None):
+    def _verify_runout_replacement(self, slot, identity, presence):
+        _address, local = self._address_slot(slot)
+        if not presence & (1 << local):
+            raise BoxError("Matching replacement %s is no longer present"
+                           % self.slot_label(slot))
+        if (slot in self.rfid_pending or slot in self.rfid_busy
+                or slot in self.rfid_forced
+                or self._runtime_slot_key(slot) in self.spoolman_unresolved
+                or self._runtime_slot_key(slot) in self.unknown_rfid
+                or not all(identity)
+                or self.filament_identity(slot) != identity):
+            raise BoxError("Matching replacement %s filament identity changed"
+                           " or could not be verified" % self.slot_label(slot))
+
+    def physical_load(self, slot, fault_generation=None,
+                      replacement_identity=None):
         if not self.is_physical_slot(slot):
             raise BoxError("Physical load requires an online CFS slot")
         if fault_generation is None:
@@ -6351,7 +6381,8 @@ class Box:
 
             # Persist before any feed can partially succeed. A later timeout
             # must not turn sensor arrival into a fully primed hotend.
-            self.mark_hotend_feed_pending(slot)
+            if replacement_identity is None:
+                self.mark_hotend_feed_pending(slot)
             # Only a load into an empty path measures the whole path.
             clean_load = live.loaded_slot == -1
             self._set_tracking(driver, address, None, "disable CFS tracking")
@@ -6362,6 +6393,7 @@ class Box:
             self.check_operation_abort(fault_generation)
             self._info(self.gcode, "Loading %s" % self.slot_label(slot))
             if slot in self.rfid_pending:
+                outcome = []
                 try:
                     # Read the state again: the clear above ends the error
                     # or print state that kept the CFS from reading the tag.
@@ -6376,21 +6408,53 @@ class Box:
                     ):
                         sample = self._query_rfid_sample(slot)
                         if sample is not None and sample[0].lower() != "busy":
+                            on_result = None
+                            if replacement_identity is not None:
+                                def on_result(resolved_slot, result):
+                                    outcome.append(result)
+                                    if result == "applied":
+                                        self._clear_rfid_watch(resolved_slot)
                             self._force_rfid_results(
-                                address,
-                                driver,
-                                1 << local,
-                                "deferred insertion",
+                                address, driver, 1 << local,
+                                "deferred insertion", on_result=on_result,
                             )
                 except Exception as exc:
+                    if replacement_identity is not None:
+                        self.rfid_pending.add(slot)
+                        raise BoxError("Matching replacement RFID identity"
+                                       " could not be verified: %s" % exc)
                     self._warn(
                         "%s deferred RFID read failed: %s; loading without"
                         " metadata" % (self.slot_label(slot), exc)
                     )
-                self._clear_rfid_watch(slot)
+                if replacement_identity is not None:
+                    # State-query draining can complete a tag read before
+                    # the forced-read branch runs. Accept the verified
+                    # result, not an unresolved lookup or stale profile.
+                    key = self._runtime_slot_key(slot)
+                    drained = (not outcome and slot not in self.rfid_pending
+                               and slot in self.rfid_identified
+                               and key not in self.spoolman_unresolved
+                               and key not in self.unknown_rfid)
+                    if not drained and outcome[-1:] != ["applied"]:
+                        self.rfid_pending.add(slot)
+                        raise BoxError("Matching replacement RFID identity"
+                                       " could not be verified")
+                if replacement_identity is None:
+                    self._clear_rfid_watch(slot)
             load_encoder_start = self._optional_encoder(driver)
             path_total = self.path_length(address)
             self.change_engine.op_progress(0.0, path_total)
+            if replacement_identity is not None:
+                # Ejecting the tail and resolving deferred RFID can both
+                # yield. Reconcile the current inlet at the feed boundary.
+                slots = self._require_reply(
+                    self._query_presence(address, driver),
+                    "replacement slot-presence query")
+                self.check_operation_abort(fault_generation)
+                self._verify_runout_replacement(
+                    slot, replacement_identity, slots.value)
+                self.mark_hotend_feed_pending(slot)
             self._require_reply(
                 driver.load_stage(local, 0, timeout=45.0), "load stage 0"
             )
@@ -6400,6 +6464,13 @@ class Box:
                 driver.load_session() as load_driver,
                 self._cleanup_failed_load(load_driver, local),
             ):
+                if replacement_identity is not None:
+                    slots = self._require_reply(
+                        load_driver.query_slot_mask(timeout=0.5),
+                        "replacement slot-presence query")
+                    self.check_operation_abort(fault_generation)
+                    self._verify_runout_replacement(
+                        slot, replacement_identity, slots.value)
                 stage4 = load_driver.load_stage(local, 4, timeout=1.0)
                 if stage4 is not None and stage4.status != 0x00:
                     raise BoxError(box_protocol.status_detail(stage4.status))
