@@ -28,6 +28,7 @@ class ScanCalibrateMethod(Enum):
     TOUCH = "touch"
     MANUAL = "manual"
     REFERENCE = "reference"
+    REFERENCE_RUNTIME = "reference_runtime"
 
 
 @dataclass(frozen=True)
@@ -58,8 +59,8 @@ class ScanCalibrateMacro(Macro):
         name = p.model.lower()
         self._probe.scan.check_coil()
 
-        if p.method == ScanCalibrateMethod.REFERENCE:
-            return self._run_reference(name)
+        if p.method in (ScanCalibrateMethod.REFERENCE, ScanCalibrateMethod.REFERENCE_RUNTIME):
+            return self._run_reference(name, persist=p.method == ScanCalibrateMethod.REFERENCE)
 
         if not all(self._toolhead.is_homed(axis) for axis in ("x", "y", "z")):
             msg = "Must home x, y and z before calibration"
@@ -80,7 +81,7 @@ class ScanCalibrateMacro(Macro):
 
         assert_never(p.method)
 
-    def _run_reference(self, name: str) -> None:
+    def _run_reference(self, name: str, *, persist: bool = True) -> None:
         """Calibrate against an external nozzle reference without redefining Z.
 
         The caller establishes nozzle contact as Z=0 at zero_reference_position.
@@ -124,7 +125,7 @@ class ScanCalibrateMacro(Macro):
         self._retract_for_travel()
         self._toolhead.move(x=coil_x, y=coil_y, speed=self._config.general.travel_speed)
         self._toolhead.wait_moves()
-        self._calibrate(name)
+        self._calibrate(name, persist=persist)
 
     def _retract_for_travel(self) -> None:
         retract_for_calibration(
@@ -181,7 +182,7 @@ class ScanCalibrateMacro(Macro):
 
         self._calibrate(name)
 
-    def _calibrate(self, name: str) -> None:
+    def _calibrate(self, name: str, *, persist: bool = True) -> None:
         self._toolhead.move(z=5.5, speed=self._config.general.lift_speed)
         self._toolhead.wait_moves()
 
@@ -202,6 +203,11 @@ class ScanCalibrateMacro(Macro):
 
         model = ScanModel.fit(name, samples, z_offset=0)
         logger.debug("Calibration complete")
+
+        if not persist:
+            self._probe.scan.load_session_model(self._config.prepare_scan_model(model))
+            logger.info("Scan model '%s' calibrated for the current session only.", name)
+            return
 
         self._config.save_scan_model(model)
         self._probe.scan.load_model(model.name)
