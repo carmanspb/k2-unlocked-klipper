@@ -24,7 +24,7 @@ class PrintWarmup:
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
         self.threshold = config.getfloat("high_temperature", 70., above=0.)
-        self.soak = config.getfloat("soak_seconds", 90., minval=0.)
+        self.soak = config.getfloat("soak_seconds", None, minval=0.)
         self.hot_soak = config.getfloat("high_soak_seconds", 300., minval=0.)
         self.max_chamber_target = config.getfloat(
             "max_chamber_target", 60., minval=0.)
@@ -103,13 +103,37 @@ class PrintWarmup:
         park_bed = gcmd.get_int("PARK_BED", 0, minval=0, maxval=1)
         self.warmup(gcmd, bed_target, chamber_target, park_bed)
 
-    def warmup(self, gcmd, bed_target, chamber_target, park_bed, prepare=None):
+    def initial_bed_temperature(self, gcmd, initial=None):
+        bed = self.printer.lookup_object("heaters").lookup_heater("heater_bed")
+        if initial is None:
+            initial = bed.get_temp(self.reactor.monotonic())[0]
+        if not math.isfinite(initial) or not -273.15 < initial <= bed.max_temp:
+            raise gcmd.error("Invalid initial bed temperature")
+        return initial
+
+    def _bed_soak_duration(self, target, initial, chamber_heated):
+        if not target or chamber_heated:
+            return 0.
+        if target > self.threshold:
+            return self.hot_soak
+        if self.soak is not None:
+            return self.soak
+        gap = target - initial
+        if gap < 3.:
+            return 0.
+        if gap <= 15.:
+            return 60. + (gap - 3.) * 5.
+        return 150.
+
+    def warmup(self, gcmd, bed_target, chamber_target, park_bed, prepare=None,
+               *, initial_bed_temp=None):
         if not math.isfinite(bed_target) or not math.isfinite(chamber_target):
             raise gcmd.error("Print warmup requires finite temperatures")
         heaters = self.printer.lookup_object("heaters")
         bed = heaters.lookup_heater("heater_bed")
         if bed_target > bed.max_temp:
             raise gcmd.error("Print bed temperature exceeds the heater limit")
+        initial_bed_temp = self.initial_bed_temperature(gcmd, initial_bed_temp)
         chamber_assist = None
         if chamber_target > self.active_chamber_heat_threshold:
             chamber_assist = self.printer.lookup_object(
@@ -132,7 +156,8 @@ class PrintWarmup:
                     gcmd, bed, bed_target, chamber_target, chamber_assist,
                     park_bed, prepare):
                 return
-            self._settle_bed(gcmd, bed, bed_target, False, prepare)
+            self._settle_bed(gcmd, bed, bed_target, False, prepare,
+                             initial_bed_temp=initial_bed_temp)
         except self.printer.command_error:
             heaters.turn_off_all_heaters()
             raise
@@ -183,7 +208,8 @@ class PrintWarmup:
                 prepare(finish)
         return True
 
-    def _settle_bed(self, gcmd, bed, target, chamber_heated, prepare=None):
+    def _settle_bed(self, gcmd, bed, target, chamber_heated, prepare=None,
+                    *, initial_bed_temp=None):
         bed.set_temp(target)
         if not target:
             if prepare is not None:
@@ -191,9 +217,8 @@ class PrintWarmup:
                     self._wait(gcmd, 0., lambda now: True, "")
                 prepare(finish)
             return
-        duration = self.hot_soak if target > self.threshold else self.soak
-        if chamber_heated:
-            duration = 0.
+        duration = self._bed_soak_duration(target, initial_bed_temp,
+                                           chamber_heated)
         gcmd.respond_info("Waiting for the bed to settle at %g C." % target)
         measured, _ = bed.get_temp(self.reactor.monotonic())
         wait_phase = 'stabilizing_bed'

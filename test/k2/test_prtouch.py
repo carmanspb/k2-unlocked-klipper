@@ -987,14 +987,21 @@ class PRTouchTests(unittest.TestCase):
     def test_print_z_waits_at_wastebin_then_wipes_before_probing(self):
         warmup = self.printer.objects['k2_print_warmup'] = mock.Mock()
         warmup.max_chamber_target = 60.
+        def initial(gcmd, value):
+            self.printer.gcode.run_script_from_command.assert_not_called()
+            self.assertEqual(value, 25.)
+            return value
+        warmup.initial_bed_temperature.side_effect = initial
         command = mock.Mock()
         command.get_int.side_effect = lambda key, default=0, **kw: default
         command.get_float.side_effect = (
             lambda key, default=None, **kw:
-            {'BED_TEMP': 70., 'CHAMBER_TEMP': 50.}.get(key, default))
+            {'BED_TEMP': 70., 'CHAMBER_TEMP': 50.,
+             'INITIAL_BED_TEMP': 25.}.get(key, default))
 
-        def run_warmup(gcmd, bed, chamber, park, prepare):
-            self.assertEqual((bed, chamber, park), (70., 50., True))
+        def run_warmup(gcmd, bed, chamber, park, prepare, *, initial_bed_temp):
+            self.assertEqual((bed, chamber, park, initial_bed_temp),
+                             (70., 50., True, 25.))
 
             def finish():
                 self.box.service_zone.manual_move.assert_not_called()
@@ -1019,7 +1026,7 @@ class PRTouchTests(unittest.TestCase):
     def test_print_preparation_keeps_touch_heat_only_after_success(self):
         warmup = self.printer.objects['k2_print_warmup'] = mock.Mock(
             max_chamber_target=60.)
-        warmup.warmup.side_effect = lambda *args: args[-1]()
+        warmup.warmup.side_effect = lambda *args, **kwargs: args[-1]()
         command = GCodeCommand(self.printer.gcode, 'PREPARE_PRINT_Z', '',
                                {'BED_TEMP': '60'}, False)
         for fail in (False, True):
@@ -1048,7 +1055,7 @@ class PRTouchTests(unittest.TestCase):
             'homed_axes': 'xyz'}
         warmup = printer.objects['k2_print_warmup'] = mock.Mock(
             max_chamber_target=60.)
-        warmup.warmup.side_effect = lambda *args: args[-1]()
+        warmup.warmup.side_effect = lambda *args, **kwargs: args[-1]()
         run_script = printer.gcode.run_script_from_command
 
         def run(script):
