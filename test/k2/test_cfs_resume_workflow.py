@@ -52,6 +52,65 @@ class ResumeWorkflowTest(unittest.TestCase):
         engine.repush_after_filament_prepare = mock.Mock()
         self.gcmd = SimpleNamespace(error=lambda message: RuntimeError(message))
 
+    def test_unknown_sensor_blocks_resume_before_recovery_or_motion(self):
+        for external in (False, True):
+            for prepared in (False, True):
+                for unknown in (None, RuntimeError("Sensor unavailable")):
+                    with self.subTest(external=external, prepared=prepared,
+                                      unknown=unknown):
+                        self.setUp()
+                        engine = self.engine
+                        engine.box.external_slot = 1 if external else 99
+                        engine.resume_prepared = prepared
+                        engine.box.runout_defer_active = True
+                        sensor = mock.Mock()
+                        if unknown is None:
+                            sensor.return_value = None
+                        else:
+                            sensor.side_effect = unknown
+                        engine.box.filament_detected = sensor
+                        with self.assertRaisesRegex(RuntimeError,
+                                                    "[Uu]navailable"):
+                            engine.prepare_resume(self.gcmd)
+                        engine.resume_check.assert_not_called()
+                        engine.box.move_to_wastebin.assert_not_called()
+                        engine._wait_for_temperature_target.assert_not_called()
+                        engine._prepare_filament.assert_not_called()
+                        engine.box.nozzle_clean.assert_not_called()
+
+    def test_sensor_loss_during_resume_preparation_keeps_pause(self):
+        for lost_at in ("after_recovery", "after_heat", "after_clean"):
+            for external in (False, True):
+                with self.subTest(lost_at=lost_at, external=external):
+                    self.setUp()
+                    engine = self.engine
+                    engine.box.external_slot = 1 if external else 99
+                    engine.resume_prepared = True
+                    good_reads = {"after_recovery": 1, "after_heat": 2,
+                                  "after_clean": 3}[lost_at]
+                    engine.box.filament_detected = mock.Mock(
+                        side_effect=[True] * good_reads + [None])
+                    with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                        engine.prepare_resume(self.gcmd)
+                    engine._op_end.assert_not_called()
+                    engine._relative_extrude.assert_not_called()
+                    if lost_at != "after_clean":
+                        engine.box.nozzle_clean.assert_not_called()
+                    if lost_at != "after_recovery":
+                        engine.gcode.run_script_from_command.assert_called_with(
+                            "M104 S140")
+                    self.assertEqual(engine.resume_check.call_count, 1)
+
+    def test_known_empty_cfs_with_deferred_runout_can_resume(self):
+        engine = self.engine
+        engine.box.external_slot = 99
+        engine.box.runout_defer_active = True
+        engine.box.filament_detected = lambda: False
+        engine.pause_retract = 2.
+        engine.prepare_resume(self.gcmd)
+        engine._relative_extrude.assert_not_called()
+        engine._op_end.assert_called_once()
+
     def test_empty_external_spool_cannot_use_deferred_cfs_resume(self):
         engine = self.engine
         engine.box.external_slot = engine.box.last_loaded_slot
