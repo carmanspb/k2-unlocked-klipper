@@ -718,6 +718,160 @@ class CFSPipelineTests(unittest.TestCase):
         self.box._reset_runout_defer()
         self.assertIsNone(self.box._runout_print_source)
 
+    def _automatic_replacement_after_tail(self, change_target):
+        command = self.configure_hotend()
+        stats = self.printer.objects['print_stats']
+        stats.state, stats.print_start_time = 'printing', 100.
+        engine = self.box.change_engine
+        profile = dict(material='PLA', color='#111111', target_temp=220)
+        self.controller.slot_mask = 0b11
+        self.box.rfid_presence[1] = 0b11
+        self.box.set_profile(0, profile)
+        self.box.set_profile(1, profile)
+        engine.mapping_filename = 'mapped.gcode'
+        engine.tool_map = {0: 0}
+        engine.change(command, 0, flush=True, logical_tool=0)
+        self.assertIsNotNone(self.box._runout_print_source)
+        self.controller.stages.clear()
+        self.controller.slot_mask = 0b10
+        self.controller.state_status = protocol.STATUS_RUNOUT
+        del self.box.read_live_state
+        self.assertEqual(self.box.runout_recovery()['target_slot'], 1)
+
+        def eject(*args, **kwargs):
+            # A user replaces/removes the incoming slot while old-tail
+            # ejection yields. The actual load then uses the live CFS bus.
+            change_target()
+            self.controller.sensor = self.controller.path_present = False
+            self.controller.state_status = 0
+            self.box._printhead_cleared()
+
+        with (mock.patch.object(engine, '_capture_service_origin'),
+              mock.patch.object(engine, '_enter_service'),
+              mock.patch.object(engine, '_runout_retract_wipe',
+                                return_value=False),
+              mock.patch.object(engine, '_move_to_wastebin'),
+              mock.patch.object(engine, '_feed_runout_tail'),
+              mock.patch.object(engine, '_eject_tail', side_effect=eject),
+              mock.patch.object(engine, '_prepare_filament',
+                                return_value=True),
+              mock.patch.object(engine, '_finish_runout'),
+              mock.patch.object(self.box, 'pause_print', return_value=True)):
+            return engine.runout(command)
+
+    def test_automatic_replacement_removed_during_tail_ejection(self):
+        def remove():
+            self.controller.slot_mask = 0
+        self.assertFalse(self._automatic_replacement_after_tail(remove))
+        self.assertEqual(self.controller.stages, [])
+        self.assertEqual(self.box.change_engine.tool_map, {0: 0})
+
+    def test_automatic_replacement_changed_during_tail_ejection(self):
+        def replace_target():
+            self.box.store.set_setting('rfid_insert_reading_enabled', False)
+            self.box._reconcile_presence(1, 0)
+            self.box._reconcile_presence(1, 0b10)
+            self.box.set_profile(1, dict(material='PETG', color='#222222'))
+        self.assertFalse(self._automatic_replacement_after_tail(replace_target))
+        self.assertEqual(self.controller.stages, [])
+        self.assertEqual(self.box.change_engine.tool_map, {0: 0})
+
+    def test_automatic_replacement_retry_after_correcting_identity(self):
+        def replace_target():
+            self.box.set_profile(1, dict(material='PETG', color='#222222'))
+        self.assertFalse(self._automatic_replacement_after_tail(replace_target))
+        engine = self.box.change_engine
+        request = engine.pending
+        self.assertEqual(request.replacement_identity, ('PLA', '#111111'))
+        self.assertEqual(engine.resume_recovery.target, 1)
+        self.assertEqual(engine.resume_recovery.action, 'Resume to try again.')
+        self.box.set_profile(1, dict(material='PLA', color='#111111'))
+        self.printer.objects['print_stats'].state = 'paused'
+        self.box.pause_resume.is_paused = True
+        command = self.configure_hotend()
+        with (mock.patch.object(engine, '_move_to_wastebin'),
+              mock.patch.object(engine, '_prepare_filament', return_value=True),
+              mock.patch.object(engine, '_finish_runout')):
+            self.assertTrue(engine.change(command, 1, within_resume=True))
+        self.assertIn(4, self.controller.stages)
+        self.assertEqual(engine.tool_map, {0: 1})
+        self.assertIsNone(engine.pending)
+
+    def test_manual_load_can_still_proceed_without_rfid_metadata(self):
+        driver = self.box.drivers[1]
+        self.box.rfid_pending.add(0)
+        driver.query_rfid_records = mock.Mock(return_value=SimpleNamespace(
+            status=0, records={'A': 'busy'}, fields={}))
+        self.box.physical_load(0)
+        self.assertIn(4, self.controller.stages)
+        self.assertNotIn(0, self.box.rfid_pending)
+
+    def test_automatic_replacement_still_matches_after_tail_ejection(self):
+        self.assertTrue(self._automatic_replacement_after_tail(lambda: None))
+        self.assertIn(4, self.controller.stages)
+        self.assertEqual(self.box.change_engine.tool_map, {0: 1})
+
+    def _deferred_replacement_rfid(self, material, color, record='R' * 40,
+                                   reserve=''):
+        def defer():
+            self.box.rfid_pending.add(1)
+            driver = self.box.drivers[1]
+            driver.query_rfid_records = mock.Mock(return_value=SimpleNamespace(
+                status=0, records={'B': record}, fields={'B': dict(
+                    mat_id='TEST01', color=color, reserve=reserve, supplier='test')}))
+            driver.force_rfid_read = mock.Mock(return_value=SimpleNamespace(
+                status=0))
+        with (mock.patch.object(self.box, '_resolve_rfid', return_value=(
+                'TEST01', dict(material=material, target_temp=220))),
+              mock.patch.object(self.box, '_mirror_rfid_remaining')):
+            return self._automatic_replacement_after_tail(defer)
+
+    def test_automatic_replacement_changed_by_deferred_rfid(self):
+        self.assertFalse(self._deferred_replacement_rfid('PETG', '222222'))
+        self.box.drivers[1].force_rfid_read.assert_called_once_with(2)
+        self.assertEqual(self.controller.stages, [])
+        self.assertEqual(self.box.profile(1)['material'], 'PETG')
+        self.assertEqual(self.box.change_engine.tool_map, {0: 0})
+
+    def test_automatic_replacement_deferred_rfid_same_identity(self):
+        self.assertTrue(self._deferred_replacement_rfid('PLA', '111111'))
+        self.box.drivers[1].force_rfid_read.assert_called_once_with(2)
+        self.assertIn(4, self.controller.stages)
+        self.assertEqual(self.box.change_engine.tool_map, {0: 1})
+
+    def test_automatic_replacement_deferred_rfid_unresolved(self):
+        self.assertFalse(self._deferred_replacement_rfid(
+            'PLA', '111111', record='busy'))
+        self.box.drivers[1].force_rfid_read.assert_not_called()
+        self.assertIn(1, self.box.rfid_pending)
+        self.assertEqual(self.controller.stages, [])
+        self.assertEqual(self.box.change_engine.tool_map, {0: 0})
+
+    def test_automatic_replacement_deferred_spoolman_not_yet_resolved(self):
+        with mock.patch('extras.box.threading.Thread') as thread:
+            self.assertFalse(self._deferred_replacement_rfid(
+                'PLA', '111111', reserve='00000042'))
+            thread.return_value.start.assert_called_once()
+        self.assertEqual(self.controller.stages, [])
+        self.assertIn(1, self.box.rfid_pending)
+        self.assertEqual(self.box.change_engine.tool_map, {0: 0})
+
+    def test_automatic_replacement_removed_before_feed_stage(self):
+        def remove_after_stage_zero():
+            exchange = self.controller.cmd_send_data_with_response
+            def change(request, timeout):
+                result = exchange(request, timeout)
+                if (request[3] == protocol.CMD_LOAD and request[5] == 0):
+                    self.controller.slot_mask = 0
+                return result
+            self.controller.cmd_send_data_with_response = change
+        self.assertFalse(self._automatic_replacement_after_tail(
+            remove_after_stage_zero))
+        self.assertIn(0, self.controller.stages)
+        self.assertNotIn(4, self.controller.stages)
+        self.assertNotIn(5, self.controller.stages)
+        self.assertEqual(self.box.change_engine.tool_map, {0: 0})
+
     def test_duplicate_prepared_tool_retains_runout_identity(self):
         command = self.configure_hotend()
         stats = self.printer.objects['print_stats']
@@ -946,7 +1100,8 @@ class CFSPipelineTests(unittest.TestCase):
         self.box.runout_origin = 0
         engine.gcode.respond_raw.reset_mock()
         with (mock.patch.object(self.box, "runout_recovery", return_value={
-                    "recoverable": True, "loaded_slot": 0, "target_slot": 1}),
+                    "recoverable": True, "loaded_slot": 0, "target_slot": 1,
+                    "replacement_identity": ("PLA", "#111111")}),
               mock.patch.object(engine, "_capture_service_origin"),
               mock.patch.object(engine, "_enter_service"),
               mock.patch.object(engine, "_runout_retract_wipe"),
@@ -1966,7 +2121,8 @@ class CFSPipelineTests(unittest.TestCase):
             with self.subTest(source=source, target=target):
                 self.box.runout_active, self.box.runout_origin = True, source
                 recovery = dict(recoverable=True, loaded_slot=source,
-                                target_slot=target)
+                                target_slot=target,
+                                replacement_identity=("PLA", "#111111"))
                 # Stub physical I/O, not runout finish/commit ordering.
                 with mock.patch.object(self.box, 'runout_recovery',
                                        return_value=recovery), \
@@ -2008,7 +2164,8 @@ class CFSPipelineTests(unittest.TestCase):
         engine.active_tool, engine.active_slot = 0, 0
         self.box.runout_active, self.box.runout_origin = True, 0
         command = mock.Mock()
-        recovery = dict(recoverable=True, loaded_slot=0, target_slot=2)
+        recovery = dict(recoverable=True, loaded_slot=0, target_slot=2,
+                        replacement_identity=("PLA", "#111111"))
 
         def abort_after_finish():
             self.box.fault_generation += 1

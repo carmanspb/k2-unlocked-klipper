@@ -112,6 +112,7 @@ class ChangeRequest:
     purge_in_prime_tower: bool = False
     manual_load: bool = False
     consumed_source_temperature: object = None
+    replacement_identity: object = None
 
 
 class Operation:
@@ -1044,6 +1045,7 @@ class BoxChangeEngine:
             retracted_source=source,
             cut_source=source,
             pre_box_target=self._extruder_target(),
+            replacement_identity=recovery["replacement_identity"],
         )
         self._info(
             gcmd,
@@ -2024,7 +2026,10 @@ class BoxChangeEngine:
             request.last_step = "load"
             self._op_step("load")
             self._move_to_wastebin(request)
-            self.box.physical_load(target, fault_generation=fault_generation)
+            self.box.physical_load(
+                target, fault_generation=fault_generation,
+                replacement_identity=request.replacement_identity,
+            )
             prepared_temperature = temperature
             live = self.box.read_live_state()
             self._check_abort(fault_generation)
