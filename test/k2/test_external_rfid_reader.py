@@ -1,3 +1,4 @@
+from dataclasses import replace
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -177,13 +178,188 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.drain()
         self.send.assert_called_once()
 
-    def test_printing_never_reads_even_when_external_is_unassigned(self):
-        self.box.drivers[1] = mock.Mock()
-        self.printer.objects['print_stats'] = SimpleNamespace(
-            state='printing', print_start_time=1.)
+    def setup_cfs_activity(self, printing=False, operation=None):
+        self.box.drivers = {1: mock.Mock()}
+        self.box.drivers_ready = True
+        self.box._startup_pending = False
+        self.box.snapshot = replace(
+            self.box.snapshot, data_ready=True, loaded_slot=0,
+            filament_detected=True)
+        self.box.path_owner = 0
+        engine = self.box.change_engine
+        if printing:
+            self.printer.objects['print_stats'] = SimpleNamespace(
+                state='printing', print_start_time=1.)
+            engine.mapping_filename = 'test.gcode'
+            engine.tool_map = {0: 0, 1: 1}
+            engine.active_tool, engine.active_slot = 0, 0
+        if operation:
+            source, target = (0, None) if operation == "unload" else (0, 1)
+            engine._op_start(operation, source, target, [operation])
+            self.box.operation_depth = 1
+        # Ordinary filament movement or print does not look idle.
+        self.printer.objects['toolhead'].check_busy.return_value = (
+            10., 0., False)
+        return engine
+
+    def test_printing_with_unknown_mapping_never_reads(self):
+        engine = self.setup_cfs_activity(printing=True)
+        engine.mapping_filename = None
         self.tap()
         self.send.assert_not_called()
         self.assertFalse(self.box.profile(self.box.external_slot)['material'])
+
+    def test_unused_external_scans_during_cfs_load_unload_and_print(self):
+        for printing, operation in ((False, 'load'), (False, 'unload'),
+                                    (True, None), (True, 'load')):
+            with self.subTest(printing=printing, operation=operation):
+                engine = self.setup_cfs_activity(printing, operation)
+                # Explicitly clear the previous simulated operation/state.
+                if not operation:
+                    engine.operation = None
+                    self.box.operation_depth = 0
+                self.reader.last_record = None
+                self.send.reset_mock()
+                before = (dict(engine.tool_map), self.box.hotend_filament(),
+                          engine.active_slot, self.box.path_owner)
+                with mock.patch.object(self.box, 'activate_spool') as activate:
+                    self.tap()
+                    activate.assert_not_called()
+                self.send.assert_called_once()
+                self.assertEqual(
+                    self.box.profile(self.box.external_slot)['material'],
+                    'PLA')
+                self.assertEqual(before, (
+                    dict(engine.tool_map), self.box.hotend_filament(),
+                    engine.active_slot, self.box.path_owner))
+        self.assertEqual(self.applied_scans(), 4)
+
+    def test_unused_external_scan_during_cold_cfs_load(self):
+        engine = self.setup_cfs_activity(operation='load')
+        self.box.snapshot = replace(self.box.snapshot, loaded_slot=-1,
+                                    filament_detected=False)
+        self.box.path_owner = None
+        engine._op_start('load', None, 1, ['load'])
+        self.tap()
+        self.send.assert_called_once()
+        self.assertEqual(self.box.profile(self.box.external_slot)['color'],
+                         '#112233')
+
+    def test_manual_cfs_side_read_never_queues_on_busy_bus(self):
+        self.setup_cfs_activity(operation='load')
+        self.bus.try_send_data_with_response.side_effect = (
+            lambda *args: (False, None))
+        gcmd = mock.Mock()
+        self.reader.cmd_RFID_READER_READ(gcmd)
+        self.send.assert_not_called()
+        gcmd.respond_info.assert_called_once_with(
+            'Side RFID reader: bus busy')
+
+    def test_external_ownership_and_uncertain_cfs_activity_block_scan(self):
+        engine = self.setup_cfs_activity(printing=True)
+        external = self.box.external_slot
+        for where in ('mapped', 'loaded', 'path', 'pending', 'operation',
+                      'recovery', 'api', 'uncertain', 'homing', 'cancel'):
+            with self.subTest(where=where):
+                engine.tool_map = {0: 0}
+                self.box.snapshot = replace(self.box.snapshot,
+                                            loaded_slot=0, data_ready=True)
+                self.box.path_owner = 0
+                engine.pending = engine.resume_recovery = None
+                engine.operation = None
+                self.box.operation_depth = 0
+                self.box.api.active = None
+                pause = self.printer.objects['pause_resume']
+                pause.cancel_request_pending = False
+                self.printer.objects['homing'] = SimpleNamespace(
+                    has_active_homing_session=lambda: False)
+                if where == 'mapped':
+                    engine.tool_map[1] = external
+                elif where == 'loaded':
+                    self.box.snapshot = replace(self.box.snapshot,
+                                                loaded_slot=external)
+                elif where == 'path':
+                    self.box.path_owner = external
+                elif where == 'pending':
+                    engine.pending = SimpleNamespace(
+                        source=0, target=external, print_context=True)
+                elif where == 'operation':
+                    engine._op_start('load', 0, external, ['load'])
+                elif where == 'recovery':
+                    engine.resume_recovery = SimpleNamespace(target=external)
+                elif where == 'api':
+                    self.box.api.active = 'fake'
+                    self.box.api.records['fake'] = {'slot': external}
+                elif where == 'uncertain':
+                    self.box.snapshot = replace(self.box.snapshot,
+                                                data_ready=False)
+                elif where == 'homing':
+                    self.printer.objects['homing'] = SimpleNamespace(
+                        has_active_homing_session=lambda: True)
+                else:
+                    pause.cancel_request_pending = True
+                self.tap()
+                self.send.assert_not_called()
+        self.assertFalse(self.box.profile(external)['material'])
+
+    def test_busy_cfs_scan_rearms_once_without_applying_stale_record(self):
+        engine = self.setup_cfs_activity(operation='load')
+        self.bus.try_send_data_with_response.side_effect = (
+            lambda *args: (False, None))
+        self.tap()
+        self.send.assert_not_called()
+        self.assertTrue(self.reader.needs_drain)
+        engine.operation = None
+        self.box.operation_depth = 0
+        self.printer.objects['toolhead'].check_busy.return_value = (
+            0., 100., True)
+        def release(packet, timeout):
+            self.notify(self.reactor.now, False)
+            return True, self.send(packet, timeout=timeout, attempts=1)
+        self.bus.try_send_data_with_response.side_effect = release
+        self.printer.send_event('box:poll_sample')
+        self.drain()
+        self.send.assert_called_once()
+        self.assertFalse(self.box.profile(self.box.external_slot)['material'])
+        self.printer.send_event('box:poll_sample')
+        self.drain()
+        self.send.assert_called_once()
+        self.send.return_value = build_485_frame(
+            0x11, 0x02, TAP_RECORD.replace(b'#112233', b'#445566'))
+        self.tap()
+        self.assertEqual(self.box.profile(self.box.external_slot)['color'],
+                         '#445566')
+
+    def test_cfs_load_spoolman_link_cannot_be_stolen(self):
+        self.setup_cfs_activity(operation='load')
+        self.box.set_profile(1, {'material': 'PLA', 'spoolman_id': 42})
+        record = TAP_RECORD[:-6] + b"000042"
+        self.send.return_value = build_485_frame(0x11, 0x02, record)
+        spool = dict(id=42, filament=dict(material='PETG', color_hex='ABCDEF'))
+        with mock.patch('extras.box.threading.Thread') as thread, mock.patch(
+                'extras.box._fetch_spoolman_spool', return_value=spool):
+            self.tap()
+            thread.call_args.kwargs['target']()
+            self.reactor.callbacks.pop()(self.reactor.now)
+        self.assertEqual(self.box.profile(1)['spoolman_id'], 42)
+        self.assertIsNone(
+            self.box.profile(self.box.external_slot)['spoolman_id'])
+        self.assertEqual(self.applied_scans(), 0)
+
+    def test_cfs_scan_resolution_rechecks_external_assignment(self):
+        engine = self.setup_cfs_activity(printing=True)
+        record = TAP_RECORD[:-6] + b"000042"
+        self.send.return_value = build_485_frame(0x11, 0x02, record)
+        spool = dict(id=42, filament=dict(material='PETG', color_hex='ABCDEF'))
+        with mock.patch('extras.box.threading.Thread') as thread, mock.patch(
+                'extras.box._fetch_spoolman_spool', return_value=spool):
+            self.tap()
+            thread.call_args.kwargs['target']()
+            engine.tool_map[1] = self.box.external_slot
+            self.reactor.callbacks.pop()(self.reactor.now)
+        self.assertIsNone(
+            self.box.profile(self.box.external_slot)['spoolman_id'])
+        self.assertEqual(self.applied_scans(), 0)
 
     def test_settled_pause_scans_assigned_external_without_remapping(self):
         for count in (0, 1, 4):

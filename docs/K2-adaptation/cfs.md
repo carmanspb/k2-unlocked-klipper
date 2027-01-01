@@ -46,20 +46,21 @@ A CFS unit is optional. To disable the reader, set `enabled: False` in an
 
 Hold a tagged spool against the marked area on the side panel to scan it.
 The reader fetches on the notification and briefly retries a delayed cache
-record. It does not continuously poll the bus or query while printing or
-performing filament operations. A new scan can update the external profile
-while idle or during an ordinary settled pause; it does not remap print tools
-or change the recorded filament in the hotend.
+record. A new scan can update the external profile while idle, during an
+ordinary settled pause, or when the external spool is unrelated to known CFS
+loading, unloading or printing. It does not remap print tools, change the
+recorded filament in the hotend, or interrupt a CFS bus transaction. The
+reader waits for the bus to be free within its bounded scan window.
 
 The reader returns cached records without a freshness identifier. An identical
 cached record is not applied again automatically unless the cache reports empty
 and then returns a record within the scan window. `RFID_READER_READ` can fetch
 and intentionally reapply a cached record for diagnostics when eligible.
-A notification during printing never updates the external spool. If an
-assertion observed during startup or ineligible activity remains asserted,
-the reader drains that cached record once the printer is idle. This bounded
-read does not assign the stale record or poll the reader during the print.
-A new eligible notification reads normally.
+An external spool involved in active printing or filament movement cannot
+be changed by a scan, except in the existing settled service pause. If a notification during startup, ineligible activity
+or a busy bus remains asserted, a bounded cache drain can rearm the reader
+when eligible. This does not apply the stale record. Present the tag again
+if a scan could not complete.
 If no notification has been observed, use the diagnostic command while idle.
 A successful scan uses the CFS material mapping, even when filament is unloaded.
 The base K2 has no side-panel reader.
