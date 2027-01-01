@@ -177,11 +177,14 @@ class CFSAPI:
 
     def _profile(self, slot, refill=False):
         values = self.box.profile(slot)
-        # Re-insertion can clear the profile to identical values. Include
-        # the existing insertion/removal generation in refill revisions.
-        revision_values = values if not refill else [
-            values, self.box.spoolman_tokens.get(
-                self.box._runtime_slot_key(slot), 0)]
+        # Re-insertion can clear the profile to identical values. Bind
+        # physical slot revisions to the existing insertion/removal token,
+        # whether editing an ordinary or a refilled source slot.
+        revision_values = values
+        if refill or slot != self.box.external_slot:
+            revision_values = [
+                values, self.box.spoolman_tokens.get(
+                    self.box._runtime_slot_key(slot), 0)]
         revision = hashlib.sha256(
             json.dumps(revision_values, sort_keys=True,
                        separators=(",", ":")).encode()

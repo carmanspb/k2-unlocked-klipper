@@ -841,6 +841,9 @@ class Box:
         self.rfid_identified = set()
         self.unknown_rfid = {}
         self.rfid_presence = {}
+        # Presence polls and queued insertion events can report the same
+        # spool. Remember the insertion independently of RFID read state.
+        self.rfid_insertions = set()
         self.rfid_pending = set()
         self.rfid_busy = set()
         # A manual refill profile owns this physical insertion until removal.
@@ -1199,6 +1202,7 @@ class Box:
         self.drivers_ready = False
         self.box_last.clear()
         self.rfid_presence.clear()
+        self.rfid_insertions.clear()
         self.rfid_manual_refill.clear()
         self._initialize_rfid()
         if (generation != self._connection_generation
@@ -1469,6 +1473,7 @@ class Box:
         self.last_fatal_reason = "CFS transport disconnected"
         self.spoolman_generation += 1
         self.spoolman_tokens.clear()
+        self.rfid_insertions.clear()
         self.rfid_manual_refill.clear()
         self.serial = None
         self.rfid_busy.clear()
@@ -3425,6 +3430,7 @@ class Box:
         self._save_rfid_percentage(slot, None)
 
     def _rfid_inserted(self, slot):
+        self.rfid_insertions.add(slot)
         self.rfid_manual_refill.discard(slot)
         self._invalidate_rfid_identity(slot)
         self._invalidate_spoolman(slot)
@@ -3440,7 +3446,9 @@ class Box:
             self.rfid_pending.add(slot)
             self._snapshot_rfid_cache(slot)
 
-    def _rfid_removed(self, slot):
+    def _rfid_removed(self, slot, physical=True):
+        if physical:
+            self.rfid_insertions.discard(slot)
         self.rfid_manual_refill.discard(slot)
         self._clear_rfid_watch(slot)
         self._invalidate_rfid_identity(slot)
@@ -3486,9 +3494,9 @@ class Box:
             if slot in self.rfid_manual_refill and event in (1, 3):
                 continue
             if event == 1:
-                # Presence polling can see this insertion before its event.
-                # Preserve the original cache baseline across that duplicate.
-                if slot not in self.rfid_pending:
+                # Presence polling can see this insertion before its event,
+                # even with RFID disabled or after a read has finished.
+                if slot not in self.rfid_insertions:
                     self._rfid_inserted(slot)
             elif event == 2:
                 self._rfid_removed(slot)
@@ -3856,7 +3864,8 @@ class Box:
             self.rfid_seen_invalid.add(slot)
             return "busy"
         if record.lower() == "none":
-            self._rfid_removed(slot)
+            # No readable tag is not proof that the inlet is empty.
+            self._rfid_removed(slot, physical=False)
             return "none"
         if not self._rfid_record_ready(sample):
             self.rfid_seen_invalid.add(slot)
@@ -6021,6 +6030,7 @@ class Box:
         # occupied slots. Reconnecting does not trigger a scan.
         first = (address - 1) * SLOTS_PER_BOX
         for slot in range(first, first + SLOTS_PER_BOX):
+            self.rfid_insertions.discard(slot)
             self.rfid_manual_refill.discard(slot)
             self._clear_rfid_watch(slot)
             self._forget_rfid_identity(slot)

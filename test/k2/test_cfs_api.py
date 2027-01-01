@@ -127,6 +127,37 @@ class CFSAPITests(unittest.TestCase):
         self.box.cmd_slot_set(gcmd)
         self.assertEqual(self.box.profile(13)["material"], "PLA")
 
+    def test_ordinary_profile_revision_tracks_physical_reinsertion(self):
+        self.box.store.set_setting("rfid_insert_reading_enabled", False)
+        self.box._reconcile_presence(1, 1)
+        get = dict(api_version=1, slot=0)
+        current = self.api.profile(get)
+        external = self.api.profile(dict(api_version=1, slot="external"))
+        self.box._reconcile_presence(1, 0)
+        self.box._reconcile_presence(1, 1)
+        replacement = self.api.profile(get)
+        self.assertEqual(current["profile"], replacement["profile"])
+        request = dict(get, topology=current["topology"],
+                       if_revision=current["revision"],
+                       changes={"material": "PLA", "color": "#C12E1F"})
+        with self.assertRaises(box_api.APIError) as caught:
+            self.api.profile(request)
+        self.assertEqual(caught.exception.code, "profile_conflict")
+        self.assertNotEqual(current["revision"], replacement["revision"])
+        # A queued removal/insertion without a changed presence mask also
+        # invalidates an otherwise identical open profile.
+        self.box._handle_slot_events(1, (2, 0, 0, 0))
+        self.box._handle_slot_events(1, (1, 0, 0, 0))
+        request["if_revision"] = replacement["revision"]
+        with self.assertRaises(box_api.APIError) as caught:
+            self.api.profile(request)
+        self.assertEqual(caught.exception.code, "profile_conflict")
+        request["if_revision"] = self.api.profile(get)["revision"]
+        self.assertEqual(self.api.profile(request)["profile"]["material"], "PLA")
+        self.assertEqual(self.api.profile(
+            dict(api_version=1, slot="external"))["revision"],
+            external["revision"])
+
     def test_settled_pause_allows_assigned_physical_profile_save_only(self):
         self.printer.objects["print_stats"].state = "paused"
         pause = self.box.pause_resume
