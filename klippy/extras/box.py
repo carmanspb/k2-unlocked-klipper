@@ -819,6 +819,7 @@ class Box:
         self.runout_defer_timer = self.reactor.register_timer(
             self._poll_deferred_runout)
         self._sensor_runout_taken = False
+        self._sensor_runout_cfs = False
         self.runout_feature = None
         self._runout_observer_helper = None
         self.fault_generation = 0
@@ -1113,10 +1114,13 @@ class Box:
         return guarded
 
     def cmd_runout(self, gcmd):
-        self.cancel_runout_defer()
-        if self.pause_resume.cancel_request_pending:
-            return False
-        return self.change_engine.runout(gcmd)
+        self.cancel_runout_defer(rearm_sensor=False)
+        try:
+            if self.pause_resume.cancel_request_pending:
+                return False
+            return self.change_engine.runout(gcmd)
+        finally:
+            self.cancel_runout_defer()
 
     def _serial_ready(self, *args):
         if self.printer.is_shutdown():
@@ -1259,8 +1263,7 @@ class Box:
                     return
                 if self._sensor_runout_taken:
                     return
-                if (self.runout_defer_active
-                        and self.runout_defer_distance > 0.):
+                if (self._sensor_runout_cfs and self.runout_defer_active):
                     try:
                         if self._deferred_runout_origin is None:
                             self._deferred_runout_origin = (
@@ -1269,11 +1272,13 @@ class Box:
                         _klog("runout distance unavailable; using immediate "
                               "recovery", level=logging.exception)
                     else:
-                        self._deferred_runout_handler = (
-                            lambda now: original_handler(now, print_started))
+                        self._deferred_runout_handler = lambda now: (
+                            self._dispatch_cfs_runout(print_started))
                         self.reactor.update_timer(
                             self.runout_defer_timer, self.reactor.NOW)
                         return
+                if self._sensor_runout_cfs:
+                    return self._dispatch_cfs_runout(print_started)
                 return original_handler(eventtime, print_started)
 
             helper._runout_event_handler = handler
@@ -1300,6 +1305,9 @@ class Box:
             return
         sd = self.printer.lookup_object("virtual_sdcard", None)
         try:
+            pending = self.change_engine.pending
+            if pending is not None and pending.runout_recovery:
+                return  # Service-motion sensor edges belong to this recovery.
             armed = (
                 sd is not None
                 and sd.is_active()
@@ -1310,19 +1318,20 @@ class Box:
                 and self.filament_sensor_enabled()
             )
             self._sensor_runout_taken = False
-            self.runout_defer_active = armed
-            if armed:
-                if self.runout_defer_distance > 0.:
-                    try:
-                        self._deferred_runout_origin = (
-                            self._executed_extrusion(_eventtime))
-                    except Exception:
-                        self.runout_defer_active = False
-                        _klog("runout distance unavailable; using immediate "
-                              "recovery", level=logging.exception)
+            self._sensor_runout_cfs = armed
+            self.runout_defer_active = armed and self.runout_defer_distance > 0.
+            if self.runout_defer_active:
+                try:
+                    self._deferred_runout_origin = (
+                        self._executed_extrusion(_eventtime))
+                except Exception:
+                    self.runout_defer_active = False
+                    _klog("runout distance unavailable; using immediate "
+                          "recovery", level=logging.exception)
             _klog(
                 "filament sensor runout event; %s",
-                "watching for infill" if armed else "infill watch not armed",
+                "watching for infill" if self.runout_defer_active else
+                "immediate CFS recovery" if armed else "infill watch not armed",
             )
         except Exception:
             _klog("runout defer arm failed", level=logging.exception)
@@ -1338,7 +1347,38 @@ class Box:
                 "runout defer dispatching BOX_RUNOUT_CHECK at feature=%s",
                 self.runout_feature,
             )
-            self.gcode.run_script("BOX_RUNOUT_CHECK")
+            stats = self.printer.lookup_object("print_stats", None)
+            if stats is not None:
+                self._dispatch_cfs_runout(stats.print_start_time)
+
+    def _dispatch_cfs_runout(self, print_started):
+        # Claim before acquiring the G-code mutex (which can yield). The
+        # sensor callback, infill observer and distance timer compete for
+        # this same event, not three independent recoveries or a stock PAUSE.
+        if self._sensor_runout_taken or not self._sensor_runout_cfs:
+            return
+        self.cancel_runout_defer(rearm_sensor=False)
+        stats = self.printer.lookup_object("print_stats", None)
+        try:
+            with self.gcode.get_mutex():
+                if (stats is None or stats.print_start_time != print_started
+                        or not self.change_engine._is_print_active()
+                        or self.change_engine._is_print_paused()
+                        or self.pause_resume.pause_command_sent
+                        or self.pause_resume.cancel_request_pending):
+                    return
+                try:
+                    self.gcode.run_script_from_command("BOX_RUNOUT_CHECK")
+                except Exception as exc:
+                    _klog("CFS runout dispatch failed", level=logging.exception)
+                    if (stats.print_start_time == print_started
+                            and not self.pause_resume.cancel_request_pending):
+                        self._warn("CFS runout recovery failed: %s" % exc)
+                        self.pause_print()
+        finally:
+            # Do not cancel a different print's own sensor event.
+            if stats is not None and stats.print_start_time == print_started:
+                self.cancel_runout_defer()
 
     def _executed_extrusion(self, eventtime=None):
         now = self.reactor.monotonic() if eventtime is None else eventtime
@@ -1368,18 +1408,19 @@ class Box:
         handler(eventtime)
         return self.reactor.NEVER
 
-    def cancel_runout_defer(self):
+    def cancel_runout_defer(self, rearm_sensor=True):
         self.reactor.update_timer(self.runout_defer_timer, self.reactor.NEVER)
         self._deferred_runout_handler = None
         self._deferred_runout_origin = None
         self.runout_defer_active = False
         self._sensor_runout_taken = True
+        self._sensor_runout_cfs = False
         try:
             helper = self._filament_sensor().runout_helper
             reset_distance = getattr(helper, "reset_runout_distance_info", None)
             if reset_distance is not None:
                 reset_distance()
-            if helper.min_event_systime == self.reactor.NEVER:
+            if rearm_sensor and helper.min_event_systime == self.reactor.NEVER:
                 helper.min_event_systime = (
                     self.reactor.monotonic() + helper.event_delay
                 )

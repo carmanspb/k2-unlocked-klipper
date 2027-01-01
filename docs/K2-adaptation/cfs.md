@@ -289,11 +289,14 @@ or cancelled heating. Part-fan overrides use the upstream speed status and
 restore the prior command. Failed service-motion state restoration requests
 shutdown rather than reporting a successful operation with temporary limits.
 
-`runout_defer_distance` defaults to zero, preserving immediate sensor fallback.
-A positive qualified distance lets the next infill marker trigger recovery
-first, with executed net extrusion bounding the delay. Retraction does not
-consume that distance budget. Deferral is cancelled on print reset or
-disconnect; missing extrusion-position data falls back to immediate recovery.
+`runout_defer_distance` defaults to zero, dispatching CFS recovery immediately
+without the stock sensor's preemptive pause. A positive qualified distance lets
+the next infill marker trigger recovery first, with executed net extrusion
+bounding the delay. Retraction does not consume that distance budget. The
+sensor callback, infill marker and distance fallback share one recovery claim.
+A failed recovery still pauses the print; external spool runout retains the
+stock pause behavior. Deferral is cancelled on print reset or disconnect;
+missing extrusion-position data falls back to immediate recovery.
 
 An empty CFS inlet does not stop the active print while the remaining tail
 can still be used. If a tool change needs to eject it, the original lane
