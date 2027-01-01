@@ -65,7 +65,6 @@ DEFAULT_MATERIALS = {
     "PETG": {"target_temp": 245},
 }
 
-POLL_START_DELAY = 5.0
 ACTIVE_POLL = 1.0
 IDLE_POLL = 5.0
 PRESENCE_POLL = 1.0
@@ -1213,10 +1212,8 @@ class Box:
         self.drivers_ready = True
         self._register_t_commands()
         self.printer.send_event("box:ready")
-        if self.klippy_ready:
-            self.reactor.update_timer(
-                self.poll_timer, self.reactor.monotonic() + POLL_START_DELAY
-            )
+        if generation == self._connection_generation:
+            self._start_poll_when_ready()
 
     def _register_t_commands(self):
         self._register_tools(self.physical_slots + (self.external_slot,))
@@ -1237,10 +1234,15 @@ class Box:
     def _klippy_ready(self, *args):
         self.klippy_ready = True
         self.reactor.register_callback(self._install_runout_source_observer)
-        if self.drivers_ready:
-            self.reactor.update_timer(
-                self.poll_timer, self.reactor.monotonic() + POLL_START_DELAY
-            )
+        self._start_poll_when_ready()
+
+    def _start_poll_when_ready(self):
+        if (self.klippy_ready and self.drivers_ready
+                and not self.printer.is_shutdown()):
+            # Schedule a fresh snapshot on the next reactor turn. The
+            # startup stability checks still own print admission.
+            self.next_idle_snapshot = 0.0
+            self.reactor.update_timer(self.poll_timer, self.reactor.NOW)
 
     def _install_runout_source_observer(self, eventtime):
         helper = getattr(self._filament_sensor(), "runout_helper", None)
