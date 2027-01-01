@@ -488,11 +488,13 @@ class BoxChangeEngine:
         if self.printer.lookup_object("output_pin chamber_led", None) is None:
             return
         try:
-            self.gcode.run_script_from_command("SET_PIN PIN=chamber_led VALUE=1")
+            self.gcode.run_script_from_command(
+                "SET_PIN PIN=chamber_led VALUE=1")
         except self.printer.command_error:
             # A failed optional light must not prevent filament service or
             # prevent the printer from capturing a manual/fault pause.
-            logging.warning("Unable to illuminate filament service", exc_info=True)
+            logging.warning("Unable to illuminate filament service",
+                            exc_info=True)
 
     def select_slot(self, gcmd, slot, flush=True, chute_flush_volume=None):
         """Load a physical slot, whatever the print's map says."""

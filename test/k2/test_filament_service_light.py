@@ -54,8 +54,9 @@ class FilamentServiceLightTests(unittest.TestCase):
         self.lit = False  # user may still control the light manually
         self._dispatch("BOX_UNLOAD")
         self.assertTrue(self.lit)
-        self.assertEqual(self.gcode.run_script_from_command.call_args_list.count(
-            mock.call(LIGHT_ON)), 2)
+        self.assertEqual(
+            self.gcode.run_script_from_command.call_args_list.count(
+                mock.call(LIGHT_ON)), 2)
         self.assertNotIn(mock.call("SET_PIN PIN=chamber_led VALUE=0"),
                          self.gcode.run_script_from_command.call_args_list)
 
@@ -77,16 +78,19 @@ class FilamentServiceLightTests(unittest.TestCase):
                                operation=action, slot="external")
                 api.submit(request)
                 self.printer.reactor.callbacks.pop()(100.)
-                result = api.result(dict(api_version=1,
-                                         request_id=request["request_id"]))["operation"]
+                result = api.result(dict(
+                    api_version=1,
+                    request_id=request["request_id"]))["operation"]
                 self.assertEqual(result["state"], "succeeded", result)
                 self.assertTrue(self.lit)
-        self.assertEqual(self.gcode.run_script_from_command.call_args_list.count(
-            mock.call(LIGHT_ON)), 2)
+        self.assertEqual(
+            self.gcode.run_script_from_command.call_args_list.count(
+                mock.call(LIGHT_ON)), 2)
 
     def test_direct_physical_load_turns_light_on_before_operation(self):
         with mock.patch.object(self.box, "physical_load",
-                               side_effect=lambda *a: self.assertTrue(self.lit)):
+                               side_effect=lambda *a:
+                               self.assertTrue(self.lit)):
             self._dispatch("BOX_LOAD", SLOT="0")
         self.assertTrue(self.lit)
 
@@ -103,7 +107,8 @@ class FilamentServiceLightTests(unittest.TestCase):
     def test_light_failure_does_not_interrupt_pause(self):
         self.engine.resume_prepared = True
         self.printer.command_error = CommandError
-        self.gcode.run_script_from_command.side_effect = CommandError("pin unavailable")
+        self.gcode.run_script_from_command.side_effect = CommandError(
+            "pin unavailable")
         with self.assertLogs(level="WARNING"):
             self._dispatch("_BOX_PAUSE_CAPTURE")
         self.assertFalse(self.engine.resume_prepared)
