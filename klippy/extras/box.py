@@ -3974,21 +3974,82 @@ class Box:
                 self.rfid_percent.pop(slot, None)
                 self._save_rfid_percentage(slot, None)
 
+    def _external_rfid_cfs_slots(self):
+        """Known CFS participants, or None if ownership is unclear."""
+        engine = self.change_engine
+        snap = self.snapshot
+        if (not snap.data_ready or snap.conflict or self.path_conflict
+                or self.startup_blocker() or self.address_errors
+                or snap.filament_sensor_error):
+            return None
+        locked = self._print_locked_slots()
+        if locked is None:
+            return None
+        slots = set(locked)
+        slots.update(slot for slot in (
+            engine.active_slot, snap.loaded_slot, self.path_owner,
+            self.tail_slot,
+            self.tracking_owner.slot if self.tracking_owner else None)
+                     if slot is not None and slot >= 0)
+        if snap.filament_detected is not False and not any(
+                self.is_valid_slot(slot) for slot in
+                (snap.loaded_slot, self.path_owner)):
+            return None
+        operation = engine.running_operation()
+        active_api = self.api.records.get(self.api.active)
+        if self.api.active is not None:
+            if active_api is None or not self.is_physical_slot(
+                    active_api["slot"]):
+                return None
+            slots.add(active_api["slot"])
+            recovery_slot = active_api.get("partial_recovery_slot")
+            if recovery_slot is not None:
+                slots.add(recovery_slot)
+        if self.operation_depth and operation is None and active_api is None:
+            return None
+        for request in (operation, engine.pending):
+            if request is None:
+                continue
+            participants = (request.source, request.target)
+            if any(slot is not None and not isinstance(slot, int)
+                   for slot in participants):
+                return None
+            involved = {slot for slot in participants
+                        if slot is not None and slot >= 0}
+            if not involved:
+                return None
+            slots.update(involved)
+        if engine.resume_recovery is not None:
+            slots.add(engine.resume_recovery.target)
+        if (not slots or self.external_slot in slots
+                or not all(self.is_physical_slot(slot)
+                           and self._box_online(self._address_slot(slot)[0])
+                           for slot in slots)):
+            return None
+        return slots
+
     def external_rfid_context(self, eventtime):
         """Eligible scan context; changes invalidate an in-flight cache read."""
         engine = self.change_engine
         stats = self.printer.lookup_object("print_stats", None)
         if (self.printer.is_shutdown()
-                or self.pause_resume.cancel_request_pending
-                or self.operation_depth or self.api.active is not None
-                or engine.running_operation() or engine.pending
-                or engine.resume_recovery):
+                or self.pause_resume.cancel_request_pending):
             return None
         homing = self.printer.lookup_object("homing", None)
         check = getattr(homing, "has_active_homing_session", None)
         if callable(check) and check():
             return None
-        if engine._is_print_active():
+        busy = (self.operation_depth or self.api.active is not None
+                or engine.running_operation() or engine.pending
+                or engine.resume_recovery)
+        printing = engine._is_print_active()
+        if (busy or printing) and self._external_rfid_cfs_slots() is not None:
+            # Metadata for an unrelated spool does not require stopping XY
+            # or taking the bus from the CFS operation.
+            phase = "cfs"
+        elif busy:
+            return None
+        elif printing:
             watch = self.printer.lookup_object("print_watch", None)
             if (stats is None or stats.state != "paused" or watch is None
                     or watch.no_extrusion_prompt_active
@@ -4099,10 +4160,13 @@ class Box:
                     )
                     return "applied" if applied is not None else "unmapped"
                 if (slot_key == EXTERNAL_PROFILE_KEY
-                        and self.change_engine._is_print_active()):
-                    # Spoolman links are unique: set_profile would otherwise
-                    # unlink this ID from a CFS slot assigned to the print.
-                    locked = self._print_locked_slots()
+                        and (external_context[0] == "cfs"
+                             or self.change_engine._is_print_active())):
+                    # Spoolman links are unique: never unlink a spool from
+                    # an assigned print slot or an active physical operation.
+                    locked = (self._external_rfid_cfs_slots()
+                              if external_context[0] == "cfs"
+                              else self._print_locked_slots())
                     candidates = (self.physical_slots if locked is None
                                   else locked)
                     if any(self.is_physical_slot(other)
@@ -4110,7 +4174,7 @@ class Box:
                            for other in candidates):
                         self._warn(
                             "Side RFID: Spoolman ID %d is assigned to "
-                            "the current print"
+                            "the current filament operation or print"
                             % spool_id)
                         return "locked"
                 vendor = filament.get("vendor")

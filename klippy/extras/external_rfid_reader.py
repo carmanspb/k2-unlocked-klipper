@@ -74,8 +74,8 @@ class ExternalRfidReader:
                       "pause_resume:resumed", "pause_resume:cancel_requested"):
             self.printer.register_event_handler(event, self._cancel_scan)
         # Reconsider a missed asserted notification when ordinary state or
-        # telemetry events already run. Never drain a missed notification
-        # during an active print, including its settled service pause.
+        # telemetry events already run. Drain only when idle or the side
+        # spool is unrelated to verified CFS activity.
         for event in ("idle_timeout:ready", "idle_timeout:idle",
                       "print_stats:complete_printing",
                       "print_stats:cancelled_printing",
@@ -124,7 +124,7 @@ class ExternalRfidReader:
                 or self.reading):
             return
         context = self._context()
-        if context is None or context[0] != "idle":
+        if context is None or context[0] not in ("idle", "cfs"):
             return
         # The notification predates eligibility. Clear the reader's latch
         # without treating the cached tag as a fresh spool presentation.
@@ -261,6 +261,8 @@ class ExternalRfidReader:
         if now >= deadline:
             logging.info(
                 "Side RFID scan ended before another query: time limit")
+            if not drain_only and self.notify_asserted:
+                self.needs_drain = True
             self.pending = None
             return self.reactor.NEVER
         # Admission is atomic inside the existing bus queue, including open
@@ -282,6 +284,8 @@ class ExternalRfidReader:
             retry = now + RETRY_DELAYS[0]
             if retry < deadline:
                 return retry
+            if not drain_only and self.notify_asserted:
+                self.needs_drain = True
             self.pending = None
             logging.info("Side RFID scan ended: bus busy")
             return self.reactor.NEVER
@@ -317,6 +321,10 @@ class ExternalRfidReader:
                 outcome = ("unchanged cached record" if record is not None
                            else message)
                 logging.info("Side RFID scan ended: %s", outcome)
+            if (not drain_only and self.notify_asserted
+                    and message in ("no response",
+                                    "read failed (see klippy.log)")):
+                self.needs_drain = True
             self.pending = None
             return self.reactor.NEVER
         self.pending = (context, deadline, current_attempt + 1, cleared)
@@ -334,7 +342,9 @@ class ExternalRfidReader:
             generation = self.generation
             self.reading = True
             try:
-                message, record = self._query(REQUEST_TIMEOUT, REQUEST_ATTEMPTS)
+                message, record = self._query(
+                    REQUEST_TIMEOUT, REQUEST_ATTEMPTS,
+                    background=context[0] == "cfs")
                 if generation != self.generation or context != self._context():
                     message = "printer state changed"
                 elif self.pending is None:
