@@ -153,7 +153,8 @@ class CFSAPITests(unittest.TestCase):
             self.api.profile(request)
         self.assertEqual(caught.exception.code, "profile_conflict")
         request["if_revision"] = self.api.profile(get)["revision"]
-        self.assertEqual(self.api.profile(request)["profile"]["material"], "PLA")
+        self.assertEqual(self.api.profile(request)["profile"]["material"],
+                         "PLA")
         self.assertEqual(self.api.profile(
             dict(api_version=1, slot="external"))["revision"],
             external["revision"])
