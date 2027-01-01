@@ -1488,6 +1488,7 @@ class BoxChangeEngine:
         """
         # Whatever the recovery says, nothing feeds while the path is unknown.
         self._refuse_path_conflict(gcmd)
+        self._resume_sensor_state(gcmd)
         self.resume_check(gcmd, retry=True)
         self._refuse_path_conflict(gcmd)
         slot = self.box.last_loaded_slot
@@ -1495,21 +1496,7 @@ class BoxChangeEngine:
             raise gcmd.error(
                 "No loaded slot is known. " + LOAD_SLOT_ACTION
             )
-        try:
-            detected = self.box.filament_detected()
-        except Exception:
-            detected = None
-        if detected is False and slot == self.box.external_slot:
-            raise gcmd.error(
-                "No filament detected. Load the external spool, then resume."
-            )
-        if detected is False and not self.box.runout_defer_active:
-            # Unloaded during the pause: which slot comes next is the
-            # user's choice. A runout still waiting to be handled is not
-            # that; it swaps or pauses once the print moves again.
-            raise gcmd.error(
-                "No filament is loaded. " + LOAD_SLOT_ACTION
-            )
+        detected = self._require_resume_filament(gcmd, slot)
         generation = self.box.fault_generation
         temperature = self._resume_temperature(slot)
         # A newly fed path still needs its hotend feed and prime. A change
@@ -1550,6 +1537,7 @@ class BoxChangeEngine:
                 temperature, generation
             )
             self._refuse_path_conflict(gcmd)
+            self._require_resume_filament(gcmd, slot)
             if full_prime:
                 self._prepare_filament(
                     gcmd,
@@ -1578,6 +1566,7 @@ class BoxChangeEngine:
             if conflict is not None:
                 # Came back while heating: cool down like any failure here.
                 raise RuntimeError(conflict[1])
+            self._require_resume_filament(gcmd, slot)
             self.pause_service_needs_clean = False
         except Exception as exc:
             message = "RESUME preparation failed: %s" % exc
@@ -1591,6 +1580,30 @@ class BoxChangeEngine:
             raise gcmd.error(message)
         self._op_end()
         self.resume_check(gcmd)
+
+    def _resume_sensor_state(self, gcmd):
+        try:
+            detected = self.box.filament_detected()
+        except Exception as exc:
+            raise gcmd.error(str(exc))
+        if detected is None:
+            raise gcmd.error("Printhead filament sensor is unavailable")
+        return detected
+
+    def _require_resume_filament(self, gcmd, slot):
+        detected = self._resume_sensor_state(gcmd)
+        if detected is False and slot == self.box.external_slot:
+            raise gcmd.error(
+                "No filament detected. Load the external spool, then resume."
+            )
+        if detected is False and not self.box.runout_defer_active:
+            # Unloaded during the pause: which slot comes next is the
+            # user's choice. A runout still waiting to be handled is not
+            # that; it swaps or pauses once the print moves again.
+            raise gcmd.error(
+                "No filament is loaded. " + LOAD_SLOT_ACTION
+            )
+        return detected
 
     def _prime_after_pause(self, gcmd, fault_generation):
         self._check_abort(fault_generation)
