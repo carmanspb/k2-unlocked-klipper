@@ -4092,9 +4092,18 @@ class Box:
         """Eligible scan context; changes invalidate an in-flight cache read."""
         engine = self.change_engine
         stats = self.printer.lookup_object("print_stats", None)
-        if (self.printer.is_shutdown()
+        if (self.printer.is_shutdown() or not self.drivers_ready
                 or self.pause_resume.cancel_request_pending):
             return None
+        # Both consumers share the RS-485 worker but their startup protocols
+        # are independent. Do not spend a side-reader scan window until both
+        # have settled. The CFS print-admission stability check is separate.
+        motor = self.printer.lookup_object("motor_control", None)
+        motor_epoch = None
+        if motor is not None:
+            motor_epoch = motor.startup_completion_token()
+            if motor_epoch is None:
+                return None
         homing = self.printer.lookup_object("homing", None)
         check = getattr(homing, "has_active_homing_session", None)
         if callable(check) and check():
@@ -4125,7 +4134,8 @@ class Box:
         return (phase, getattr(stats, "print_start_time", None),
                 getattr(stats, "last_pause_time", None),
                 self.spoolman_generation,
-                self.spoolman_tokens.get(EXTERNAL_PROFILE_KEY, 0))
+                self.spoolman_tokens.get(EXTERNAL_PROFILE_KEY, 0),
+                self._connection_generation, motor_epoch)
 
     def _external_rfid_record(self, event, on_resolved):
         if self.external_rfid_context(self.reactor.monotonic()) is None:
