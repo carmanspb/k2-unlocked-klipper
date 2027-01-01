@@ -78,7 +78,7 @@ class PadTests(unittest.TestCase):
             z_service_speed=5., probe_max_temperature=150.)
         printer.objects['k2_print_warmup'] = mock.Mock(
             max_chamber_target=60., warmup=mock.Mock(
-                side_effect=lambda *args: args[-1](lambda: None)))
+                side_effect=lambda *args, **kwargs: args[-1](lambda: None)))
         fixture.heater.lookup_heater.return_value.get_temp.return_value = (
             140., 140.)
         zone = p._extended_zone
@@ -245,7 +245,7 @@ class PadTests(unittest.TestCase):
         status = mock.Mock(applied=True)
         self.printer.objects['z_tilt'] = mock.Mock(z_status=status)
 
-        def warmup(*args):
+        def warmup(*args, **kwargs):
             def finish():
                 status.applied = False
             args[-1](finish)

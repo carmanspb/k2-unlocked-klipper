@@ -1288,6 +1288,8 @@ class PRTouchEndstopWrapper:
             chamber_temp = gcmd.get_float(
                 "CHAMBER_TEMP", 0., minval=0.,
                 maxval=warmup.max_chamber_target)
+            initial_bed_temp = warmup.initial_bed_temperature(
+                gcmd, gcmd.get_float("INITIAL_BED_TEMP", None))
         else:
             bed_temp = gcmd.get_float("BED_TEMP", None, above=0.)
         sequence = self.printer.lookup_object("k2_homing_sequence", None)
@@ -1308,7 +1310,8 @@ class PRTouchEndstopWrapper:
             bed_temp=bed_temp, tilt=bool(tilt),
             reuse_tilt=print_warmup)
         if print_warmup:
-            warmup.warmup(gcmd, print_bed_temp, chamber_temp, True, prepare)
+            warmup.warmup(gcmd, print_bed_temp, chamber_temp, True, prepare,
+                          initial_bed_temp=initial_bed_temp)
         else:
             prepare()
 

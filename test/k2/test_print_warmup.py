@@ -43,7 +43,8 @@ class PrintWarmupTest(unittest.TestCase):
         self.reactor.monotonic.side_effect = lambda: self.now
         self.reactor.pause.side_effect = self.advance
         printer.get_reactor = lambda: self.reactor
-        self.warmup = load_config(config_for(printer, "k2_print_warmup"))
+        self.warmup = load_config(config_for(printer, "k2_print_warmup",
+                                             {"soak_seconds": "90"}))
         assist = "k2_print_warmup chamber_assist"
         printer.objects[assist] = load_config_prefix(config_for(
             printer, assist, {"bed_temperature": 105, "timeout": 10}))
@@ -91,6 +92,92 @@ class PrintWarmupTest(unittest.TestCase):
         display = DisplayStatus(config_for(self.printer, "display_status"))
         self.printer.objects["display_status"] = display
         return display
+
+    def adaptive_warmup(self):
+        return load_config(config_for(self.printer, "k2_print_warmup"))
+
+    def test_adaptive_bed_soak_boundaries_and_cooling(self):
+        self.warmup = self.adaptive_warmup()
+        for initial, expected in (
+                (70., 0.), (67.01, 0.), (67., 60.), (61., 90.),
+                (55., 120.), (54.99, 150.), (25., 150.),
+                (72.99, 0.), (73., 0.), (85., 0.), (86., 0.)):
+            with self.subTest(initial=initial):
+                self.now = self.target = 0.
+                self.bed.get_temp.side_effect = (
+                    lambda now: (initial if not self.target else self.target,
+                                 self.target))
+                self.bed.check_busy.return_value = False
+                self.run_warmup(70.)
+                self.assertEqual(self.now, expected)
+
+    def test_adaptive_skip_still_waits_for_pid_settling(self):
+        self.warmup = self.adaptive_warmup()
+        self.bed.get_temp.side_effect = lambda now: (69., self.target)
+        self.bed.check_busy.side_effect = lambda now: now < 5.
+        self.run_warmup(70.)
+        self.assertEqual(self.now, 5.)
+
+    def test_adaptive_hot_bed_waits_for_cooling_without_extra_hold(self):
+        self.warmup = self.adaptive_warmup()
+        self.bed.get_temp.side_effect = (
+            lambda now: (90. if now < 5. else self.target, self.target))
+        self.bed.check_busy.side_effect = lambda now: now < 5.
+        self.run_warmup(70.)
+        self.assertEqual(self.now, 5.)
+
+    def test_explicit_fixed_soak_overrides_adaptive_duration(self):
+        for fixed in (0., 35.):
+            with self.subTest(fixed=fixed):
+                self.warmup = load_config(config_for(
+                    self.printer, "k2_print_warmup",
+                    {"soak_seconds": str(fixed)}))
+                self.now = self.target = 0.
+                self.bed.get_temp.side_effect = (
+                    lambda now: (25. if not self.target else self.target,
+                                 self.target))
+                self.run_warmup(70.)
+                self.assertEqual(self.now, fixed)
+
+    def test_initial_snapshot_from_print_start_survives_heat_and_homing(self):
+        self.warmup = self.adaptive_warmup()
+        self.target = 70.
+        self.bed.get_temp.side_effect = lambda now: (70., self.target)
+        self.reactor.NEVER = float("inf")
+        def prepare(finish):
+            sample = self.reactor.register_timer.call_args.args[0]
+            sample(self.now)
+            self.advance(40.)
+            finish()
+        self.warmup.warmup(mock.Mock(), 70., 0., False, prepare,
+                           initial_bed_temp=25.)
+        self.assertEqual(self.now, 150.)
+
+    def test_adaptive_high_temperature_keeps_existing_hold(self):
+        self.warmup = self.adaptive_warmup()
+        self.target = 71.
+        self.run_warmup(71.)
+        self.assertEqual(self.now, 300.)
+
+    def test_adaptive_active_chamber_assist_skips_explicit_bed_hold(self):
+        self.warmup = self.adaptive_warmup()
+        self.chamber.get_temp.side_effect = (
+            lambda now: (25. if now < 8. else 50., 50.))
+        self.bed.get_temp.side_effect = (
+            lambda now: (105. if now < 8. else self.target, self.target))
+        self.run_warmup(90., 50.)
+        self.assertEqual(self.now, 8.)
+
+    def test_initial_snapshot_validation(self):
+        self.warmup = self.adaptive_warmup()
+        command = mock.Mock()
+        command.error.side_effect = lambda message: RuntimeError(message)
+        for invalid in (float("nan"), float("inf"), -274., 121.):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(RuntimeError, "Invalid initial"):
+                    self.warmup.warmup(command, 70., 0., False,
+                                       initial_bed_temp=invalid)
+        self.bed.set_temp.assert_not_called()
 
     def test_reports_only_the_current_warmup_phase(self):
         display = self.display_activity()
