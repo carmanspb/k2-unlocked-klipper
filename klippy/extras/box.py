@@ -2182,7 +2182,8 @@ class Box:
             "reason": "matching replacement slot found",
             "loaded_slot": runout["loaded_slot"],
             "target_slot": target,
-            "replacement_identity": (replacement["material"], replacement["color"]),
+            "replacement_identity": (
+                replacement["material"], replacement["color"]),
         }
 
     def _clog_status(self):

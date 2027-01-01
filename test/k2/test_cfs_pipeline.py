@@ -818,7 +818,8 @@ class CFSPipelineTests(unittest.TestCase):
             driver = self.box.drivers[1]
             driver.query_rfid_records = mock.Mock(return_value=SimpleNamespace(
                 status=0, records={'B': record}, fields={'B': dict(
-                    mat_id='TEST01', color=color, reserve=reserve, supplier='test')}))
+                    mat_id='TEST01', color=color, reserve=reserve,
+                    supplier='test')}))
             driver.force_rfid_read = mock.Mock(return_value=SimpleNamespace(
                 status=0))
         with (mock.patch.object(self.box, '_resolve_rfid', return_value=(
