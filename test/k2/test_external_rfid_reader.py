@@ -4,7 +4,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 import test_cfs_lifecycle as lifecycle
-from extras import beeper, external_rfid_reader
+from extras import beeper, external_rfid_reader, motor_control
+import test_serial_485 as serial_tests
 from extras.serial_485 import build_485_body, build_485_frame
 
 
@@ -39,6 +40,32 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.send.side_effect = None
         self.send.return_value = build_485_frame(0x11, 0x02, TAP_RECORD)
         self.printer.send_event("serial_485:ready")
+        self.complete_cfs_startup()
+
+    def complete_cfs_startup(self, count=0, errors=()):
+        online = {i: bytes([i]) * 12 for i in range(1, count + 1)}
+        result = SimpleNamespace(errors=errors, online=online, known=online)
+        with mock.patch.object(self.box.address_manager, 'enumerate',
+                               return_value=result), \
+                mock.patch.object(self.box, '_initialize_rfid'):
+            self.box._enumerate(self.reactor.now,
+                                self.box._connection_generation)
+
+    def attach_motor_startup(self):
+        control = motor_control.MotorControl.__new__(motor_control.MotorControl)
+        control.printer = self.printer
+        control._startup_generation = 1
+        control._startup_complete = False
+        control._startup_restart_pending = False
+        control._startup_transport_stopped = False
+        self.printer.objects['motor_control'] = control
+        return control
+
+    def complete_motor_startup(self, control, ready=True):
+        control._startup_complete = True
+        control.is_ready = ready
+        control.motor_params_init = ready
+        control._notify_startup_settled()
 
     def step(self):
         timer = self.reader.timer
@@ -490,6 +517,9 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.printer.state = 'ready'
         self.printer.send_event('klippy:ready')
         self.drain()
+        self.send.assert_not_called()
+        self.complete_cfs_startup()
+        self.drain()
         self.send.assert_called_once()
         self.assertFalse(self.box.profile(self.box.external_slot)["material"])
 
@@ -511,6 +541,8 @@ class ExternalRfidReaderTests(unittest.TestCase):
         def reconnect(*args, **kwargs):
             self.printer.send_event("serial_485:disconnect", "test")
             self.printer.send_event("serial_485:ready")
+            self.complete_cfs_startup()
+            self.notify(1.0, 0)
             self.notify(1.0, 1)
             self.send.side_effect = None
             return frame
@@ -528,11 +560,15 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.notify(self.reactor.now, 1)
         self.notify(self.reactor.now, 0)
         self.printer.send_event("serial_485:ready")
+        self.complete_cfs_startup()
         self.drain()
         self.send.assert_not_called()
         self.printer.send_event("serial_485:disconnect", "test")
         self.notify(self.reactor.now, 1)
         self.printer.send_event("serial_485:ready")
+        self.drain()
+        self.send.assert_not_called()
+        self.complete_cfs_startup()
         self.drain()
         self.send.assert_called_once()
 
@@ -854,6 +890,7 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.notify(self.reactor.now, True)
         self.printer.send_event("serial_485:disconnect", "test")
         self.printer.send_event("serial_485:ready")
+        self.complete_cfs_startup()
         self.drain()
         self.send.assert_not_called()
         stats.state = "complete"
@@ -872,6 +909,9 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.printer.state = "ready"
         self.printer.send_event("klippy:ready")
         self.drain()
+        self.send.assert_not_called()
+        self.complete_cfs_startup()
+        self.drain()
         self.send.assert_called_once()
         self.assertFalse(self.box.profile(self.box.external_slot)["material"])
         self.assertEqual(self.applied_scans(), 0)
@@ -881,6 +921,134 @@ class ExternalRfidReaderTests(unittest.TestCase):
         self.tap()
         self.assertEqual(self.box.profile(self.box.external_slot)["color"],
                          "#221133")
+
+    def test_startup_barrier_all_cfs_counts_and_motor_order(self):
+        for count in (0, 1, 4):
+            for motor_first in (False, True):
+                for ready in (False, True):
+                    with self.subTest(count=count, motor_first=motor_first,
+                                      motor_ready=ready):
+                        self.setUp()
+                        self.printer.send_event('serial_485:disconnect', 'test')
+                        control = self.attach_motor_startup()
+                        self.printer.state = 'startup'
+                        self.notify(self.reactor.now, True)
+                        self.printer.send_event('serial_485:ready')
+                        self.printer.state = 'ready'
+                        self.printer.send_event('klippy:ready')
+                        if motor_first:
+                            self.complete_motor_startup(control, ready)
+                        else:
+                            self.complete_cfs_startup(count)
+                        self.drain()
+                        self.send.assert_not_called()
+                        self.assertTrue(self.reader.needs_drain)
+                        if motor_first:
+                            self.complete_cfs_startup(count)
+                        else:
+                            self.complete_motor_startup(control, ready)
+                        self.drain()
+                        self.send.assert_called_once()
+                        self.assertFalse(self.reader.needs_drain)
+                        self.assertEqual(self.applied_scans(), 0)
+                        self.notify(self.reactor.now, False)
+                        fresh = TAP_RECORD.replace(b"#112233", b"#221133")
+                        self.send.return_value = build_485_frame(
+                            0x11, 0x02, fresh)
+                        self.tap()
+                        self.assertEqual(self.applied_scans(), 1)
+
+    def test_startup_error_result_is_terminal_without_cfs_units(self):
+        self.printer.send_event('serial_485:disconnect', 'test')
+        self.notify(self.reactor.now, True)
+        self.printer.send_event('serial_485:ready')
+        self.complete_cfs_startup(errors=('controller discovery failed',))
+        self.drain()
+        self.send.assert_called_once()
+        self.assertEqual(self.applied_scans(), 0)
+
+    def test_busy_startup_drain_waits_for_actual_worker_admission(self):
+        # Reproduce the R12 latch with real worker admission, not a mocked
+        # success/failure flag. An open transaction session blocks the read.
+        worker = serial_tests.RequestTests()
+        worker.setUp()
+        self.addCleanup(worker.tearDown)
+        worker.device.on_write = lambda wire: worker.device.rx.put(
+            build_485_frame(0x11, 0x02, TAP_RECORD))
+        self.printer.send_event('serial_485:disconnect', 'test')
+        control = self.attach_motor_startup()
+        self.notify(self.reactor.now, True)
+        self.printer.send_event('serial_485:ready')
+        self.reader.serial = worker.bus
+        with worker.bus.request_session():
+            self.complete_cfs_startup(2)
+            self.complete_motor_startup(control)
+            self.drain()
+            self.assertEqual(worker.device.writes, [])
+            self.assertTrue(self.reader.needs_drain)
+            self.assertIsNone(self.reader.pending)
+            self.assertEqual(self.reactor.timers[self.reader.timer],
+                             self.reactor.NEVER)
+        self.printer.send_event('box:poll_sample', self.box, None)
+        self.drain()
+        self.assertEqual(len(worker.device.writes), 1)
+        self.assertFalse(self.reader.needs_drain)
+        self.assertEqual(self.applied_scans(), 0)
+        self.notify(self.reactor.now, False)
+        fresh = TAP_RECORD.replace(b"#112233", b"#221133")
+        worker.device.on_write = lambda wire: worker.device.rx.put(
+            build_485_frame(0x11, 0x02, fresh))
+        self.tap()
+        self.assertEqual(len(worker.device.writes), 2)
+        self.assertEqual(self.applied_scans(), 1)
+
+    def test_motor_retry_generation_invalidates_inflight_record(self):
+        control = self.attach_motor_startup()
+        self.complete_motor_startup(control)
+        frame = self.send.return_value
+
+        def restart(*args, **kwargs):
+            control._startup_complete = False
+            control._startup_generation += 1
+            self.complete_motor_startup(control)
+            self.send.side_effect = None
+            return frame
+
+        self.send.side_effect = restart
+        self.tap()
+        self.assertEqual(self.applied_scans(), 0)
+        self.assertFalse(self.box.profile(self.box.external_slot)["material"])
+        # The old request obtained a valid cache record, so it need not
+        # be read again. It cannot apply across the motor startup epoch.
+        self.printer.send_event('box:poll_sample', self.box, None)
+        self.drain()
+        self.send.assert_called_once()
+        self.assertEqual(self.applied_scans(), 0)
+        self.notify(self.reactor.now, False)
+        fresh = TAP_RECORD.replace(b"#112233", b"#221133")
+        self.send.return_value = build_485_frame(0x11, 0x02, fresh)
+        self.tap()
+        self.assertEqual(self.applied_scans(), 1)
+
+    def test_motor_retry_invalidates_async_profile_resolution(self):
+        control = self.attach_motor_startup()
+        self.complete_motor_startup(control)
+        record = TAP_RECORD[:-6] + b"000042"
+        self.send.return_value = build_485_frame(0x11, 0x02, record)
+        spool = dict(id=42, filament=dict(material='PETG', color_hex='ABCDEF'))
+        slot = self.box.external_slot
+        with mock.patch('extras.box.threading.Thread') as thread, \
+                mock.patch('extras.box._fetch_spoolman_spool',
+                           return_value=spool):
+            self.tap()
+            thread.call_args.kwargs['target']()
+            control._startup_complete = False
+            control._startup_generation += 1
+            self.complete_motor_startup(control)
+            self.reactor.callbacks.pop()(self.reactor.now)
+        self.assertEqual(self.applied_scans(), 0)
+        self.assertIsNone(self.box.profile(slot)['spoolman_id'])
+        self.assertFalse(self.box.profile(slot)['material'])
 
     def test_print_start_and_resume_drain_only_after_cleanup(self):
         self.box.drivers_ready = True

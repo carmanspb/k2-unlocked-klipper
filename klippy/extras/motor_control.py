@@ -3287,6 +3287,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self._startup_error = ""
         self._startup_started = False
         self._startup_complete = False
+        self._startup_generation = 0
         self._startup_step_index = 0
         self._startup_fault_clear_ok = None
         self._startup_fault_clear_result = ""
@@ -4445,6 +4446,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                 "Motor control startup succeeded on attempt %d."
                 % (self._startup_auto_retry_count + 1,)
             )
+            self._notify_startup_settled()
             return self.reactor.NEVER
         step_name, step_fn = steps[self._startup_step_index]
         completion = self.reactor.completion()
@@ -4517,6 +4519,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                     "failed emitting final startup failure warning",
                     level=logging.exception,
                 )
+            self._notify_startup_settled()
             return self.reactor.NEVER
         finally:
             self._startup_step_completion = None
@@ -4561,7 +4564,23 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             STARTUP_AUTO_RETRY_LIMIT,
         )
 
+    def startup_completion_token(self):
+        # Terminal failure also releases startup ownership; it does not make
+        # the motors ready for movement. A retry starts a different epoch.
+        if self._startup_complete and not self._startup_stopping():
+            return self._startup_generation
+        return None
+
+    def _notify_startup_settled(self):
+        if self.startup_completion_token() is not None:
+            try:
+                self.printer.send_event("motor_control:startup_settled")
+            except Exception:
+                _klog("startup completion listener failed",
+                      level=logging.exception)
+
     def _reset_startup_state(self, reset_retry_state: bool = True):
+        self._startup_generation += 1
         self._startup_started = True
         self._startup_complete = False
         self.is_ready = False

@@ -373,6 +373,38 @@ class HostTests(unittest.TestCase):
                 break
         self.assertTrue(self.control.is_ready, self.control._startup_error)
 
+    def test_startup_completion_token_and_event_follow_terminal_attempt(self):
+        ctl = self.control
+        self.printer.send_event = mock.Mock()
+        self.assertIsNone(ctl.startup_completion_token())
+        ctl._handle_serial485_ready()
+        self.assertIsNone(ctl.startup_completion_token())
+        with mock.patch.object(ctl, '_startup_steps', return_value=(
+                ('test', mock.Mock(side_effect=RuntimeError('failure'))),)):
+            ctl._startup_handler(self.printer.reactor.monotonic())
+        self.assertIsNone(ctl.startup_completion_token())
+        self.printer.send_event.assert_not_called()
+        ctl.auto_retry = False
+        with mock.patch.object(ctl, '_startup_steps', return_value=(
+                ('test', mock.Mock(side_effect=RuntimeError('failure'))),)):
+            ctl._startup_handler(self.printer.reactor.monotonic())
+        failed_epoch = ctl.startup_completion_token()
+        self.assertIsNotNone(failed_epoch)
+        self.assertFalse(ctl.is_ready)
+        self.printer.send_event.assert_called_once_with(
+            'motor_control:startup_settled')
+        self.printer.send_event.reset_mock()
+        ctl._reset_startup_state()
+        self.assertIsNone(ctl.startup_completion_token())
+        with mock.patch.object(ctl, '_startup_steps', return_value=()):
+            ctl._startup_handler(self.printer.reactor.monotonic())
+        self.assertTrue(ctl.is_ready)
+        self.assertNotEqual(ctl.startup_completion_token(), failed_epoch)
+        self.printer.send_event.assert_called_once_with(
+            'motor_control:startup_settled')
+        ctl._handle_shutdown()
+        self.assertIsNone(ctl.startup_completion_token())
+
     def test_cold_start_initializes_all_axes_without_flash_writes(self):
         self.start()
         operations = self.printer.firmware.requests

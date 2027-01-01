@@ -80,7 +80,8 @@ class ExternalRfidReader:
                       "print_stats:complete_printing",
                       "print_stats:cancelled_printing",
                       "print_stats:error_printing", "print_stats:reset",
-                      "box:ready", "box:poll_sample"):
+                      "box:ready", "box:poll_sample",
+                      "motor_control:startup_settled"):
             self.printer.register_event_handler(event, self._maybe_drain)
         buttons = self.printer.load_object(config, "buttons")
         buttons.register_buttons([notify_pin], self._notify)
@@ -261,7 +262,7 @@ class ExternalRfidReader:
         if now >= deadline:
             logging.info(
                 "Side RFID scan ended before another query: time limit")
-            if not drain_only and self.notify_asserted:
+            if self.notify_asserted and (not drain_only or _attempt == 0):
                 self.needs_drain = True
             self.pending = None
             return self.reactor.NEVER
@@ -281,6 +282,13 @@ class ExternalRfidReader:
             # A new notification after reconnect has its own scan window.
             return self.reactor.NOW
         if message == "bus busy":
+            if drain_only and self.pending is request and _attempt == 0:
+                # No command was admitted. Keep the stale latch intent for
+                # the next eligibility event, without a new retry timer or
+                # treating worker contention as a failed reader transaction.
+                self.needs_drain = bool(self.notify_asserted)
+                self.pending = None
+                return self.reactor.NEVER
             retry = now + RETRY_DELAYS[0]
             if retry < deadline:
                 return retry

@@ -59,8 +59,14 @@ and intentionally reapply a cached record for diagnostics when eligible.
 An external spool involved in active printing or filament movement cannot
 be changed by a scan, except in the existing settled service pause. If a notification during startup, ineligible activity
 or a busy bus remains asserted, a bounded cache drain can rearm the reader
-when eligible. This does not apply the stale record. Present the tag again
-if a scan could not complete.
+when eligible. The side reader waits for CFS discovery and initial RFID setup
+and for the motor startup sequence to settle, without waiting for the CFS
+print-admission stability interval. A transport reconnect or motor retry
+invalidates the previous scan context. Bus contention before a drain request
+is admitted leaves the stale notification pending for the next eligibility
+event; an admitted reader failure still has a bounded retry window. This
+never applies the stale record. Present the tag again if a scan could not
+complete.
 If no notification has been observed, use the diagnostic command while idle.
 A successful scan uses the CFS material mapping, even when filament is unloaded.
 The base K2 has no side-panel reader.
