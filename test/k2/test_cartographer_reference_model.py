@@ -58,8 +58,8 @@ class CartographerReferenceModelTest(unittest.TestCase):
         self.config._config = self.autosave
         self.config._mcu = self.mcu
         self.config.scan_model_prefix = "cartographer scan_model"
-        self.config.bed_mesh = SimpleNamespace(zero_reference_position=(175, 175),
-                                               horizontal_move_z=5.)
+        self.config.bed_mesh = SimpleNamespace(
+            zero_reference_position=(175, 175), horizontal_move_z=5.)
         self.config.general = SimpleNamespace(x_offset=0, y_offset=-21,
                                               travel_speed=120., lift_speed=5.)
         self.saved = self.config.prepare_scan_model(
@@ -74,7 +74,8 @@ class CartographerReferenceModelTest(unittest.TestCase):
         self.probe = SimpleNamespace(scan=self.scan,
                                      perform_touch=mock.Mock(return_value=0.1))
         self.macro = ScanCalibrateMacro(self.probe, self.toolhead, self.config)
-        self.session = self.mcu.start_session.return_value.__enter__.return_value
+        self.session = (
+            self.mcu.start_session.return_value.__enter__.return_value)
         self.session.items = self.samples(0.)
         self.session.get_items.return_value = self.session.items
 
