@@ -10,10 +10,15 @@ import sys
 from pathlib import Path
 import time
 import unittest
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "klippy"))
 from extras import serial_485 as transport
-from hardware_bus_native_fixture import Fixture
+from hardware_bus_native_fixture import Fixture, Printer
+from extras.k2_hardware_bus_client import (
+    SESSION, SESSION_BEGIN, SESSION_END, CONTROL_BUDGET, OK,
+)
+from gcode import GCodeDispatch, CommandError
 
 
 class CodecTests(unittest.TestCase):
@@ -153,6 +158,99 @@ class NativeTransportTests(unittest.TestCase):
         self.assertTrue(done.wait(5.))
         self.assertFalse(failures,failures)
         self.assertEqual(f.device.writes,[])
+
+    def _restart_entrypoint(self):
+        printer = self.fixture.printer
+        printer.command_error = CommandError
+        exits = []
+        printer.request_exit = exits.append
+        toolhead = printer.objects["toolhead"]
+        toolhead.get_last_move_time = lambda: 0.
+        toolhead.wait_moves = lambda: None
+        toolhead.dwell = lambda _: None
+        dispatch = SimpleNamespace(is_printer_ready=True, printer=printer)
+        return dispatch, exits
+
+    def _run_restart_on_reactor(self, action):
+        done = threading.Event()
+        failures = []
+
+        def run(_now):
+            try:
+                action()
+            except BaseException as exc:
+                failures.append(exc)
+            finally:
+                done.set()
+
+        self.fixture.loop.register_async_callback(run)
+        self.assertTrue(done.wait(5.))
+        self.assertFalse(failures, failures)
+
+    def test_idle_firmware_restart_requires_native_quiesce_ack(self):
+        f, first = self.fixture, self.bus
+        dispatch, exits = self._restart_entrypoint()
+
+        def action():
+            instance, generation = first._instance, first._generation
+            # Model a native session that has not been released: a local
+            # idle snapshot does not authorize stealing it. Use real IPC
+            # so QUIESCE receives the daemon's actual BUSY response.
+            revision = first._ensure_context()
+            session = SESSION.pack(17, revision, generation, 0)
+            self.assertEqual(first._rpc(SESSION_BEGIN, session,
+                CONTROL_BUDGET, control=True), (OK, b""))
+            with self.assertRaisesRegex(CommandError, "Hardware Bus"):
+                GCodeDispatch.request_restart(dispatch, "firmware_restart")
+            self.assertEqual(exits, [])
+            self.assertTrue(first._connected)
+            self.assertEqual(first._rpc(SESSION_END, session,
+                CONTROL_BUDGET, control=True), (OK, b""))
+
+            GCodeDispatch.request_restart(dispatch, "firmware_restart")
+            self.assertEqual(exits, ["firmware_restart"])
+            self.assertFalse(first._connected)
+            first._handle_firmware_restart()
+            first._handle_disconnect()
+            f.printer = Printer(f.loop, [0x81, 0x82, 0x83, 0x84],
+                                {"X": 0x21, "Y": 0x22})
+            f.bus = None
+            f.connect()
+            self.assertEqual(f.bus._instance, instance)
+            self.assertNotEqual(f.bus._generation, generation)
+            self.assertTrue(f.bus._connected)
+            self.assertIsNone(f.proc.poll())
+
+        self._run_restart_on_reactor(action)
+        self.assertEqual(f.device.writes, [])
+
+    def test_idle_restart_without_restored_strap_proof_stays_connected(self):
+        dispatch, exits = self._restart_entrypoint()
+
+        def action():
+            self.bus._strap_proof = None
+            with self.assertRaisesRegex(CommandError, "Hardware Bus"):
+                GCodeDispatch.request_restart(dispatch, "firmware_restart")
+            self.assertEqual(exits, [])
+            self.assertTrue(self.bus._connected)
+
+        self._run_restart_on_reactor(action)
+        self.assertEqual(self.device.writes, [])
+
+    def test_active_firmware_restart_retains_terminal_owner_loss(self):
+        dispatch, exits = self._restart_entrypoint()
+
+        def action():
+            self.fixture.printer.objects["print_stats"].state = "printing"
+            self.bus._ensure_context()
+            GCodeDispatch.request_restart(dispatch, "firmware_restart")
+            self.assertEqual(exits, ["firmware_restart"])
+            self.bus._handle_firmware_restart()
+            self.bus._handle_disconnect()
+
+        self._run_restart_on_reactor(action)
+        self.assertNotEqual(self.fixture.proc.wait(timeout=2), 0)
+        self.assertEqual(self.device.writes, [])
 
     def test_invalid_wait_parameters_no_transmission(self):
         for timeout in (0., -1., float("nan"), float("inf")):

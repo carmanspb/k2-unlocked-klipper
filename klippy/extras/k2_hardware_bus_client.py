@@ -677,7 +677,19 @@ class K2HardwareBusClient:
         # Existing gcode restart waits for queued motion anyway. Never
         # transfer ownership while the actual device path is active.
         toolhead.wait_moves()
-        self._quiesce_if_safe()
+        if not self._facts()[0] & CTX_IDLE:
+            # An active/unknown-state restart retains existing protection;
+            # never treat it as a clean owner release.
+            return
+        try:
+            released = self._quiesce_if_safe()
+        except RuntimeError as exc:
+            raise self.printer.command_error(
+                "Hardware Bus owner release failed: %s" % exc)
+        if not released:
+            raise self.printer.command_error(
+                "Hardware Bus owner release is not verified. Retry restart "
+                "when the bus is idle.")
 
     def _notify_quiesce(self):
         waiter = self._quiesce_waiter

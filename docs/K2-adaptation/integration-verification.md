@@ -8,7 +8,7 @@ existing Cartographer scan macros remain in `k2-unlocked-cartographer`.
 
 | Boundary | Regression evidence |
 | --- | --- |
-| UART to motors/CFS | Fragmented/noisy frames, CRC/address matching, timeouts, disconnect cancellation and caller sessions in `test_serial_485.py` |
+| UART to motors/CFS | Fragmented/noisy frames, CRC/address matching, timeouts, disconnect cancellation, caller sessions and direct restart handoff in `test_serial_485.py` |
 | Motors to homing | Readiness gates, protection modes, coordinated cancellation and restoration failures in `test_motor_control.py` and `test_managed_homing.py` |
 | Print watch and homing | Moonraker bed-rise and print notifications, debris abort, failed-print pause, and retry in `test_print_watch.py` and `test_k2_homing_sequence.py` |
 | Motor direction to MCU motion | Native step-compression direction tracking and reset harness in `test_stepper_direction.py` |
@@ -36,6 +36,13 @@ python klippy/klippy.py --import-test
 ./scripts/check_whitespace.sh
 git diff --check
 ```
+
+A direct idle `FIRMWARE_RESTART` or `RESTART` uses the existing Hardware Bus
+IPC release acknowledgement before replacing Klipper's runtime. If the daemon
+cannot verify the release, the command reports that failure instead of dropping
+the connected owner. On success, the next Klipper runtime establishes a fresh
+owner generation without restarting the daemon. Active or unproven owner loss
+still follows the existing protective fault behavior.
 
 For automated verification and release preparation, follow the [shared K2 Unlocked release pipeline](https://github.com/carmanspb/k2-unlocked/blob/develop/docs/development/package-releases.md).
 
