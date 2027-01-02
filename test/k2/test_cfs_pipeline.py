@@ -2056,8 +2056,10 @@ class CFSPipelineTests(unittest.TestCase):
         b.box_misses[1]=1
         b.pause_print=mock.Mock()
         self.printer.objects['print_stats'].state='printing'
-        with mock.patch.object(b,'_query_box_snapshot',side_effect=BusDeferred("busy")):
-            snap=b.read_live_state(include_topology=False,strict=False,retry=False)
+        with mock.patch.object(b,'_query_box_snapshot',
+                               side_effect=BusDeferred("busy")):
+            snap=b.read_live_state(
+                include_topology=False,strict=False,retry=False)
         self.assertFalse(snap.data_ready)
         self.assertIsNone(snap.loaded_slot)
         self.assertEqual(b.path_owner,0)
@@ -2084,17 +2086,21 @@ class CFSPipelineTests(unittest.TestCase):
                                    side_effect=BusDeferred("busy")):
                 for elapsed in (0.5, budget-0.01):
                     clock=100.+elapsed
-                    snap=b.read_live_state(include_topology=False,strict=False,retry=False)
+                    snap=b.read_live_state(
+                        include_topology=False,strict=False,retry=False)
                     b._watch_loaded_box_offline(snap)
                     b.pause_print.assert_not_called()
                 for elapsed in (budget, budget+1):
                     clock=100.+elapsed
-                    snap=b.read_live_state(include_topology=False,strict=False,retry=False)
+                    snap=b.read_live_state(
+                        include_topology=False,strict=False,retry=False)
                     b._watch_loaded_box_offline(snap)
             # Event-only communication does not make the path current or
             # end the outstanding protective-pause episode.
-            with mock.patch.object(b,'_query_box_snapshot',return_value=box._DRAINING):
-                b.read_live_state(include_topology=False,strict=False,retry=False)
+            with mock.patch.object(b,'_query_box_snapshot',
+                                   return_value=box._DRAINING):
+                b.read_live_state(
+                    include_topology=False,strict=False,retry=False)
             self.assertIn(1,b.offline_handled)
             self.assertEqual(b.box_misses[1],0)
             self.assertEqual(b.path_owner,0)
@@ -2128,12 +2134,14 @@ class CFSPipelineTests(unittest.TestCase):
             with mock.patch.object(b,'_query_box_snapshot',
                                    side_effect=BusDeferred("busy")):
                 clock=130.5
-                snap=b.read_live_state(include_topology=False,strict=False,retry=False)
+                snap=b.read_live_state(
+                    include_topology=False,strict=False,retry=False)
                 b._watch_loaded_box_offline(snap)
                 b.pause_print.assert_not_called()
                 self.assertTrue(b._required_poll_owed())
                 clock=130.+budget
-                snap=b.read_live_state(include_topology=False,strict=False,retry=False)
+                snap=b.read_live_state(
+                    include_topology=False,strict=False,retry=False)
                 b._watch_loaded_box_offline(snap)
         b.pause_print.assert_called_once()
         self.assertEqual(b.box_misses[1],0)
@@ -2158,7 +2166,8 @@ class CFSPipelineTests(unittest.TestCase):
             with mock.patch.object(b,'_query_box_snapshot',side_effect=query):
                 for elapsed in (0.5, 30):
                     clock=100.+elapsed
-                    snap=b.read_live_state(include_topology=False,strict=False,retry=False)
+                    snap=b.read_live_state(
+                        include_topology=False,strict=False,retry=False)
                     b._watch_loaded_box_offline(snap)
         self.assertEqual(b.path_owner,0)
         self.assertTrue(snap.tracking)
@@ -2175,10 +2184,13 @@ class CFSPipelineTests(unittest.TestCase):
         b.pause_print=mock.Mock()
         self.printer.objects['print_stats'].state='printing'
         with mock.patch.object(b,'_query_box_snapshot',side_effect=[
-                BusReadAmbiguous("transmitted uncertain"), BusReadFenced("no tx")]):
-            first=b.read_live_state(include_topology=False,strict=False,retry=False)
+                BusReadAmbiguous("transmitted uncertain"),
+                BusReadFenced("no tx")]):
+            first=b.read_live_state(
+                include_topology=False,strict=False,retry=False)
             b._watch_loaded_box_offline(first)
-            second=b.read_live_state(include_topology=False,strict=False,retry=False)
+            second=b.read_live_state(
+                include_topology=False,strict=False,retry=False)
             b._watch_loaded_box_offline(second)
         self.assertEqual(b.box_misses[1],1)
         self.assertFalse(b._box_online(1))
@@ -2205,7 +2217,8 @@ class CFSPipelineTests(unittest.TestCase):
         b.pause_print=mock.Mock()
         self.printer.objects['print_stats'].state='printing'
         with mock.patch.object(b,'_query_box_snapshot',side_effect=query):
-            snap=b.read_live_state(include_topology=False,strict=False,retry=False)
+            snap=b.read_live_state(
+                include_topology=False,strict=False,retry=False)
         self.assertFalse(snap.data_ready)
         self.assertEqual(b.path_owner,0)
         self.assertTrue(snap.tracking)
@@ -2215,7 +2228,8 @@ class CFSPipelineTests(unittest.TestCase):
         b._watch_loaded_box_offline(snap)
         b.pause_print.assert_not_called()
 
-    def test_first_admitted_timeout_retains_active_source_even_if_other_lane(self):
+    def test_first_admitted_timeout_retains_active_source_even_if_other_lane(
+            self):
         b=self.box
         del b.read_live_state
         self.controller.sensor=self.controller.path_present=True
@@ -2232,7 +2246,8 @@ class CFSPipelineTests(unittest.TestCase):
         b.pause_print=mock.Mock()
         self.printer.objects['print_stats'].state='printing'
         with mock.patch.object(b,'_query_box_snapshot',side_effect=query):
-            snap=b.read_live_state(include_topology=False,strict=False,retry=False)
+            snap=b.read_live_state(
+                include_topology=False,strict=False,retry=False)
         self.assertEqual(b.path_owner,0)
         self.assertEqual(b.tracking_owner,old)
         self.assertEqual(b.box_misses[1],1)
@@ -2256,7 +2271,8 @@ class CFSPipelineTests(unittest.TestCase):
                 raise BusReadFenced("required owner")
             return original(address,driver,topology)
         with mock.patch.object(b,'_query_box_snapshot',side_effect=query):
-            snap=b.read_live_state(include_topology=False,strict=False,retry=False)
+            snap=b.read_live_state(
+                include_topology=False,strict=False,retry=False)
         self.assertEqual(b.path_owner,0)
         self.assertEqual(b.tracking_owner,old)
         self.assertIsNone(snap.loaded_slot)
@@ -2268,7 +2284,8 @@ class CFSPipelineTests(unittest.TestCase):
         b=self.box
         del b.read_live_state
         b._state_fenced.add(1)
-        with mock.patch.object(b,'_query_box_snapshot',return_value=box._DRAINING):
+        with mock.patch.object(b,'_query_box_snapshot',
+                               return_value=box._DRAINING):
             b.read_live_state(include_topology=False,strict=False,retry=False)
         self.assertFalse(b._box_online(1))
         b.read_live_state(include_topology=False,strict=False,retry=False)
@@ -2294,7 +2311,8 @@ class CFSPipelineTests(unittest.TestCase):
         driver.query_rfid_records.assert_not_called()
         self.assertEqual(b.profile(0)['color'],'#112233')
 
-    def test_admitted_presence_timeout_cannot_apply_stale_pending_metadata(self):
+    def test_admitted_presence_timeout_cannot_apply_stale_pending_metadata(
+            self):
         b=self.box
         driver=mock.Mock()
         b.drivers[1]=driver

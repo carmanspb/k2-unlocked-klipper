@@ -84,8 +84,10 @@ INVALID_PAYLOADS = [
     snapshot(first=device(b"a"*12, cache=CACHE[:-1] + bytes([CACHE[-1]^1]))),
     snapshot(first=device(b"a"*12, cache=build_485_frame(2, 0x02, b"A:busy"))),
     snapshot(first=device(b"a"*12, cache=build_485_frame(1, 0x03, b"A:busy"))),
-    snapshot(first=device(b"a"*12, cache=build_485_frame(1, 0x02, b"A:busy", 1))),
-    snapshot(first=device(b"a"*12, cache=build_485_frame(1, 0x02, b"A:busy;A:none"))),
+    snapshot(first=device(b"a"*12,
+                          cache=build_485_frame(1, 0x02, b"A:busy", 1))),
+    snapshot(first=device(b"a"*12, cache=build_485_frame(
+        1, 0x02, b"A:busy;A:none"))),
     snapshot(first=device(b"a"*12, cache=build_485_frame(1, 0x02, b"E:none"))),
     snapshot(first=device(b"a"*12, cache=build_485_frame(1, 0x02, b"A:\xff"))),
     snapshot(first=device(b"a"*12, cache=CACHE, presence=4)),
@@ -127,7 +129,8 @@ def test_exact_revalidation():
     verified, changed, errors = cfs.revalidate(client, retained)
     assert verified == {1:uid} and changed == (2,) and len(errors) == 2
     assert [body[0] for body, _ in client.calls] == [1,2,3,4]
-    assert all(body[3] == 0xa2 and timeout == .5 for body, timeout in client.calls)
+    assert all(body[3] == 0xa2 and timeout == .5
+               for body, timeout in client.calls)
 
 
 if __name__ == "__main__":

@@ -301,7 +301,8 @@ class ExternalRfidReader:
             self.pending = None
             # Optional side reader failure never stops printing. No timer
             # or readiness event can prove recovery of this same wire key.
-            logging.warning("Side RFID cache read unavailable until verified recovery")
+            logging.warning(
+                "Side RFID cache read unavailable until verified recovery")
             return self.reactor.NEVER
         if message == "bus busy":
             if drain_only and self.pending is request and _attempt == 0:
@@ -381,7 +382,8 @@ class ExternalRfidReader:
                     self.read_fenced = True
                     self.needs_drain = bool(self.notify_asserted)
                     self.pending = None
-                elif generation != self.generation or context != self._context():
+                elif (generation != self.generation or
+                      context != self._context()):
                     message = "printer state changed"
                 elif self.pending is None:
                     if (record is not None or

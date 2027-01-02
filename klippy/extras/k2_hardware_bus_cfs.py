@@ -18,7 +18,8 @@ CFS_SETTLED, CFS_FAILED, CFS_IDENTITY_CHANGED, CFS_EXPIRED = 4, 5, 6, 9
 IPC_NOT_READY = 11
 IDENTITY_CHANGED = "CFS identity changed during an active job"
 TOPOLOGY_EXPIRED = "CFS topology initialization expired; topology not verified"
-LOADER_BLOCKED = "CFS is in loader mode; end the active job and reconnect when the printer is idle"
+LOADER_BLOCKED = ("CFS is in loader mode; end the active job and reconnect "
+                  "when the printer is idle")
 FACT_UNKNOWN, FACT_PENDING, FACT_OBSERVED, FACT_FAILED, FACT_SKIPPED = range(5)
 UID_BYTES = 12
 MAX_DEVICES = 4
@@ -110,7 +111,8 @@ def decode_snapshot(payload, known):
     if len(payload) < HEAD.size:
         raise ValueError("truncated native CFS snapshot")
     phase, epoch, generation, count = HEAD.unpack_from(payload)
-    if phase not in (CFS_SETTLED, CFS_FAILED, CFS_IDENTITY_CHANGED, CFS_EXPIRED) or not epoch or not generation:
+    if (phase not in (CFS_SETTLED, CFS_FAILED, CFS_IDENTITY_CHANGED,
+                      CFS_EXPIRED) or not epoch or not generation):
         raise ValueError("invalid native CFS terminal snapshot")
     online, evidence, reservations = {}, {}, validate_known(known)
     pos = HEAD.size
@@ -151,7 +153,8 @@ def decode_snapshot(payload, known):
     if phase == CFS_EXPIRED:
         if online or evidence:
             raise ValueError("expired native CFS contains stale topology")
-        return LifecycleResult({}, reservations, (TOPOLOGY_EXPIRED,), {}, generation)
+        return LifecycleResult({}, reservations, (TOPOLOGY_EXPIRED,), {},
+                               generation)
     if phase != CFS_SETTLED:
         # Partial identities remain diagnostics only; they cannot authorize
         # a new driver mapping or change a saved identity reservation.
@@ -159,7 +162,8 @@ def decode_snapshot(payload, known):
                  "native CFS initialization failed; topology not verified")
         return LifecycleResult({}, reservations, (error,), {}, generation)
     for address, uid in online.items():
-        reservations = {a: u for a, u in reservations.items() if a == address or u != uid}
+        reservations = {a: u for a, u in reservations.items()
+                        if a == address or u != uid}
         reservations[address] = uid
     return LifecycleResult(online, reservations, (), evidence, generation)
 
@@ -182,7 +186,8 @@ def initialize(client, target, known, policy, metadata, on_verified=None,
             # job before a new observation can even be admitted.
             return LifecycleResult({}, dict(known), (IDENTITY_CHANGED,), {}, 0)
         if status != 0:
-            raise RuntimeError("native CFS initialization rejected (%d)" % status)
+            raise RuntimeError("native CFS initialization rejected (%d)"
+                               % status)
         try:
             return decode_snapshot(payload, known)
         except ValueError as exc:
@@ -203,7 +208,8 @@ def reclaim(client, lost):
             if uid is not None and (len(uid) != UID_BYTES or not any(uid)):
                 raise ValueError("invalid lost CFS identity")
             payload += struct.pack("<B12s", uid is not None, uid or b"")
-        status, reply = client._rpc(CFS_RECLAIM, payload, CFS_BUDGET, control=True)
+        status, reply = client._rpc(
+            CFS_RECLAIM, payload, CFS_BUDGET, control=True)
         if status == 7:
             return (), (LOADER_BLOCKED,)
         if status == IPC_NOT_READY:
@@ -240,13 +246,15 @@ def revalidate(client, retained):
             reply = client.cmd_send_data_with_response(
                 build_485_body(address, 0xa2), .5)
             if not reply:
-                errors.append("CFS %d did not answer identity verification" % address)
+                errors.append("CFS %d did not answer identity verification"
+                              % address)
                 continue
             reply = bytes(reply)
             if (not check_485_frame_crc(reply)[0] or len(reply) != 20
                     or reply[1] != address or reply[3:6] != b"\0\xa2\x01"
                     or reply[6] not in (0, 1) or not any(reply[7:-1])):
-                errors.append("CFS %d returned invalid identity evidence" % address)
+                errors.append("CFS %d returned invalid identity evidence"
+                              % address)
                 continue
             if reply[7:-1] != expected:
                 changed.append(address)
@@ -255,5 +263,6 @@ def revalidate(client, retained):
             else:
                 verified[address] = expected
         except Exception as exc:
-            errors.append("CFS %d identity verification failed: %s" % (address, exc))
+            errors.append("CFS %d identity verification failed: %s"
+                          % (address, exc))
     return verified, tuple(changed), tuple(errors)

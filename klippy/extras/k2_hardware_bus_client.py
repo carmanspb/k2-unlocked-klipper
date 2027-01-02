@@ -6,12 +6,15 @@
 #
 # Part of K2 Unlocked Hardware Bus client.
 # Source: https://github.com/carmanspb/k2-unlocked-klipper
-"""Klippy reactor client for the local K2 hardware-bus daemon.
-
-This module never opens a UART. The independent daemon enforces typed wire
-operation admission. The client uses the same typed protocol in normal service mode and isolated
-software integration tests.
-"""
+(
+    'Klippy reactor client for the local K2 hardware-bus daemon.\n'
+    '\n'
+    'This module never opens a UART. The independent daemon enforces '
+    'typed wire\n'
+    'operation admission. The client uses the same typed protocol in '
+    'normal service mode and isolated\n'
+    'software integration tests.\n'
+)
 import errno
 import logging
 import math
@@ -46,21 +49,26 @@ TRANSACTION = struct.Struct("<QQIBBBB12sB")
 SESSION = struct.Struct("<QQQB")
 MAX_PACKET = 2048
 
-HELLO, INVENTORY, CANCEL, PING, QUERY_STATE, REQUEST, SESSION_BEGIN,     SESSION_END, SET_CONTEXT = range(1, 10)
+(HELLO, INVENTORY, CANCEL, PING, QUERY_STATE, REQUEST, SESSION_BEGIN,
+ SESSION_END, SET_CONTEXT) = range(1, 10)
 QUIESCE = 12
 COMPLETE = 128
 CFS_PROGRESS = 129
 FAULT_EVENT = 130
 FAULT_EVENT_DATA = struct.Struct("<QQQQB")
 FAULT_REASONS = ("", "uart_rx", "uart_tx", "tx_deadline", "unclosed_wire",
-                 "control", "owner_lost", "internal", "critical_deadline", "cfs_motion_uncertain",
+                 "control", "owner_lost", "internal", "critical_deadline",
+                 "cfs_motion_uncertain",
                  "cfs_topology_uncertain", "unverified_trailing_event")
 CFS_PROGRESS_HEADER = struct.Struct("<QQQQB")
-OK, BUSY, INVALID, TIMEOUT, AMBIGUOUS, CANCELLED, FAULT, BLOCKED_LOADER, DEFERRED, FENCED, LEASE_CONFLICT, NOT_READY = range(12)
+(OK, BUSY, INVALID, TIMEOUT, AMBIGUOUS, CANCELLED, FAULT, BLOCKED_LOADER,
+ DEFERRED, FENCED, LEASE_CONFLICT, NOT_READY) = range(12)
 STATUS_NAMES = ("ok", "busy", "invalid", "timeout", "ambiguous", "cancelled",
-                "fault", "blocked_loader", "deferred", "fenced", "lease_conflict", "not_ready")
+                "fault", "blocked_loader", "deferred", "fenced",
+                "lease_conflict", "not_ready")
 
-REQ_IDLE_ONLY, REQ_PRIORITY_HINT, REQ_COLLECTION, REQ_PERIODIC, REQ_EVENT_VERIFY, REQ_DRIVER_READY = 1, 2, 4, 8, 16, 32
+(REQ_IDLE_ONLY, REQ_PRIORITY_HINT, REQ_COLLECTION, REQ_PERIODIC,
+ REQ_EVENT_VERIFY, REQ_DRIVER_READY) = 1, 2, 4, 8, 16, 32
 
 
 class BusProtectionLeaseConflict(RuntimeError):
@@ -68,7 +76,8 @@ class BusProtectionLeaseConflict(RuntimeError):
 
 
 class BusDriverNotReady(RuntimeError):
-    """The native readiness deadline expired without a verified enabled driver."""
+    ('The native readiness deadline expired without a verified enabled '
+     'driver.')
 
 
 class BusDeferred(RuntimeError):
@@ -107,14 +116,17 @@ DRIVER_READY_POLICY_MAX = 5.
 def _encode(kind, ident, payload=b""):
     if len(payload) > MAX_PACKET - HEADER.size or ident <= 0:
         raise ValueError("invalid hardware-bus packet size or id")
-    return HEADER.pack(b"K2", IPC_VERSION, kind, 0, 0, len(payload), ident) + payload
+    return HEADER.pack(b"K2", IPC_VERSION, kind, 0, 0,
+                       len(payload), ident) + payload
 
 
 def _decode(data):
     if not HEADER.size <= len(data) <= MAX_PACKET:
         raise ValueError("invalid hardware-bus packet size")
-    magic, version, kind, status, reserved, length, ident =         HEADER.unpack_from(data)
-    if (magic != b"K2" or version != IPC_VERSION or kind not in (COMPLETE, CFS_PROGRESS, FAULT_EVENT) or reserved
+    (magic, version, kind, status, reserved, length, ident) = (
+        HEADER.unpack_from(data))
+    if (magic != b"K2" or version != IPC_VERSION
+            or kind not in (COMPLETE, CFS_PROGRESS, FAULT_EVENT) or reserved
             or status >= len(STATUS_NAMES)
             or length != len(data) - HEADER.size or not ident):
         raise ValueError("invalid hardware-bus completion header")
@@ -129,7 +141,8 @@ def _decode(data):
 
 
 class _Pending:
-    def __init__(self, ident, kind, deadline, completion, handler, progress_cb, submitted=None):
+    def __init__(self, ident, kind, deadline, completion, handler,
+                 progress_cb, submitted=None):
         self.ident = ident
         self.kind = kind
         self.deadline = deadline
@@ -284,7 +297,8 @@ class K2HardwareBusClient:
                       "box:operation_ended", "box:poll_sample",
                       "box:telemetry_disconnected", "idle_timeout:idle",
                       "idle_timeout:ready", "idle_timeout:printing",
-                      "pause_resume:resumed", "pause_resume:cancelled", "print_stats:paused",
+                      "pause_resume:resumed", "pause_resume:cancelled",
+                      "print_stats:paused",
                       "print_stats:complete_printing",
                       "print_stats:cancelled_printing",
                       "print_stats:error_printing", "print_stats:reset",
@@ -305,7 +319,8 @@ class K2HardwareBusClient:
     @contextmanager
     def priority_requests(self):
         caller = self._caller()
-        self._priority_callers[caller] = self._priority_callers.get(caller, 0) + 1
+        self._priority_callers[caller] = (
+            self._priority_callers.get(caller, 0) + 1)
         try:
             yield
         finally:
@@ -356,31 +371,36 @@ class K2HardwareBusClient:
         mask = 0
         for address in addresses:
             if type(address) is not int or not base <= address < base + width:
-                raise RuntimeError("unsupported %s bus address: %r" % (label, address))
+                raise RuntimeError("unsupported %s bus address: %r" % (label,
+                    address))
             bit = 1 << (address - base)
             if mask & bit:
-                raise RuntimeError("duplicate %s bus address: 0x%02x" % (label,address))
+                raise RuntimeError("duplicate %s bus address: 0x%02x" % (label,
+                    address))
             mask |= bit
         return mask
 
     def _configured_capabilities(self):
         # All configured extras have completed construction by klippy:connect.
         # Use their actual address contracts; model names do not confer device
-        # presence or authority. Native admission still requires verified replies.
+        # presence or authority. Native admission still requires verified
+        # replies.
         motor = self.printer.lookup_object("motor_control", None)
         if motor is None:
             raise RuntimeError("hardware bus requires configured motor_control")
         motors = self._capability_mask(motor.axes.serial_target_addrs(),
                                        0x81, 4, "motor")
         if motors & 0x03 != 0x03:
-            raise RuntimeError("hardware bus requires configured XY motor addresses")
+            raise RuntimeError(
+                "hardware bus requires configured XY motor addresses")
         belt = self.printer.lookup_object("k2_belt_tension", None)
         belts = 0
         if belt is not None:
             belts = self._capability_mask(belt.addresses.values(),
                                           0x21, 2, "belt")
             if not belts:
-                raise RuntimeError("configured belt object has no bus addresses")
+                raise RuntimeError(
+                    "configured belt object has no bus addresses")
         return motors, belts
 
     def _start_hello(self):
@@ -399,7 +419,8 @@ class K2HardwareBusClient:
         if (not instance or not generation or not sequence or self._connected
                 or motors or cfs or expected & ~0x0f or belts & ~0x03
                 or (expected, belts) != self._declared_capabilities):
-            raise RuntimeError("invalid hardware-bus initial authority snapshot")
+            raise RuntimeError(
+                "invalid hardware-bus initial authority snapshot")
         self._instance, self._generation = instance, generation
         self._snapshot_sequence = sequence
         self._expected_motors, self._expected_belts = expected, belts
@@ -454,7 +475,8 @@ class K2HardwareBusClient:
             return
         try:
             if self._connecting:
-                error = self._sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                error = self._sock.getsockopt(socket.SOL_SOCKET,
+                                              socket.SO_ERROR)
                 if error:
                     raise OSError(error, "K2 Hardware Bus connect")
                 self._start_hello()
@@ -492,7 +514,8 @@ class K2HardwareBusClient:
                     self._deliver_fault(ident,payload)
                     return
                 pending = self._pending.get(ident)
-                if pending is None or self.reactor.monotonic() >= pending.deadline:
+                if (pending is None
+                        or self.reactor.monotonic() >= pending.deadline):
                     raise ValueError("unknown/expired hardware-bus completion")
                 if kind == CFS_PROGRESS:
                     self._deliver_cfs_progress(pending, payload)
@@ -505,7 +528,8 @@ class K2HardwareBusClient:
                     pending.handler(status, payload)
                 self._pending.pop(ident, None)
                 if pending.kind == REQUEST:
-                    age_ms = 1000. * (self.reactor.monotonic() - pending.submitted)
+                    age_ms = 1000. * (
+                        self.reactor.monotonic() - pending.submitted)
                     self._stats["max_wire_pending_age_ms"] = max(
                         self._stats["max_wire_pending_age_ms"], age_ms)
                 self._stats["completions"] += 1
@@ -522,7 +546,8 @@ class K2HardwareBusClient:
                 generation != self._generation or
                 sequence != self._snapshot_sequence + 1 or
                 not 0 < reason < len(FAULT_REASONS)):
-            raise ValueError("invalid hardware-bus fatal event generation/reason")
+            raise ValueError(
+                "invalid hardware-bus fatal event generation/reason")
         # The authentic daemon reports loss before closing where possible.
         # Release all client readiness/waiters immediately; no heartbeat wait.
         self._snapshot_sequence = sequence
@@ -546,13 +571,15 @@ class K2HardwareBusClient:
             if (phase == CFS_SETTLED and
                     (not pending.progress_seq or
                      result.online != pending.progress_uidmap)):
-                raise ValueError("terminal CFS mapping differs from current evidence")
+                raise ValueError(
+                    "terminal CFS mapping differs from current evidence")
         elif pending.kind == 13:
             # Reclaim terminal ABI is a recovered mask, not a second
             # snapshot. Even an empty success requires current progress.
             if (len(payload) != 1 or not pending.progress_seq or
                     payload[0] & ~(pending.progress_mask or 0)):
-                raise ValueError("terminal CFS reclaim mask lacks current evidence")
+                raise ValueError(
+                    "terminal CFS reclaim mask lacks current evidence")
 
     def _deliver_cfs_progress(self, pending, payload):
         if (pending.kind not in (11, 13)
@@ -668,7 +695,8 @@ class K2HardwareBusClient:
                 not flags & (CTX_PRINTING | CTX_HOMING | CTX_CFS_PATH))
 
     def _quiesce_if_safe(self):
-        if not self._connected or self._quiescing or not self._safe_handoff_facts():
+        if (not self._connected or self._quiescing
+                or not self._safe_handoff_facts()):
             return False
         # Stop admitting new application work; existing lease/session ends,
         # context and heartbeat continue. Wait only on actual completions
@@ -768,7 +796,8 @@ class K2HardwareBusClient:
         if self._quiescing and kind in (REQUEST, SESSION_BEGIN, 11, 13):
             raise RuntimeError("hardware-bus transport quiescing")
         return self._wait(self._queue(kind, payload, budget, control=control,
-                                      critical=critical, progress_cb=progress_cb))
+                                      critical=critical,
+                                      progress_cb=progress_cb))
 
     def _preprint(self, *args):
         self._print_pending = True
@@ -828,7 +857,8 @@ class K2HardwareBusClient:
             return
         self._context_callback = True
         epoch = (self._instance,self._generation)
-        self.reactor.register_callback(lambda now: self._refresh_context(now,epoch))
+        self.reactor.register_callback(lambda now: self._refresh_context(now,
+            epoch))
 
     def _refresh_context(self, eventtime, epoch):
         if epoch != (self._instance,self._generation):
@@ -857,7 +887,8 @@ class K2HardwareBusClient:
             raise ValueError("unknown hardware bus authority kind")
         caller = self._caller()
         if kind in self._revoked_authority:
-            raise RuntimeError("hardware-bus authority transition already active")
+            raise RuntimeError(
+                "hardware-bus authority transition already active")
         self._revoked_authority[kind] = caller
         self._context_epochs[kind] += 1
         if self._connected:
@@ -872,7 +903,8 @@ class K2HardwareBusClient:
             # blocks finish; no stale commit can authorize a new connection.
             return
         if owner is not self._caller():
-            raise RuntimeError("hardware-bus authority transition owner mismatch")
+            raise RuntimeError(
+                "hardware-bus authority transition owner mismatch")
         del self._revoked_authority[kind]
         if self._connected:
             self._ensure_context()
@@ -913,7 +945,8 @@ class K2HardwareBusClient:
                     if self._facts() == facts:
                         self._context_dirty = False
                         return revision
-                raise RuntimeError("hardware-bus safety context changed repeatedly")
+                raise RuntimeError(
+                    "hardware-bus safety context changed repeatedly")
 
         except Exception as exc:
             # A rejected/unacknowledged revoke leaves remote authority
@@ -1045,13 +1078,15 @@ class K2HardwareBusClient:
         if (scoped_addr != address or len(uid) != 12 or not any(uid)
                 or not isinstance(mask,int) or not 0 <= mask <= 15
                 or getattr(box,"box_ids",{}).get(address) != uid):
-            raise RuntimeError("CFS mutation scope does not match current identity")
+            raise RuntimeError(
+                "CFS mutation scope does not match current identity")
         epochs = tuple(self._context_epochs[k]
                        for k in ("operation","path","identity"))
         return (address,uid,mask),epochs
 
     def _do_wire(self, body, response_ms, attempts, session, priority,
-                 only_if_idle, collection, scope, scope_epochs, periodic, event_verify=False,
+                 only_if_idle, collection, scope, scope_epochs, periodic,
+                     event_verify=False,
                  driver_ready=False):
         timeout = response_ms / 1000.
         # Post-TX response budget is not an admission deadline. Preserve
@@ -1067,7 +1102,8 @@ class K2HardwareBusClient:
             # operation. The control helper bounds its own acknowledgements.
             budget = 3 * CONTROL_BUDGET
         elif not only_if_idle:
-            budget += (LAB_CRITICAL_QUEUE_LIMIT if self._critical_wire_budget(body)
+            budget += (LAB_CRITICAL_QUEUE_LIMIT if self._critical_wire_budget(
+                body)
                        else MAX_LEGACY_LEASE)
         deadline = self.reactor.monotonic() + budget
         revision = self._waiting_context(body, deadline)
@@ -1083,7 +1119,8 @@ class K2HardwareBusClient:
             current = tuple(self._context_epochs[k]
                             for k in ("operation","path","identity"))
             if current != scope_epochs or self._revoked_authority:
-                raise RuntimeError("CFS mutation authority changed before admission")
+                raise RuntimeError(
+                    "CFS mutation authority changed before admission")
         flags = (REQ_IDLE_ONLY if only_if_idle else 0)
         flags |= (REQ_PRIORITY_HINT if priority else 0)
         flags |= (REQ_COLLECTION if collection else 0)
@@ -1102,10 +1139,13 @@ class K2HardwareBusClient:
                 error = RuntimeError("unexpected driver readiness result")
                 self._transport_failure("reader_error", error)
                 raise error
-            raise BusDriverNotReady("XY driver did not enable within the service readiness deadline")
+            raise BusDriverNotReady(
+                "XY driver did not enable within the service "
+                "readiness deadline")
         if status == LEASE_CONFLICT:
             if not event_verify or reply:
-                error = RuntimeError("unexpected protection lease-conflict result")
+                error = RuntimeError(
+                    "unexpected protection lease-conflict result")
                 self._transport_failure("reader_error", error)
                 raise error
             raise BusProtectionLeaseConflict(
@@ -1120,10 +1160,12 @@ class K2HardwareBusClient:
             raise BusDeferred("serial485 request deferred before transmission")
         if status == AMBIGUOUS and self._timeout_is_legacy_none(body):
             self._stats["read_ambiguous"] += 1
-            raise BusReadAmbiguous("serial485 admitted read has ambiguous response")
+            raise BusReadAmbiguous(
+                "serial485 admitted read has ambiguous response")
         if status == FENCED:
             self._stats["read_fenced"] += 1
-            raise BusReadFenced("serial485 read fenced by unresolved response identity")
+            raise BusReadFenced(
+                "serial485 read fenced by unresolved response identity")
         if status == TIMEOUT:
             self._stats["admitted_timeouts"] += 1
             if not self._timeout_is_legacy_none(body):
@@ -1131,7 +1173,8 @@ class K2HardwareBusClient:
                 # only. Never let
                 # any other uncertain mutation/collection look like an
                 # empty successful result.
-                error = RuntimeError("invalid safe-timeout status for hardware-bus operation")
+                error = RuntimeError(
+                    "invalid safe-timeout status for hardware-bus operation")
                 self._transport_failure("reader_error", error)
                 raise error
             # Exact side cache and ordinary CFS state observations must
@@ -1146,7 +1189,8 @@ class K2HardwareBusClient:
                  (func in (0x02, 0x03) and len(data) == 1 and data[0] <= 15)))
             if (driver_ready or addr == 0x11 and body[2:] == b"\xff\x02"
                     or cfs_observation):
-                raise BusReadTimeout("hardware-bus observation timed out after admission")
+                raise BusReadTimeout(
+                    "hardware-bus observation timed out after admission")
             return True, None
         if status != OK:
             raise RuntimeError("serial485 hardware-bus request %s" %
@@ -1202,7 +1246,8 @@ class K2HardwareBusClient:
             if started:
                 self.reactor.register_async_callback(
                     lambda _now: self._transport_failure(
-                        "reader_error", RuntimeError("external caller expired")))
+                        "reader_error", RuntimeError(
+                            "external caller expired")))
             raise RuntimeError("serial485 external completion expired")
         value, error = result[0]
         if error is not None:
@@ -1210,45 +1255,57 @@ class K2HardwareBusClient:
         return value
 
     def _submit_wire(self, data, timeout, attempts, session=None,
-                     only_if_idle=False, collection=False, periodic=False, event_verify=False,
+                     only_if_idle=False, collection=False, periodic=False,
+                     event_verify=False,
                      driver_ready=False):
         body = self._prepare_body(data)
         if periodic and (len(body) != 5 or not 0x81 <= body[0] <= 0x84
                          or body[2:] != b"\x00\x0c\x0b" or attempts != 1
                          or session or only_if_idle or collection):
-            raise ValueError("periodic protection requires exact singleton read")
+            raise ValueError(
+                "periodic protection requires exact singleton read")
         if event_verify and (len(body)!=5 or not 0x81<=body[0]<=0x84
                              or body[2:]!=b"\x00\x0c\x0b" or attempts!=1
-                             or session or only_if_idle or collection or periodic):
+                             or session or only_if_idle or collection
+                             or periodic):
             raise ValueError("event protection requires exact singleton read")
         if driver_ready and (len(body) != 5 or body[0] not in (0x81, 0x82)
                              or body[2:] != b"\x00\x05\x04" or attempts != 1
-                             or session or only_if_idle or collection or periodic
+                             or session or only_if_idle or collection
+                             or periodic
                              or event_verify):
-            raise ValueError("driver readiness requires exact XY singleton read")
+            raise ValueError(
+                "driver readiness requires exact XY singleton read")
         if self._quiescing and only_if_idle:
             return False, None
-        timeout = float(timeout if timeout is not None else self.default_timeout)
-        if not math.isfinite(timeout) or timeout <= 0. or timeout > MAX_LEGACY_LEASE:
-            raise ValueError("serial485 response timeout outside protocol bounds")
+        timeout = float(timeout if timeout is not None
+                        else self.default_timeout)
+        if (not math.isfinite(timeout) or timeout <= 0.
+                or timeout > MAX_LEGACY_LEASE):
+            raise ValueError(
+                "serial485 response timeout outside protocol bounds")
         if (isinstance(attempts, bool) or not isinstance(attempts, int)
                 or not 1 <= attempts <= 3):
             raise ValueError("serial485 attempts must be 1..3")
         response_ms = max(1, math.ceil(timeout * 1000.))
         if driver_ready and response_ms > 1000:
-            raise ValueError("driver readiness observation timeout outside bounds")
+            raise ValueError(
+                "driver readiness observation timeout outside bounds")
         scope, scope_epochs = self._scope_for_wire(body)
         caller = self._caller()
         priority = caller in self._priority_callers
         session = (self._session_callers.get(caller, 0)
                    if session is None else session)
         if (periodic or event_verify or driver_ready) and session:
-            raise RuntimeError("scoped motor observation cannot borrow a session")
+            raise RuntimeError(
+                "scoped motor observation cannot borrow a session")
         return self._invoke(
             lambda: self._do_wire(body, response_ms, attempts, session,
                                   priority, only_if_idle, collection,
-                                  scope, scope_epochs, periodic, event_verify, driver_ready),
-            critical=driver_ready or priority or self._critical_wire_budget(body))
+                                  scope, scope_epochs, periodic, event_verify,
+                                      driver_ready),
+            critical=driver_ready or priority or self._critical_wire_budget(
+                body))
 
     def _send_data_with_response(self, data, timeout=1.0, attempts=1,
                                  session=None):
@@ -1262,8 +1319,10 @@ class K2HardwareBusClient:
         return self._submit_wire(data, timeout, 1, periodic=True)[1]
 
     def send_event_protection(self, data, timeout):
-        """Unexpected kinematic signal: do not queue behind a long owned lease."""
-        return self._submit_wire(data, timeout, 1, session=0,event_verify=True)[1]
+        ('Unexpected kinematic signal: do not queue behind a long owned '
+         'lease.')
+        return self._submit_wire(data, timeout, 1, session=0,
+                                 event_verify=True)[1]
 
     def wait_motor_driver_ready(self, data, timeout):
         """Delegate readiness observations to the service; never retry here."""
@@ -1301,7 +1360,8 @@ class K2HardwareBusClient:
             generation = self._generation
             authority = self._session_authority()
             if (kind == SESSION_END and
-                    self._session_authorities.get(token) != (generation,authority)):
+                    self._session_authorities.get(token)
+                    != (generation, authority)):
                 # Native context ACK has already revoked the old token.
                 # Do not send a stale SESSION_END or mask the actual failure.
                 return generation,authority
@@ -1348,7 +1408,8 @@ class K2HardwareBusClient:
         return False, "hardware_bus: " + " ".join(
             "%s=%s" % (key, fields[key])
             for key in ("connected", "ipc_requests", "completions",
-                        "admission_busy", "pre_tx_deferred", "admitted_timeouts",
+                        "admission_busy", "pre_tx_deferred",
+                        "admitted_timeouts",
                         "read_fenced", "read_ambiguous", "ipc_errors",
                         "max_wire_pending_age_ms"))
 

@@ -58,10 +58,14 @@ class NativeTransportTests(unittest.TestCase):
         self.side_reply = transport.build_485_frame(0x11, 2, b"unknown")
 
     def test_matching_ignores_wrong_address_function(self):
-        wrong_addr = transport.build_485_frame(2, 0xa2, bytes([1, 0, 2])+bytes(11))
-        wrong_func = transport.build_485_frame(1, 0xa1, bytes([1, 0, 1])+bytes(11))
-        self.device.on_write = lambda wire: self.device.rx.put(wrong_addr+wrong_func+self.reply)
-        self.assertEqual(self.bus.cmd_send_data_with_response(self.query, .5), self.reply)
+        wrong_addr = transport.build_485_frame(2, 0xa2, bytes([1, 0,
+            2])+bytes(11))
+        wrong_func = transport.build_485_frame(1, 0xa1, bytes([1, 0,
+            1])+bytes(11))
+        self.device.on_write = lambda wire: self.device.rx.put(
+            wrong_addr+wrong_func+self.reply)
+        self.assertEqual(self.bus.cmd_send_data_with_response(self.query, .5),
+            self.reply)
         self.assertEqual(len(self.device.writes), 1)
 
     def test_fragmented_reply_matching(self):
@@ -70,7 +74,8 @@ class NativeTransportTests(unittest.TestCase):
             time.sleep(.01)
             self.device.rx.put(self.reply[3:])
         self.device.on_write = fragmented
-        self.assertEqual(self.bus.cmd_send_data_with_response(self.query, .5), self.reply)
+        self.assertEqual(self.bus.cmd_send_data_with_response(self.query, .5),
+            self.reply)
 
     def test_empty_discovery_round_is_one_broadcast(self):
         self.device.on_write = None
@@ -83,7 +88,8 @@ class NativeTransportTests(unittest.TestCase):
         move = b"\x00\x00\x00\x00\x01"
         def response(packet):
             data = bytes([1,2,3,4]) if packet[4] == 0 else packet[5:-1]
-            self.device.rx.put(transport.build_485_frame(packet[1],packet[4],data))
+            self.device.rx.put(transport.build_485_frame(packet[1],packet[4],
+                data))
         self.device.on_write = response
         def send_move(addr):
             return self.bus.cmd_send_data_with_response(
@@ -137,7 +143,8 @@ class NativeTransportTests(unittest.TestCase):
                 f.bus=None
                 f.connect()
                 self.assertNotEqual(f.bus._generation,generation)
-                self.assertEqual((f.bus._expected_motors,f.bus._expected_belts),(7,1))
+                self.assertEqual((f.bus._expected_motors,f.bus._expected_belts),
+                    (7,1))
             except BaseException as error:
                 failures.append(error)
             finally:
@@ -168,14 +175,16 @@ class NativeTransportTests(unittest.TestCase):
     def test_idle_background_request_does_not_enter_open_session(self):
         self.device.on_write = lambda wire: self.device.rx.put(self.side_reply)
         with self.bus.request_session():
-            self.assertEqual(self.bus.try_send_data_with_response(self.side, .5),
+            self.assertEqual(self.bus.try_send_data_with_response(self.side,
+                .5),
                              (False, None))
             self.assertEqual(self.device.writes, [])
         # The next eligible observation may still see a physical quiet guard;
         # admission refusal remains no-TX. Bound the synthetic test wait.
         deadline = time.monotonic() + 1.
         while True:
-            admitted, reply = self.bus.try_send_data_with_response(self.side, .5)
+            admitted, reply = self.bus.try_send_data_with_response(self.side,
+                .5)
             if admitted:
                 break
             self.assertEqual(self.device.writes, [])
@@ -189,7 +198,8 @@ class NativeTransportTests(unittest.TestCase):
         deadline = time.monotonic() + 1.
         while True:
             try:
-                admitted, _ = self.bus.try_send_data_with_response(self.side, .05)
+                admitted, _ = self.bus.try_send_data_with_response(self.side,
+                    .05)
             except transport.BusReadTimeout:
                 break
             self.assertFalse(admitted, "an admitted timeout must be typed")
@@ -218,7 +228,8 @@ class NativeTransportTests(unittest.TestCase):
         self.fixture.verify_motor(0x81)
         def reply(wire):
             size = 8 if wire[4] == 0xc else 4
-            self.device.rx.put(transport.build_485_frame(0x81,wire[4],bytes(size)))
+            self.device.rx.put(transport.build_485_frame(0x81,wire[4],
+                bytes(size)))
         self.device.on_write = reply
         result = []
         def foreign():
@@ -248,7 +259,8 @@ class NativeTransportTests(unittest.TestCase):
             with self.bus.request_session():
                 raise RuntimeError("test body")
         with self.bus.request_session() as session:
-            self.assertEqual(session.cmd_send_data_with_response(self.query, .5),
+            self.assertEqual(session.cmd_send_data_with_response(self.query,
+                .5),
                              self.reply)
 
     def test_loss_cancels_active_and_queued_requests(self):
@@ -261,7 +273,8 @@ class NativeTransportTests(unittest.TestCase):
             except RuntimeError as exc:
                 results.append(str(exc))
         one = threading.Thread(target=request, args=(self.query,))
-        two = threading.Thread(target=request, args=(transport.build_485_body(2,0xa2),))
+        two = threading.Thread(target=request, args=(transport.build_485_body(2,
+            0xa2),))
         one.start()
         try:
             self.assertTrue(entered.wait(1.))

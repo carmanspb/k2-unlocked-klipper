@@ -48,7 +48,8 @@ def run_native(quiesce=False, unexpected_wake=False, periodic_recovery=False,
                         continue
                     buffer += os.read(master, 512)
                     while len(buffer) >= 3 and len(buffer) >= buffer[2] + 3:
-                        packet, buffer = buffer[:buffer[2]+3], buffer[buffer[2]+3:]
+                        packet, buffer = buffer[:buffer[2]+3], buffer[buffer[
+                            2]+3:]
                         assert bus.check_485_frame_crc(packet)[0]
                         addr, fn, payload = packet[1], packet[4], packet[5:-1]
                         seen.append((addr, fn, payload))
@@ -72,16 +73,19 @@ def run_native(quiesce=False, unexpected_wake=False, periodic_recovery=False,
                         else:
                             if quiesce and fn == 8:
                                 time.sleep(.03)
-                            reply = bus.build_485_frame(addr, fn, bytes(8 if fn==0xc else 4))
+                            reply = bus.build_485_frame(addr, fn,
+                                bytes(8 if fn==0xc else 4))
                             if (periodic_recovery and fn == 0xc
                                     and seen.count((addr,fn,payload)) == 1):
                                 # A real error response must survive recovery,
                                 # not be replaced with a fabricated clear.
                                 reply = bus.build_485_frame(
-                                    addr,fn,(1<<8).to_bytes(4,"little")+bytes(4),
+                                    addr,fn,(1<<8).to_bytes(4,
+                                        "little")+bytes(4),
                                     header_byte=2)
 
-                        if (periodic_recovery or periodic_failure) and fn == 0xc:
+                        if (periodic_recovery
+                            or periodic_failure) and fn == 0xc:
                             # Same original wire lease: fail CRC, then deliver
                             # an independently valid current-owner response.
                             bad = reply[:-1] + bytes([reply[-1] ^ 1])
@@ -97,23 +101,32 @@ def run_native(quiesce=False, unexpected_wake=False, periodic_recovery=False,
 
         r = reactor.SelectReactor()
         handlers = {}
-        motor = SimpleNamespace(axes=SimpleNamespace(serial_target_addrs=lambda:[0x81,0x82,0x83,0x84]),
+        motor = SimpleNamespace(axes=SimpleNamespace(
+            serial_target_addrs=lambda:[0x81,0x82,0x83,0x84]),
                                 _startup_generation=1, _startup_started=True,
                                 _startup_complete=False,
-                                startup_completion_token=lambda: (1 if motor._startup_complete else None))
+                                startup_completion_token=lambda: (
+                                    1 if motor._startup_complete else None))
         box = SimpleNamespace(_connection_generation=1, operation_depth=0,
                               api=SimpleNamespace(active=None),
-                              change_engine=SimpleNamespace(running_operation=lambda: None),
-                              drivers_ready=False, external_rfid_context=lambda now: None)
-        objects = {"gcode": SimpleNamespace(register_command=lambda *args, **kwargs: None),
+                              change_engine=SimpleNamespace(
+                                  running_operation=lambda: None),
+                              drivers_ready=False, external_rfid_context=
+                                  lambda now: None)
+        objects = {"gcode": SimpleNamespace(register_command=lambda *args,
+            **kwargs: None),
                    "motor_control": motor, "box": box,
-                   "k2_belt_tension": SimpleNamespace(addresses={"X":0x21,"Y":0x22}),
-                   "homing": SimpleNamespace(has_active_homing_session=lambda: False),
-                   "toolhead": SimpleNamespace(check_busy=lambda now: (now, now, True)),
+                   "k2_belt_tension": SimpleNamespace(addresses={"X":0x21,
+                       "Y":0x22}),
+                   "homing": SimpleNamespace(
+                       has_active_homing_session=lambda: False),
+                   "toolhead": SimpleNamespace(check_busy=lambda now: (now, now,
+                       True)),
                    "print_stats": SimpleNamespace(state="standby")}
         class Printer:
             def get_reactor(self): return r
-            def lookup_object(self, name, default=None): return objects.get(name, default)
+            def lookup_object(self, name,
+                default=None): return objects.get(name, default)
             def register_event_handler(self, event, callback):
                 handlers.setdefault(event, []).append(callback)
             def send_event(self, event, *args):
@@ -124,7 +137,8 @@ def run_native(quiesce=False, unexpected_wake=False, periodic_recovery=False,
         class Config:
             def get_printer(self): return printer
             def get_name(self): return "serial_485 test"
-            def get(self, name, default): return endpoint if name == "socket" else default
+            def get(self, name,
+                default): return endpoint if name == "socket" else default
             def getint(self, name, default, **kwargs): return default
             def getfloat(self, name, default, **kwargs): return default
 
@@ -138,7 +152,8 @@ def run_native(quiesce=False, unexpected_wake=False, periodic_recovery=False,
                 client._strap_proof="restored"
                 client._strap_epoch=1
                 with r.assert_no_pause():
-                    printer.send_event("motor_control:bus_strap_state","invalidated")
+                    printer.send_event("motor_control:bus_strap_state",
+                        "invalidated")
                 assert client._strap_proof is None
                 assert client._context_dirty
                 printer.send_event("motor_control:bus_strap_state","unknown")
@@ -161,7 +176,8 @@ def run_native(quiesce=False, unexpected_wake=False, periodic_recovery=False,
                     # observes explicit not-ready then ready on closed leases.
                     result = client.wait_motor_driver_ready(
                         bus.build_485_body(0x81, 5, b"\x04"), .3)
-                    assert result == bus.build_485_frame(0x81, 5, b"\x00\x01\x01")
+                    assert result == bus.build_485_frame(0x81, 5,
+                        b"\x00\x01\x01")
                     assert seen.count((0x81, 5, b"\x04")) == 2
                 motor._startup_complete=True
                 printer.send_event("motor_control:startup_settled")
@@ -175,13 +191,15 @@ def run_native(quiesce=False, unexpected_wake=False, periodic_recovery=False,
                         except expected:
                             pass
                         else:
-                            raise AssertionError("unverified protection observation accepted")
+                            raise AssertionError(
+                                "unverified protection observation accepted")
                     # Native admission rejects same-key reuse before TX.
                     assert seen.count((0x81,0xc,b"\x0b")) == 1
                     return
                 if periodic_recovery:
                     result = client.send_periodic_protection(protection, 1.)
-                    assert result[3] == 2 and result[5:9] == (1<<8).to_bytes(4,"little")
+                    assert result[3] == 2 and result[5:9] == (1<<8).to_bytes(4,
+                        "little")
                 else:
                     result = client.cmd_send_data_with_response(protection)
                 assert result and result[1]==0x81
@@ -195,7 +213,8 @@ def run_native(quiesce=False, unexpected_wake=False, periodic_recovery=False,
                 assert result and result[1]==0x81
                 with client.request_session() as session:
                     # Unrelated terminal/side eligibility changes must not
-                    # revoke a session whose operation/path/identity did not change.
+                    # revoke a session whose operation/path/identity did not
+                    # change.
                     box.drivers_ready=True
                     box.external_rfid_context=lambda now: ("test",)
                     client._ensure_context()
@@ -214,7 +233,8 @@ def run_native(quiesce=False, unexpected_wake=False, periodic_recovery=False,
                         except RuntimeError as exc:
                             assert "session authority changed" in str(exc)
                         else:
-                            raise AssertionError("stale session reused authority")
+                            raise AssertionError(
+                                "stale session reused authority")
                     begun = r.completion()
                     completed = []
                     def concurrent_read(_now):
@@ -235,7 +255,8 @@ def run_native(quiesce=False, unexpected_wake=False, periodic_recovery=False,
                                        lambda: r.register_callback(exercise))
         try:
             until = time.monotonic()+3
-            while not Path(endpoint).exists() and proc.poll() is None and time.monotonic()<until:
+            while not Path(endpoint).exists() and proc.poll(
+                ) is None and time.monotonic()<until:
                 time.sleep(.002)
             assert Path(endpoint).exists()
             r.register_callback(lambda now: client._handle_connect())

@@ -46,7 +46,8 @@ class ExternalRfidReaderTests(unittest.TestCase):
 
     def complete_cfs_startup(self, count=0, errors=()):
         online = {i: bytes([i]) * 12 for i in range(1, count + 1)}
-        result = SimpleNamespace(evidence={}, errors=errors, online=online, known=online)
+        result = SimpleNamespace(evidence={}, errors=errors, online=online,
+                                 known=online)
         with mock.patch.object(self.box, '_native_startup',
                                return_value=result), \
                 mock.patch.object(self.box, '_initialize_rfid'):
@@ -198,7 +199,8 @@ class ExternalRfidReaderTests(unittest.TestCase):
 
     def test_typed_defer_keeps_fresh_attempt_without_consuming_budget(self):
         self.bus.try_send_data_with_response.side_effect = [
-            BusDeferred("pre tx"), (True, build_485_frame(0x11,0x02,TAP_RECORD))]
+            BusDeferred("pre tx"),
+            (True, build_485_frame(0x11,0x02,TAP_RECORD))]
         self.notify(self.reactor.now,True)
         self.step()
         self.assertIsNotNone(self.reader.pending)
@@ -240,7 +242,9 @@ class ExternalRfidReaderTests(unittest.TestCase):
                 self.assertTrue(self.reader.needs_drain)
                 self.box.pause_print.assert_not_called()
 
-    def test_native_optional_missing_cache_holds_notification_without_wire_replay(self):
+    def \
+    test_native_optional_missing_cache_holds_notification_without_wire_replay(
+            self):
         worker=Fixture()
         self.addCleanup(worker.close)
         worker.start_background()

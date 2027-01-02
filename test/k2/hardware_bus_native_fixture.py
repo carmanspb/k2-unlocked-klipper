@@ -71,7 +71,8 @@ class Printer:
         self.objects = {
             "gcode": SimpleNamespace(register_command=lambda *a, **k: None),
             "motor_control": self.motor, "box": self.box,
-            "toolhead": SimpleNamespace(check_busy=lambda now: (now, now, True)),
+            "toolhead": SimpleNamespace(check_busy=lambda now: (now, now,
+                True)),
             "homing": SimpleNamespace(has_active_homing_session=lambda: False),
             "print_stats": SimpleNamespace(state="standby"),
         }
@@ -80,7 +81,8 @@ class Printer:
                 addresses=belt_addresses)
 
     def get_reactor(self): return self.loop
-    def lookup_object(self, name, default=None): return self.objects.get(name, default)
+    def lookup_object(self, name, default=None): return self.objects.get(name,
+        default)
     def register_event_handler(self, event, callback):
         self.events.setdefault(event, []).append(callback)
     def send_event(self, event, *args):
@@ -96,14 +98,16 @@ class Config:
         self.path = endpoint
     def get_printer(self): return self.printer
     def get_name(self): return "serial_485 serial485"
-    def get(self, name, default): return self.path if name == "socket" else default
+    def get(self, name,
+        default): return self.path if name == "socket" else default
     def getint(self, name, default, **kwargs): return default
     def getfloat(self, name, default, **kwargs): return default
 
 
 class Fixture:
     def __init__(self, loop=None, model="plus"):
-        self.directory = tempfile.TemporaryDirectory(prefix="k2-transport-unit-")
+        self.directory = tempfile.TemporaryDirectory(
+            prefix="k2-transport-unit-")
         self.endpoint = str(Path(self.directory.name) / "bus.sock")
         self.master, self.slave = pty.openpty()
         tty.setraw(self.slave)
@@ -118,7 +122,8 @@ class Fixture:
                                      stderr=subprocess.DEVNULL)
         self.device = Device(self.master)
         self.loop = loop or SelectReactor()
-        motor_addresses = [0x81,0x82,0x83,0x84] if model == "plus" else [0x81,0x82]
+        motor_addresses = [0x81,0x82,0x83,0x84] if model == "plus" else [0x81,
+            0x82]
         belt_addresses = {"X":0x21,"Y":0x22} if model == "plus" else {}
         self.printer = Printer(self.loop, motor_addresses, belt_addresses)
         self.bus = None
@@ -161,7 +166,8 @@ class Fixture:
             elif func == 0x08:
                 data = b"\x00"
             else:
-                raise AssertionError("unexpected lifecycle command " + hex(func))
+                raise AssertionError("unexpected lifecycle command " + hex(
+                    func))
             self.device.rx.put(serial_485.build_485_frame(address, func, data))
         self.device.on_write = reply
         try:
@@ -185,7 +191,8 @@ class Fixture:
                     serial_485.build_485_frame(address,0xe,bytes([address])))
                 assert self.bus.cmd_send_data_with_response(
                     serial_485.build_485_body(address,0xe,b"\x02"),.5)
-                self.printer.send_event("motor_control:bus_strap_state","restored")
+                self.printer.send_event("motor_control:bus_strap_state",
+                    "restored")
                 self.printer.motor._startup_complete = True
                 self.printer.send_event("motor_control:startup_settled")
                 self.device.writes.clear()
@@ -196,7 +203,8 @@ class Fixture:
                 done.set()
         self.loop.register_async_callback(prepare)
         if not done.wait(3.) or errors:
-            raise RuntimeError("native test motor verification failed: %s" % errors)
+            raise RuntimeError("native test motor verification failed: %s"
+                % errors)
 
     def start_background(self):
         ready = threading.Event()

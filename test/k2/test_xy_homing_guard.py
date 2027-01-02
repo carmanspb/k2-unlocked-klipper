@@ -195,16 +195,19 @@ class XYHomingGuardTest(unittest.TestCase):
 
     def test_readiness_refusal_preserves_previously_enabled_axis(self):
         self.enabled.update(stepper_x=True, stepper_y=False)
-        self.targets["x"].wait_driver_ready.side_effect = RuntimeError("not ready")
+        self.targets["x"].wait_driver_ready.side_effect = RuntimeError(
+            "not ready")
         with self.assertRaisesRegex(RuntimeError, "not ready"):
             self.control._handle_homing_move_begin(self.move("y"))
-        self.stepper_enable.set_motors_enable.assert_called_with(("stepper_y",), False)
+        self.stepper_enable.set_motors_enable.assert_called_with(
+            ("stepper_y",), False)
         self.assertEqual(self.enabled, {"stepper_x": True, "stepper_y": False})
         self.targets["x"].wait_driver_ready.assert_called_once()
         self.targets["x"].control_query.assert_not_called()
 
     def test_readiness_refusal_after_authority_loss_does_not_write_enable(self):
-        for reason in ("shutdown", "replaced_move", "abort", "force_stop", "motion"):
+        for reason in ("shutdown", "replaced_move", "abort", "force_stop",
+                       "motion"):
             with self.subTest(reason=reason):
                 self.setUp()
                 self.enabled.update(stepper_x=False, stepper_y=False)

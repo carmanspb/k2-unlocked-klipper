@@ -1270,7 +1270,8 @@ class MotorFirmwareClient:
         # The service owns the immutable readiness deadline and all samples.
         # Do not fall back to a raw query or retry an unverified outcome.
         if self.framed or addr not in (0x81, 0x82):
-            raise RuntimeError("driver readiness requires a shared-bus XY motor")
+            raise RuntimeError(
+                "driver readiness requires a shared-bus XY motor")
         packet = self._packet(addr, FUNC_CONTROL, bytes([CONTROL_OP_QUERY]))
         response = self.transport.wait_motor_driver_ready(packet, timeout)
         if not response:
@@ -1278,7 +1279,8 @@ class MotorFirmwareClient:
         frame = self._parse_validated_response(
             bytes(response), addr, FUNC_CONTROL, "driver readiness")
         if frame["status"] != 0 or frame["payload"] != b"\x00\x01\x01":
-            raise RuntimeError("XY driver did not enable or readiness was unverified")
+            raise RuntimeError(
+                "XY driver did not enable or readiness was unverified")
         public = self._public_frame_result({
             "addr": addr, "packet_hex": packet.hex(),
             "response_hex": bytes(response).hex()}, frame)
@@ -2448,7 +2450,8 @@ class MotorAxisTarget:
         )
 
     def protection(
-        self, data: int, timeout: float = MOTOR_COMMAND_TIMEOUT, *, periodic=False,
+        self, data: int, timeout: float = MOTOR_COMMAND_TIMEOUT, *,
+        periodic=False,
         event_verify=False
     ) -> dict:
         return self._with_axis(
@@ -2756,7 +2759,8 @@ class MotorAxisController:
     ) -> dict:
         return {
             axis: self.target(axis).protection(data=data, timeout=timeout,
-                                              periodic=periodic, event_verify=event_verify)
+                                              periodic=periodic,
+                                              event_verify=event_verify)
             for axis in axes
         }
 
@@ -3197,7 +3201,8 @@ class MotorPinManager:
         self._strapped = True
         result = self._schedule_sequence(self.dir_sequence)
         if self._read_pin_levels() != self.dir_sequence:
-            raise RuntimeError("motor discovery strap did not match requested MCU levels")
+            raise RuntimeError(
+                "motor discovery strap did not match requested MCU levels")
         self.printer.send_event("motor_control:bus_strap_state", "held")
         return result
 
@@ -4131,7 +4136,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         print_time, estimated, empty = toolhead.check_busy(
             self.reactor.monotonic())
         if not empty or print_time > estimated or self.printer.is_shutdown():
-            raise RuntimeError("XY enable motion boundary could not be verified")
+            raise RuntimeError(
+                "XY enable motion boundary could not be verified")
 
     def _startup_prepare_xy_drivers(self):
         # The first CoreXY step after startup must not race driver enable.
@@ -4828,7 +4834,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
     ):
         axes = self.managed_axes if axes is None else tuple(axes)
         result = self.axes.check_protection(axes, data=data, timeout=timeout,
-                                            periodic=periodic, event_verify=event_verify)
+                                            periodic=periodic,
+                                            event_verify=event_verify)
         for axis, detail in result.items():
             if detail.get("active"):
                 self._update_fault_state(axis, detail)
@@ -4964,12 +4971,14 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         toolhead = self.printer.lookup_object("toolhead")
         print_time, estimated, empty = toolhead.check_busy(now)
         if empty and print_time > estimated:
-            enabled = self.printer.lookup_object("stepper_enable").get_status(now)
+            enabled = self.printer.lookup_object(
+                "stepper_enable").get_status(now)
             if not any(enabled["steppers"].values()):
                 if self._startup_motion_waiting is None:
                     self._startup_motion_waiting = now
                     _klog("startup awaiting MCU motion queue boundary: "
-                          "print_time=%.6f estimated=%.6f", print_time, estimated)
+                          "print_time=%.6f estimated=%.6f",
+                          print_time, estimated)
                 # The estimate can move as clocksync updates or another
                 # client reserves a later watermark. Recheck all facts at
                 # the predicted completion, never assume a timer proves idle.
@@ -4989,7 +4998,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         print_time, estimated, empty = toolhead.check_busy(now)
         if not empty or print_time > estimated:
             _klog("motor service idle guard: lookahead_empty=%s "
-                  "print_time=%.6f estimated=%.6f", empty, print_time, estimated)
+                  "print_time=%.6f estimated=%.6f",
+                  empty, print_time, estimated)
             raise MotorServiceUnavailable(
                 "Motor service requires an idle motion queue")
         toolhead.flush_step_generation()
@@ -5210,7 +5220,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                     self._restore_xy_enable_after_readiness_refusal(
                         hmove, newly_enabled, toolhead, stepper_enable)
                 except Exception:
-                    _klog("failed restoring new XY enables after readiness refusal",
+                    _klog("failed restoring new XY enables after "
+                          "readiness refusal",
                           level=logging.exception)
             _klog("xy homing preflight query failed axis=%s pass=%d",
                   axis, pass_number, level=logging.exception)
@@ -5544,7 +5555,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             raise self.printer.command_error(blocker)
 
     def _query_protection_axes(
-        self, axes, data: int, timeout: float, source: str, *, event_verify=False
+        self, axes, data: int, timeout: float, source: str, *,
+        event_verify=False
     ) -> dict:
         axes = tuple(axes)
         details = self.query_protection_status(
@@ -6062,7 +6074,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         # their existing verification/cleanup behavior.
         event_verify = (
             axis in self.kinematic_axes and not during_homing
-            and self._startup_complete and self.is_ready and self.motor_params_init
+            and self._startup_complete and self.is_ready
+            and self.motor_params_init
             and not (axis == "x" and self.is_check_cut_pos_start)
         )
         try:
@@ -6095,7 +6108,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             # The existing unverified kinematic fault independently shuts
             # down Klipper/its standard MCUs, not the autonomous feeder.
             self._handle_unverified_axis_fault(
-                axis, source + ":lease_conflict", exc, during_homing=during_homing
+                axis, source + ":lease_conflict", exc,
+                during_homing=during_homing
             )
         except Exception as exc:
             _klog(

@@ -1190,7 +1190,8 @@ class Box:
         if retained_ids is not None:
             if k2_hardware_bus_cfs.IDENTITY_CHANGED in self.address_errors:
                 self.drivers_ready = False
-                self.printer.invoke_shutdown(k2_hardware_bus_cfs.IDENTITY_CHANGED)
+                self.printer.invoke_shutdown(
+                    k2_hardware_bus_cfs.IDENTITY_CHANGED)
                 return
             for address, uid in retained_ids.items():
                 if address in result.online and result.online[address] != uid:
@@ -1245,9 +1246,11 @@ class Box:
                         fact.presence == k2_hardware_bus_cfs.FACT_OBSERVED):
                     self.rfid_presence[address] = fact.slot_mask
                     self._restore_rfid_percentages(address, fact.slot_mask)
-            self.snapshot = replace(self.snapshot, slot_mask=self._presence_mask())
+            self.snapshot = replace(
+                self.snapshot, slot_mask=self._presence_mask())
         # The runtime poll must re-establish coherent path state before
-        # resuming; no startup policy write or forced RFID read on retained jobs.
+        # resuming; no startup policy write or forced RFID read on retained
+        # jobs.
         if (generation != self._connection_generation
                 or self.printer.is_shutdown()):
             return
@@ -1644,7 +1647,8 @@ class Box:
             return dict(self._startup_status(), partial_unload_available=False)
         return dict(self._topology_status(), cfs_ready=False,
                     partial_unload_available=False, startup_phase="error",
-                    startup_error=self._startup_error or "Unable to read CFS status")
+                    startup_error=self._startup_error or
+                        "Unable to read CFS status")
 
     def _empty_status(self):
         """Every field clients read unconditionally, nothing to show.
@@ -1775,7 +1779,8 @@ class Box:
         for address in sorted(self._discovering or self.drivers):
             online = address in self._discovering or self._box_online(address)
             reply = (self.box_last.get(address)
-                     if online and address not in self._state_defer_since else None)
+                     if online and address not in self._state_defer_since
+                     else None)
             status_code = reply.status if reply else None
             state_code = reply.box_state if reply else None
             boxes.append({
@@ -3234,7 +3239,8 @@ class Box:
                 context = "box %d" % address
                 self._set_rfid_policy(address, driver, enabled)
                 # Only a positively acknowledged policy change can be safely
-                # reversed after a later failure. Do not replay uncertain writes.
+                # reversed after a later failure. Do not replay
+                # uncertain writes.
                 attempted[address] = driver
             context = "settings file"
             self.store.set_setting("rfid_insert_reading_enabled", enabled)
@@ -3370,7 +3376,8 @@ class Box:
                 observed = k2_hardware_bus_cfs.FACT_OBSERVED
                 if (fact is None or fact.policy != observed
                         or fact.presence != observed):
-                    raise BoxError("native policy or inlet baseline not verified")
+                    raise BoxError(
+                        "native policy or inlet baseline not verified")
                 local_mask = fact.slot_mask
                 self.rfid_presence[address] = local_mask
                 self._restore_rfid_percentages(address, local_mask)
@@ -3661,7 +3668,8 @@ class Box:
             self._invalidate_spoolman(slot)
 
     def _watch_pending_rfid(self, address, driver):
-        if address in self._presence_fenced or address in self._rfid_cache_fenced:
+        if (address in self._presence_fenced or
+                address in self._rfid_cache_fenced):
             return
         # Startup can discover an existing read. Observe it without
         # queueing an insertion or applying its cached profile.
@@ -3703,7 +3711,8 @@ class Box:
                 self.rfid_seen_invalid.add(slot)
 
     def _finish_pending_rfid(self, address, state_reply):
-        if address in self._presence_fenced or address in self._rfid_cache_fenced:
+        if (address in self._presence_fenced or
+                address in self._rfid_cache_fenced):
             return
         slots = self._pending_rfid_slots(address)
         if state_reply.box_state == box_protocol.BOX_STATE_PRELOAD:
@@ -4045,7 +4054,8 @@ class Box:
         try:
             self._authority_commit("operation")
             self.printer.send_event("box:operation_started")
-            reply = self._native_mutation(address, mask, driver.force_rfid_read, mask)
+            reply = self._native_mutation(
+                address, mask, driver.force_rfid_read, mask)
         finally:
             if self.rfid_forced is tools:
                 try:
@@ -5327,7 +5337,8 @@ class Box:
                         # cooperate while the toolhead draws out the tail.
                         # Do not create a new steady-print tracking owner.
                         self._require_reply(
-                            self._native_mutation(address, 1 << local, driver.set_tracking,
+                            self._native_mutation(address, 1 << local,
+                                                  driver.set_tracking,
                                                   local, timeout=1.0),
                             "enable CFS tail feed")
                         armed = True
@@ -5472,7 +5483,8 @@ class Box:
         generation = self._connection_generation
         reply = (self._stop_tracking_wire(driver, address) if local is None
                  else self._native_mutation(
-                     address, 1 << local, driver.set_tracking, local, timeout=1.0))
+                     address, 1 << local, driver.set_tracking, local,
+                     timeout=1.0))
         if generation != self._connection_generation:
             raise BoxError("CFS connection changed while setting tracking")
         reply = self._require_reply(reply, context)
@@ -5869,7 +5881,8 @@ class Box:
                     self.box_last[address] = replies[address]
                     if address not in unverified:
                         self._state_fenced.discard(address)
-                if address not in unverified and address not in self._state_fenced:
+                if (address not in unverified and
+                        address not in self._state_fenced):
                     self.offline_handled.discard(address)
             elif (address in deferred or
                     (address in self._state_fenced and
@@ -6300,8 +6313,10 @@ class Box:
                 % (address, self.slot_label(slot)),
                 target=slot,
                 automatic=True,
-                action=(("Wait for verified recovery of CFS unit %d, then resume."
-                         if unverified else "Wait for CFS unit %d to reconnect, then resume.")
+                action=(("Wait for verified recovery of CFS unit %d, "
+                         "then resume."
+                         if unverified else "Wait for CFS unit %d "
+                         "to reconnect, then resume.")
                         % address),
             )
             self._warn(self.change_engine.recovery_notice())
@@ -6348,7 +6363,8 @@ class Box:
                 continue
             self.reconnect_noted.add(error)
             _klog("box reconnect: %s", error, level=logging.warning)
-            if error in (ADDRESS_WEDGE_WARNING, k2_hardware_bus_cfs.LOADER_BLOCKED):
+            if error in (ADDRESS_WEDGE_WARNING,
+                         k2_hardware_bus_cfs.LOADER_BLOCKED):
                 self._warn(error)
         for address in addresses:
             # Native recovery only returns verified identities at their
@@ -6395,7 +6411,8 @@ class Box:
                 stats = self.printer.lookup_object("print_stats", None)
                 if (self.path_owner is not None or
                         self.change_engine.mapping_filename is not None or
-                        (stats is not None and stats.state in ("printing", "paused"))):
+                        (stats is not None and
+                         stats.state in ("printing", "paused"))):
                     self.printer.invoke_shutdown(message)
                     return
             for unit in verified:
@@ -6426,7 +6443,8 @@ class Box:
             self.rfid_presence.pop(address, None)
             self._initialize_box_rfid(address, self.drivers[address])
         except Exception as exc:
-            self._warn("RFID initialization failed on box %d: %s" % (address, exc))
+            self._warn("RFID initialization failed on box %d: %s"
+                       % (address, exc))
         finally:
             if (generation == self._connection_generation
                     and not self.printer.is_shutdown()):
@@ -6679,7 +6697,8 @@ class Box:
             # Stop inside the caller's transport session before releasing it.
             try:
                 reply = self._native_mutation(driver.address, 1 << local,
-                                              driver.load_stage, local, 6, timeout=1.0)
+                                              driver.load_stage, local, 6,
+                                              timeout=1.0)
                 if reply is None or reply.status != 0:
                     self._warn("Unable to verify CFS feed stop after failure")
             except Exception:
@@ -6839,7 +6858,8 @@ class Box:
                     self._verify_runout_replacement(
                         slot, replacement_identity, slots.value)
                 stage4 = self._native_mutation(address, 1 << local,
-                                               load_driver.load_stage, local, 4, timeout=1.0)
+                                               load_driver.load_stage, local, 4,
+                                               timeout=1.0)
                 if stage4 is not None and stage4.status != 0x00:
                     raise BoxError(box_protocol.status_detail(stage4.status))
                 self.check_operation_abort(fault_generation)
@@ -6860,7 +6880,8 @@ class Box:
                         break
 
                     stage5 = self._native_mutation(address, 1 << local,
-                                                   load_driver.load_stage, local, 5, timeout=1.0)
+                                                   load_driver.load_stage,
+                                                   local, 5, timeout=1.0)
                     if stage5 is None:
                         self.reactor.pause(
                             self.reactor.monotonic() + STAGE5_POLL
@@ -6921,13 +6942,15 @@ class Box:
 
                 self.check_operation_abort(fault_generation)
                 self._require_reply(
-                    self._native_mutation(address, 1 << local, load_driver.load_stage,
+                    self._native_mutation(address, 1 << local,
+                                          load_driver.load_stage,
                                           local, 6, timeout=5.0),
                     "load stage 6",
                 )
                 self.check_operation_abort(fault_generation)
             stage7 = self._native_mutation(address, 1 << local,
-                                           driver.load_stage, local, 7, timeout=2.0)
+                                           driver.load_stage, local, 7,
+                                           timeout=2.0)
             if stage7 is None:
                 _klog(
                     "box %d did not respond to the final load nudge; "

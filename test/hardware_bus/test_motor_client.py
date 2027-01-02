@@ -1,8 +1,11 @@
-"""Local client ABI checks using pinned Klippy's real reactor and socketpair peer.
-
-Run with K2_KLIPPY_SOURCE=<path>/klippy and a host Python with greenlet.
-The peer is synthetic: these are IPC tests, not physical peripheral tests.
-"""
+(
+    "Local client ABI checks using pinned Klippy's real reactor and "
+    'socketpair peer.\n'
+    '\n'
+    'Run with K2_KLIPPY_SOURCE=<path>/klippy and a host Python with greenlet.\n'
+    'The peer is synthetic: these are IPC tests, not physical '
+    'peripheral tests.\n'
+)
 import os
 import socket
 import sys
@@ -20,7 +23,8 @@ from extras import k2_hardware_bus_client as bus
 def test_reply_validation():
     body = bus.build_485_body(0x81, 0x0c, b"\x0b")
     response = bus.build_485_frame(0x81, 0x0c, b"\x00")
-    assert bus.K2HardwareBusClient._decode_wire_reply(body, response, False) == response
+    assert bus.K2HardwareBusClient._decode_wire_reply(body, response,
+        False) == response
     for response in (b"", bus.build_485_frame(0x82, 0xc), b"x"):
         try:
             bus.K2HardwareBusClient._decode_wire_reply(body, response, False)
@@ -166,7 +170,8 @@ def test_driver_readiness_one_service_request_and_typed_results():
     assert len(calls)==5 and not failures
     for status,reply,flag in ((bus.NOT_READY,ready,True),
                               (bus.NOT_READY,b"",False),
-                              (bus.OK,bus.build_485_frame(0x82,5,b"\x01\x00\x00"),True)):
+                              (bus.OK,bus.build_485_frame(0x82,5,
+                                  b"\x01\x00\x00"),True)):
         try: run(status,reply,driver_ready=flag)
         except RuntimeError: pass
         else: raise AssertionError("invalid readiness completion accepted")
@@ -175,17 +180,20 @@ def test_driver_readiness_one_service_request_and_typed_results():
     for invalid in (bus.build_485_body(0x83,5,b"\x04"),
                     bus.build_485_body(0x81,5,b"\x01"),
                     bus.build_485_body(0x81,0xc,b"\x0b")):
-        try: bus.K2HardwareBusClient._submit_wire(owner,invalid,1.,1,driver_ready=True)
+        try: bus.K2HardwareBusClient._submit_wire(owner,invalid,1.,1,
+            driver_ready=True)
         except ValueError: pass
         else: raise AssertionError("invalid readiness operation admitted")
     for version in (1,2,3):
-        try: bus._decode(bus.HEADER.pack(b"K2",version,bus.COMPLETE,bus.OK,0,0,1))
+        try: bus._decode(bus.HEADER.pack(b"K2",version,bus.COMPLETE,bus.OK,0,0,
+            1))
         except ValueError: pass
         else: raise AssertionError("mixed readiness ABI accepted")
 
 
 def test_capability_declaration_from_constructed_extras_only():
-    motor=SimpleNamespace(axes=SimpleNamespace(serial_target_addrs=lambda:[0x82,0x81,0x83,0x84]))
+    motor=SimpleNamespace(axes=SimpleNamespace(serial_target_addrs=lambda:[0x82,
+        0x81,0x83,0x84]))
     belt=SimpleNamespace(addresses={"X":0x21,"Y":0x22})
     objects={"motor_control":motor,"k2_belt_tension":belt}
     owner=SimpleNamespace(printer=SimpleNamespace(
@@ -273,7 +281,8 @@ def test_progress_validation():
     bus.K2HardwareBusClient._deliver_cfs_progress(
         owner,p,event(seq=4,inventory=31))
     assert callback == [(1,{1:uid},30),(0,{},30),(0,{},31),(1,{1:uid},31)]
-    bus.K2HardwareBusClient._validate_cfs_terminal(owner,p,make_snapshot(10,31,uid))
+    bus.K2HardwareBusClient._validate_cfs_terminal(owner,p,make_snapshot(10,31,
+        uid))
     for payload in (make_snapshot(10,30,uid),
                     make_snapshot(10,31,bytes([2])*12),
                     make_snapshot(11,31,uid)):
@@ -289,7 +298,8 @@ def test_progress_validation():
     reclaim = bus._Pending(2,13,1.,None,None,None)
     for payload in (bytes([0]),bytes([1])):
         try:
-            bus.K2HardwareBusClient._validate_cfs_terminal(owner,reclaim,payload)
+            bus.K2HardwareBusClient._validate_cfs_terminal(owner,reclaim,
+                payload)
         except ValueError: pass
         else: raise AssertionError("reclaim success without progress accepted")
     bus.K2HardwareBusClient._deliver_cfs_progress(owner,reclaim,event())
@@ -310,13 +320,16 @@ def test_context_scopes():
     engine = SimpleNamespace(running_operation=lambda: False,
                              pending=None, resume_recovery=None)
     box = SimpleNamespace(_connection_generation=4, operation_depth=0,
-                          change_engine=engine, api=SimpleNamespace(active=None),
-                          drivers_ready=True, external_rfid_context=lambda now: None,
+                          change_engine=engine, api=SimpleNamespace(
+                              active=None),
+                          drivers_ready=True, external_rfid_context=lambda now:
+                              None,
                           _transport_release_address=None)
     stats = SimpleNamespace(state="standby")
     objs = {"motor_control": motor, "box": box, "print_stats": stats,
             "homing": SimpleNamespace(has_active_homing_session=lambda: False),
-            "toolhead": SimpleNamespace(check_busy=lambda now: (now, now, True))}
+            "toolhead": SimpleNamespace(check_busy=lambda now: (now, now,
+                True))}
     client = SimpleNamespace(
         printer=SimpleNamespace(lookup_object=lambda n,d=None: objs.get(n,d),
                                 is_shutdown=lambda: False,
@@ -365,7 +378,8 @@ def test_scoped_mutation_authority():
     scope, epochs = bus.K2HardwareBusClient._scope_for_wire(owner,body)
     assert scope == (1,uid,3) and epochs == (4,5,6)
     read = bus.build_485_body(1,0xa,header_byte=0xff)
-    assert bus.K2HardwareBusClient._scope_for_wire(owner,read)==((0,bytes(12),0),None)
+    assert bus.K2HardwareBusClient._scope_for_wire(owner,read)==((0,bytes(12),
+        0),None)
     for getter in (lambda:None,lambda:(2,uid,3),lambda:(1,bytes(12),3)):
         box.native_wire_scope=getter
         try: bus.K2HardwareBusClient._scope_for_wire(owner,body)
@@ -438,9 +452,11 @@ def test_reactor_exchange(fault_mode=None,fault_reason=2):
                         packet = conn.recv(8192)
                         if not packet:
                             return
-                        magic, ver, kind, _, _, length, ident = bus.HEADER.unpack_from(packet)
+                        magic, ver, kind, _, _, length, \
+                            ident = bus.HEADER.unpack_from(packet)
                         data = packet[bus.HEADER.size:]
-                        assert (magic, ver, length) == (b"K2", bus.IPC_VERSION, len(data))
+                        assert (magic, ver, length) == (b"K2", bus.IPC_VERSION,
+                            len(data))
                         seen.append(kind)
                         payload, status = b"", bus.OK
                         if kind == bus.HELLO:
@@ -449,46 +465,61 @@ def test_reactor_exchange(fault_mode=None,fault_reason=2):
                                 return
                             if fault_mode=="fault":
                                 fatal=bus.FAULT_EVENT_DATA.pack(123,456,0,0,2)
-                                conn.send(bus.HEADER.pack(b"K2",bus.IPC_VERSION,bus.FAULT_EVENT,
+                                conn.send(bus.HEADER.pack(b"K2",bus.IPC_VERSION,
+                                    bus.FAULT_EVENT,
                                           bus.FAULT,0,len(fatal),2)+fatal)
                                 continue
                             # Cached verified motor masks may never bootstrap
                             # a fresh principal and should not emit ready.
                             payload = bus.HELLO_SNAPSHOT.pack(
-                                123,456,1,1 if fault_mode=="bad_snapshot" else 0,
-                                0,3 if fault_mode=="capability_mismatch" else 15,3)
+                                123,456,1,1 if fault_mode=="bad_snapshot"
+                                    else 0,
+                                0,3 if fault_mode=="capability_mismatch"
+                                    else 15,3)
                         elif kind == bus.PING:
                             payload = bus.HELLO_STATE.pack(123,456)
                         elif kind == bus.SET_CONTEXT:
                             assert bus.CONTEXT.unpack(data)[0] == 456
                         elif kind in (11,13):
                             uid = bytes([1])*12
-                            for seq,inv,mask in ((1,77,1),(2,77,0),(3,78,0),(4,78,1)):
+                            for seq,inv,mask in ((1,77,1),(2,77,0),(3,78,0),(4,
+                                78,1)):
                                 progress = bus.CFS_PROGRESS_HEADER.pack(
-                                    123,inv,456,seq,mask)+(uid+bytes(36) if mask else bytes(48))
-                                conn.send(bus.HEADER.pack(b"K2",bus.IPC_VERSION,bus.CFS_PROGRESS,
-                                           bus.OK,0,len(progress),ident)+progress)
+                                    123,inv,456,seq,mask)+(uid+bytes(
+                                        36) if mask else bytes(48))
+                                conn.send(bus.HEADER.pack(b"K2",bus.IPC_VERSION,
+                                    bus.CFS_PROGRESS,
+                                           bus.OK,0,len(progress),
+                                               ident)+progress)
                             payload = (make_snapshot(123,78,uid)
                                        if kind==11 else bytes([1]))
                         elif kind == bus.REQUEST:
                             if seen.count(bus.REQUEST) == 3:
-                                fatal = bus.FAULT_EVENT_DATA.pack(123, 456, ident, 0, fault_reason)
-                                conn.send(bus.HEADER.pack(b"K2",bus.IPC_VERSION,bus.FAULT_EVENT,
+                                fatal = bus.FAULT_EVENT_DATA.pack(123, 456,
+                                    ident, 0, fault_reason)
+                                conn.send(bus.HEADER.pack(b"K2",bus.IPC_VERSION,
+                                    bus.FAULT_EVENT,
                                     bus.FAULT,0,len(fatal),2)+fatal)
                                 continue
-                            token, revision, ms, attempts, flags, reserved, scoped_addr, uid, mask = bus.TRANSACTION.unpack_from(data)
-                            assert revision and token == 0 and ms == 1000 and attempts == 1 and reserved == 0
+                            token, revision, ms, attempts, flags, reserved, \
+                                scoped_addr, uid, mask = \
+                                    bus.TRANSACTION.unpack_from(data)
+                            assert revision and token == 0 and ms == 1000 \
+                                and attempts == 1 and reserved == 0
                             assert scoped_addr == mask == 0 and uid == bytes(12)
                             body = data[bus.TRANSACTION.size:]
                             if flags & bus.REQ_IDLE_ONLY:
                                 status = bus.BUSY
                             else:
                                 time.sleep(.03)
-                                payload = bus.build_485_frame(body[0], body[3], bytes(8))
+                                payload = bus.build_485_frame(body[0], body[3],
+                                    bytes(8))
                         else:
                             raise AssertionError(kind)
-                        conn.send(bus.HEADER.pack(b"K2", bus.IPC_VERSION, bus.COMPLETE,
-                                                  status, 0, len(payload), ident)+payload)
+                        conn.send(bus.HEADER.pack(b"K2", bus.IPC_VERSION,
+                            bus.COMPLETE,
+                                                  status, 0, len(payload),
+                                                      ident)+payload)
             except BaseException as exc:
                 errors.append(exc)
 
@@ -502,7 +533,8 @@ def test_reactor_exchange(fault_mode=None,fault_reason=2):
             def get_reactor(self): return r
             def lookup_object(self, name, default=None):
                 if name == "gcode":
-                    return SimpleNamespace(register_command=lambda *args, **kwargs: None)
+                    return SimpleNamespace(register_command=lambda *args,
+                        **kwargs: None)
                 if name == "motor_control":
                     return SimpleNamespace(axes=SimpleNamespace(
                         serial_target_addrs=lambda:[0x81,0x82,0x83,0x84]),
@@ -520,7 +552,8 @@ def test_reactor_exchange(fault_mode=None,fault_reason=2):
         class Config:
             def get_printer(self): return printer
             def get_name(self): return "serial_485 test"
-            def get(self, name, default): return endpoint if name == "socket" else default
+            def get(self, name,
+                default): return endpoint if name == "socket" else default
             def getint(self, name, default, **kwargs): return default
             def getfloat(self, name, default, **kwargs): return default
 
@@ -533,12 +566,15 @@ def test_reactor_exchange(fault_mode=None,fault_reason=2):
         def exercise(now):
             try:
                 body = bus.build_485_body(0x81, 0xc, b"\x0b")
-                assert client.cmd_send_data_with_response(body) == bus.build_485_frame(0x81, 0xc, bytes(8))
+                assert client.cmd_send_data_with_response(
+                    body) == bus.build_485_frame(0x81, 0xc, bytes(8))
                 assert len(ticks) > 2, "IPC blocked reactor timer"
-                assert client.try_send_data_with_response(body, 1.) == (False, None)
+                assert client.try_send_data_with_response(body, 1.) == (False,
+                    None)
                 progress = []
                 status, payload = client._rpc(
-                    11, b"", 1., progress_cb=lambda *args: progress.append(args))
+                    11, b"", 1., progress_cb=lambda *args: progress.append(
+                        args))
                 assert status == bus.OK
                 expected = [(1,{1:bytes([1])*12},77),(0,{},77),
                             (0,{},78),(1,{1:bytes([1])*12},78)]
@@ -557,7 +593,8 @@ def test_reactor_exchange(fault_mode=None,fault_reason=2):
                     expected="send_error" if fault_reason==2 else "reader_error"
                     assert expected in disconnect_events,disconnect_events
                 else:
-                    raise AssertionError("daemon fault did not fail outstanding request")
+                    raise AssertionError(
+                        "daemon fault did not fail outstanding request")
             except BaseException as exc:
                 results.append(exc)
             finally:
@@ -585,7 +622,8 @@ def test_reactor_exchange(fault_mode=None,fault_reason=2):
                 except RuntimeError:
                     pass
                 else:
-                    results.append(AssertionError("pre-handshake application request admitted"))
+                    results.append(AssertionError(
+                        "pre-handshake application request admitted"))
         r.register_callback(connect)
         r.register_callback(lambda now: r.end(), r.monotonic()+3)
         try:

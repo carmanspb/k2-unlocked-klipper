@@ -45,9 +45,11 @@ class BeltTensionTest(unittest.TestCase):
         printer.objects["k2_belt_tension"] = self.driver
         owner = SimpleNamespace(printer=printer,
             _capability_mask=K2HardwareBusClient._capability_mask)
-        self.assertEqual(K2HardwareBusClient._configured_capabilities(owner), (15,3))
+        self.assertEqual(
+            K2HardwareBusClient._configured_capabilities(owner), (15, 3))
         printer.objects.pop("k2_belt_tension")
-        self.assertEqual(K2HardwareBusClient._configured_capabilities(owner), (15,0))
+        self.assertEqual(
+            K2HardwareBusClient._configured_capabilities(owner), (15, 0))
 
     def test_enabled_adjustment_requires_configured_travel(self):
         with self.assertRaisesRegex(

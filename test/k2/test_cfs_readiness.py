@@ -117,7 +117,8 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(status['startup_phase'], 'initializing')
 
     def test_native_topology_expiration_keeps_path_unavailable(self):
-        self.enumerate_units(0, errors=(box.k2_hardware_bus_cfs.TOPOLOGY_EXPIRED,))
+        self.enumerate_units(
+            0, errors=(box.k2_hardware_bus_cfs.TOPOLOGY_EXPIRED,))
         status = self.box.get_status(0.)
         self.assertFalse(status['topology_ready'])
         self.assertEqual(status['topology_phase'], 'expired')
