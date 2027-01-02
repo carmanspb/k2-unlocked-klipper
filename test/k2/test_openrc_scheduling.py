@@ -25,6 +25,14 @@ class OpenRCSchedulingTest(unittest.TestCase):
             capture_output=True, text=True)
         return result.stdout.splitlines()
 
+    def test_requires_hardware_bus_before_klipper_starts(self):
+        result = subprocess.run(
+            ["sh", "-c", '. "$1"; need() { printf "%s\\n" "$@"; }; depend',
+             "service-test", str(SERVICE)], check=True,
+            capture_output=True, text=True)
+        self.assertEqual(result.stdout.splitlines(),
+                         ["k2-application-settings", "k2-hardware-bus"])
+
     def test_default_launches_python_without_a_cpu_restriction(self):
         command, args, supervisor = self.launcher()
         self.assertEqual(

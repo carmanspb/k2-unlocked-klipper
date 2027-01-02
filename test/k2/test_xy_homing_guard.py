@@ -29,11 +29,16 @@ class XYHomingGuardTest(unittest.TestCase):
         self.stepper_enable.set_motors_enable.side_effect = (
             lambda names, on: self.enabled.update({name: on for name in names}))
         self.toolhead = mock.Mock()
+        self.toolhead.check_busy.side_effect = lambda now: (now, now, True)
         self.printer = mock.Mock(command_error=RuntimeError)
-        self.printer.lookup_object.side_effect = lambda name: {
+        self.printer.is_shutdown.return_value = False
+        self.homing = SimpleNamespace(active_hmove=None,
+                                      has_active_homing_session=lambda: True)
+        self.printer.lookup_object.side_effect = lambda name, default=None: {
             "stepper_enable": self.stepper_enable,
             "toolhead": self.toolhead,
-        }[name]
+            "homing": self.homing,
+        }.get(name, default)
         self.control.printer = self.printer
         self.states = {
             name: {"enable_pin": 0, "controller_enabled": True,
@@ -47,6 +52,8 @@ class XYHomingGuardTest(unittest.TestCase):
         }
         self.targets = {name: mock.Mock() for name in ("x", "y")}
         for name, target in self.targets.items():
+            target.wait_driver_ready.side_effect = (
+                lambda name=name, **_kw: self.states[name].copy())
             target.control_query.side_effect = (
                 lambda name=name, **_kw: self.states[name].copy())
             target.protection.side_effect = (
@@ -55,7 +62,10 @@ class XYHomingGuardTest(unittest.TestCase):
         self.control.axes.target.side_effect = self.targets.__getitem__
 
     def move(self, axis):
-        return SimpleNamespace(endstops=[(None, "stepper_" + axis)])
+        move = SimpleNamespace(endstops=[(None, "stepper_" + axis)],
+                               force_stop_requested=False)
+        self.homing.active_hmove = move
+        return move
 
     def test_first_y_enables_both_motors_and_checks_before_motion(self):
         self.enabled.update(stepper_x=False, stepper_y=False)
@@ -65,12 +75,13 @@ class XYHomingGuardTest(unittest.TestCase):
             self.control._handle_homing_move_begin(self.move("y"))
         self.stepper_enable.set_motors_enable.assert_called_once_with(
             ("stepper_x", "stepper_y"), True)
-        self.toolhead.dwell.assert_called_once_with(0.250)
+        self.toolhead.dwell.assert_not_called()
         self.toolhead.wait_moves.assert_called_once_with()
         self.assertEqual(self.control._xy_home_pass["y"], 1)
         self.assertIn("xy homing preflight axis=y pass=1", captured.output[0])
         for target in self.targets.values():
-            target.control_query.assert_called_once()
+            target.wait_driver_ready.assert_called_once()
+            target.control_query.assert_not_called()
             target.protection.assert_called_once()
 
     def test_stale_x_stall_blocks_first_x_contact(self):
@@ -166,6 +177,64 @@ class XYHomingGuardTest(unittest.TestCase):
                 RecoverableError, "driver offline"):
             self.control._handle_homing_move_begin(self.move("y"))
         self.assertEqual(self.control._homing_move_depth, 0)
+
+    def test_newly_enabled_driver_readiness_failure_has_no_homing_motion(self):
+        self.enabled.update(stepper_x=False, stepper_y=False)
+        self.targets["x"].wait_driver_ready.side_effect = RuntimeError(
+            "driver readiness unverified")
+        with self.assertRaisesRegex(RuntimeError, "readiness unverified"):
+            self.control._handle_homing_move_begin(self.move("y"))
+        self.assertEqual(self.control._homing_move_depth, 0)
+        self.targets["x"].control_query.assert_not_called()
+        self.targets["x"].protection.assert_not_called()
+        self.toolhead.dwell.assert_not_called()
+        self.toolhead.wait_moves.assert_called_once_with()
+        self.stepper_enable.set_motors_enable.assert_called_with(
+            ("stepper_x", "stepper_y"), False)
+        self.assertEqual(self.enabled, {"stepper_x": False, "stepper_y": False})
+
+    def test_readiness_refusal_preserves_previously_enabled_axis(self):
+        self.enabled.update(stepper_x=True, stepper_y=False)
+        self.targets["x"].wait_driver_ready.side_effect = RuntimeError(
+            "not ready")
+        with self.assertRaisesRegex(RuntimeError, "not ready"):
+            self.control._handle_homing_move_begin(self.move("y"))
+        self.stepper_enable.set_motors_enable.assert_called_with(
+            ("stepper_y",), False)
+        self.assertEqual(self.enabled, {"stepper_x": True, "stepper_y": False})
+        self.targets["x"].wait_driver_ready.assert_called_once()
+        self.targets["x"].control_query.assert_not_called()
+
+    def test_readiness_refusal_after_authority_loss_does_not_write_enable(self):
+        for reason in ("shutdown", "replaced_move", "abort", "force_stop",
+                       "motion"):
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.enabled.update(stepper_x=False, stepper_y=False)
+                move = self.move("y")
+
+                def refuse(**_kwargs):
+                    if reason == "shutdown":
+                        self.printer.is_shutdown.return_value = True
+                    elif reason == "replaced_move":
+                        self.homing.active_hmove = object()
+                    elif reason == "abort":
+                        self.homing.has_active_homing_session = lambda: False
+                    elif reason == "force_stop":
+                        move.force_stop_requested = True
+                    elif reason == "motion":
+                        self.toolhead.check_busy.side_effect = (
+                            lambda now: (now + 1., now, False))
+                    raise RuntimeError("not ready")
+
+                self.targets["x"].wait_driver_ready.side_effect = refuse
+                with self.assertRaisesRegex(RuntimeError, "not ready"):
+                    self.control._handle_homing_move_begin(move)
+                self.stepper_enable.set_motors_enable.assert_called_once_with(
+                    ("stepper_x", "stepper_y"), True)
+                self.targets["x"].wait_driver_ready.assert_called_once()
+                self.targets["x"].control_query.assert_not_called()
+                self.assertEqual(self.control._homing_move_depth, 0)
 
     def test_home_rails_end_resets_pass_tracking(self):
         rail = mock.Mock(get_name=lambda: "stepper_y")

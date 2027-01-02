@@ -12,7 +12,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'klippy'))
 from configfile import ConfigWrapper
-from extras import box, filament_switch_sensor, print_stats, virtual_sdcard
+from extras import (box, filament_switch_sensor, print_stats, virtual_sdcard,
+                    k2_hardware_bus_cfs)
 from extras import fan
 from test_managed_homing import EventPrinter
 
@@ -170,16 +171,23 @@ class CFSLifecycleTests(unittest.TestCase):
         self.box.rfid_pending.add(0)
         driver = mock.Mock()
         self.box.drivers = {1: driver}
-        driver.set_rfid_insert_reading.side_effect = [
-            None, SimpleNamespace(status=0)]
+        driver.set_rfid_insert_reading.return_value = None
         cmd = mock.Mock()
         cmd.get_int.return_value = 0
+        with self.assertRaises(box.BoxError):
+            self.box.cmd_rfid_insert(cmd)
+        driver.set_rfid_insert_reading.assert_called_once_with(
+            False, timeout=1.)
+        self.assertTrue(self.box.rfid_insert_reading_enabled)
+        self.assertTrue(self.box.rfid_pending)
+        # An independently verified new operation gets one ACK, not replay.
+        driver.reset_mock()
+        driver.set_rfid_insert_reading.return_value = SimpleNamespace(status=0)
         self.box.cmd_rfid_insert(cmd)
-        self.assertEqual(driver.set_rfid_insert_reading.call_args_list,
-                         [mock.call(False, timeout=1.0)] * 2)
+        driver.set_rfid_insert_reading.assert_called_once_with(
+            False, timeout=1.)
         self.assertFalse(self.box.rfid_insert_reading_enabled)
         self.assertFalse(self.box.rfid_pending)
-        cmd.respond_info.assert_called_once()
 
     def test_rfid_policy_failure_restores_previous_setting(self):
         ok = SimpleNamespace(status=0)
@@ -196,9 +204,10 @@ class CFSLifecycleTests(unittest.TestCase):
                 with self.assertRaisesRegex(box.BoxError, "box 2"):
                     self.box.cmd_rfid_insert(cmd)
                 self.assertFalse(self.box.rfid_insert_reading_enabled)
-                for driver in (first, second):
-                    driver.set_rfid_insert_reading.assert_called_with(
-                        False, timeout=1.0)
+                first.set_rfid_insert_reading.assert_called_with(
+                    False, timeout=1.)
+                second.set_rfid_insert_reading.assert_called_once_with(
+                    True, timeout=1.)
                 cmd.respond_info.assert_not_called()
 
     def test_rfid_save_failure_reports_unconfirmed_rollback(self):
@@ -272,8 +281,17 @@ class CFSLifecycleTests(unittest.TestCase):
                     status=0, value=hub)
                 self.box.get_filament_sensor_state = mock.Mock(
                     return_value=(detected, None))
-                with mock.patch.object(self.box, "_force_rfid_results") as read:
-                    self.box._initialize_rfid()
+                fact = k2_hardware_bus_cfs.DeviceEvidence(
+                    2, 2, 2 if enabled else 4, 2 if enabled else 4,
+                    0b1011, hub, b"cached" if enabled else b"")
+                with mock.patch.object(self.box,
+                                       "_force_rfid_results") as read, \
+                        mock.patch.object(box.box_protocol,
+                                          "decode_rfid_records",
+                                          return_value=(
+                                              driver.query_rfid_records
+                                              .return_value)):
+                    self.box._initialize_rfid({1: fact})
                 if expected:
                     read.assert_called_once_with(1, driver, 0b1001, "startup")
                 else:
@@ -314,7 +332,11 @@ class CFSLifecycleTests(unittest.TestCase):
             raise RuntimeError("timeout")
 
         driver.force_rfid_read.side_effect = read
-        self.box._initialize_rfid()
+        fact = k2_hardware_bus_cfs.DeviceEvidence(2, 2, 2, 2, 9, 0, b"cached")
+        with mock.patch.object(box.box_protocol, "decode_rfid_records",
+                               return_value=
+                                   driver.query_rfid_records.return_value):
+            self.box._initialize_rfid({2: fact})
         self.assertFalse(during[0]["data_ready"])
         self.assertEqual(during[0]["boxes"][0]["address"], 2)
         self.assertEqual([s["index"] for s in during[0]["slots"]
@@ -400,7 +422,8 @@ class CFSLifecycleTests(unittest.TestCase):
         def restart():
             driver.reset_mock()
             self.box.store = box.BoxStore(self.box.store.path)
-            self.box._initialize_rfid()
+            fact = k2_hardware_bus_cfs.DeviceEvidence(2, 2, 4, 4, 1, 0, b"")
+            self.box._initialize_rfid({1: fact})
             driver.force_rfid_read.assert_not_called()
             driver.query_rfid_records.assert_not_called()
             return self.box._slot_status(0, self.box.snapshot)["rfid_percent"]
@@ -455,6 +478,139 @@ class CFSLifecycleTests(unittest.TestCase):
         b._mirror_rfid_remaining(1, driver, 1)
         self.assertNotIn(0, b.rfid_percent)
 
+    def test_release_marks_only_exact_stop_scope_and_clears_it(self):
+        driver = mock.Mock()
+        self.box.drivers = {1: driver}
+        observed = []
+
+        def stop(slot, timeout):
+            observed.append((slot, self.box._transport_release_address,
+                             self.box.operation_depth))
+            return SimpleNamespace(status=0)
+
+        driver.set_tracking.side_effect = stop
+        self.assertTrue(self.box._release_box(1))
+        self.assertEqual(observed, [(None, 1, 0)])
+        self.assertIsNone(self.box._transport_release_address)
+        with self.box._operation():
+            self.box._set_tracking(driver, 1, None, "normal stop")
+        self.assertEqual(observed[-1], (None, 1, 1))
+        self.assertIsNone(self.box._transport_release_address)
+        driver.set_tracking.side_effect = OSError("unavailable")
+        self.assertFalse(self.box._release_box(1))
+        self.assertIsNone(self.box._transport_release_address)
+
+    def test_scope_is_owned_by_current_greenlet(self):
+        import greenlet
+        self.box.box_ids = {1: b"a" * 12, 2: b"b" * 12}
+        main = greenlet.getcurrent()
+        seen = []
+
+        def command():
+            seen.append(self.box.native_wire_scope())
+            main.switch()
+            seen.append(self.box.native_wire_scope())
+
+        task = greenlet.greenlet(
+            lambda: self.box._native_mutation(1, 2, command))
+        task.switch()
+        self.assertIsNone(self.box.native_wire_scope())
+        self.box._native_mutation(2, 4, lambda: seen.append(
+            self.box.native_wire_scope()))
+        task.switch()
+        self.assertEqual(seen, [(1,b"a"*12,2), (2,b"b"*12,4), (1,b"a"*12,2)])
+        self.assertIsNone(self.box.native_wire_scope())
+
+    def test_outer_operation_revoke_before_state_and_commit_after(self):
+        self.box.serial = serial = mock.Mock()
+        seen = []
+        serial.authority_transition.side_effect = lambda kind: seen.append(
+            ("revoke",kind,self.box.operation_depth))
+        serial.authority_commit.side_effect = lambda kind: seen.append(
+            ("commit",kind,self.box.operation_depth))
+        with self.box._operation():
+            with self.box._operation():
+                self.assertEqual(self.box.operation_depth,2)
+        self.assertEqual(seen, [("revoke","operation",0),
+                                ("commit","operation",1),
+                                ("revoke","operation",1),
+                                ("commit","operation",0)])
+
+    def test_loader_blocked_reclaim_does_not_repeat_until_authority(self):
+        b=self.box
+        b.drivers_ready=True
+        b.box_ids={1:b"a"*12}
+        b.drivers={1:mock.Mock()}
+        b.box_misses[1]=box.OFFLINE_POLLS
+        b.serial=mock.Mock()
+        b.serial.cfs_global_reclaim_available.return_value=False
+        b._native_reclaim=mock.Mock(
+            return_value=((), (k2_hardware_bus_cfs.LOADER_BLOCKED,)))
+        b._homing=lambda:False
+        b._reconnect_lost_boxes(100.)
+        b._reconnect_lost_boxes(115.)
+        b._reconnect_lost_boxes(130.)
+        b._native_reclaim.assert_called_once_with({1:b"a"*12})
+        self.assertFalse(b._box_online(1))
+        b.serial.cfs_global_reclaim_available.return_value=True
+        b._native_reclaim.return_value=((),())
+        b._reconnect_lost_boxes(145.)
+        self.assertEqual(b._native_reclaim.call_count,2)
+
+    def test_reconnect_revalidates_all_retained_before_policy(self):
+        b=self.box
+        b.drivers_ready=True
+        b.box_ids={1:b"a"*12,2:b"b"*12}
+        b.drivers={1:mock.Mock(),2:mock.Mock()}
+        b.box_misses={1:box.OFFLINE_POLLS,2:0}
+        b.serial=serial=mock.Mock()
+        old=b._connection_generation
+        seen=[]
+        serial.authority_transition.side_effect=lambda kind:seen.append(
+            ("revoke",kind,b._connection_generation))
+        serial.authority_commit.side_effect=lambda kind:seen.append(
+            ("commit",kind,b._connection_generation))
+        def verify(candidates):
+            self.assertEqual(candidates,b.box_ids)
+            self.assertFalse(b.drivers_ready)
+            self.assertEqual(b._connection_generation,old+1)
+            self.assertFalse(b._box_online(1))
+            self.assertFalse(b._box_online(2))
+            seen.append(("verify",tuple(candidates)))
+            return dict(candidates),(),()
+        b._native_revalidate=mock.Mock(side_effect=verify)
+        b._initialize_box_rfid=mock.Mock(side_effect=lambda address, driver:
+                                         seen.append(("policy",address)))
+        b._refresh_rfid_remaining=mock.Mock()
+        b._box_reconnected(1)
+        self.assertEqual(seen[:4],[("revoke","identity",old),
+                                  ("commit","identity",old+1),
+                                  ("verify",(1,2)),("policy",1)])
+        self.assertTrue(b._box_online(1))
+        self.assertTrue(b._box_online(2))
+        self.assertFalse(b.snapshot.data_ready)
+
+    def test_reconnect_missing_identity_never_writes_policy(self):
+        b=self.box
+        b.drivers_ready=True
+        b.box_ids={1:b"a"*12}
+        b.drivers={1:mock.Mock()}
+        b.box_misses[1]=box.OFFLINE_POLLS
+        b.serial=mock.Mock()
+        b._native_revalidate=mock.Mock(return_value=({},(),("no identity",)))
+        b._initialize_box_rfid=mock.Mock()
+        b._box_reconnected(1)
+        b._initialize_box_rfid.assert_not_called()
+        self.assertFalse(b._box_online(1))
+        self.assertFalse(b.snapshot.data_ready)
+
+    def test_store_rejects_duplicate_persisted_address_or_identity(self):
+        uid=(b"a"*12).hex()
+        for mapping in ({"1":uid,"01":uid}, {"1":uid,"2":uid},
+                        {"5":uid}, {"1":"00"*12}):
+            with self.assertRaises(box.BoxError):
+                box.BoxStore._addresses(mapping)
+
     def test_stale_reclaim_does_not_reconnect_new_generation(self):
         b = self.box
         b.drivers_ready = True
@@ -465,10 +621,10 @@ class CFSLifecycleTests(unittest.TestCase):
 
         def reclaim(*args, **kwargs):
             b._connection_generation += 1
-            return 1, []
+            return (1,), []
 
         with mock.patch.object(b, "_homing", return_value=False), \
-                mock.patch.object(b.address_manager, "reclaim",
+                mock.patch.object(b, "_native_reclaim",
                                   side_effect=reclaim), \
                 mock.patch.object(b, "_box_reconnected") as reconnect:
             b._reconnect_lost_boxes(100.)
@@ -579,7 +735,7 @@ class CFSLifecycleTests(unittest.TestCase):
     def test_stale_enumeration_cannot_restore_readiness(self):
         self.box._serial_ready()
         callback = self.printer.reactor.callbacks.pop()
-        self.box.address_manager.enumerate = mock.Mock(
+        self.box._native_startup = mock.Mock(
             side_effect=lambda *a, **k: self.disconnect_result())
         callback(100.)
         self.assertFalse(self.box.drivers_ready)
@@ -587,7 +743,7 @@ class CFSLifecycleTests(unittest.TestCase):
 
     def disconnect_result(self):
         self.box._disconnect()
-        return SimpleNamespace(errors=(), online={}, known={})
+        return SimpleNamespace(evidence={}, errors=(), online={}, known={})
 
     def test_upstream_filament_event_reaches_cfs_without_kalico_helpers(self):
         self.box.drivers = {1: mock.Mock()}
@@ -691,10 +847,10 @@ class CFSLifecycleTests(unittest.TestCase):
                       self.printer.objects['extended_zone_transform'])
 
     def test_readiness_waits_for_rfid_initialization(self):
-        self.box.address_manager.enumerate = mock.Mock(return_value=(
-            SimpleNamespace(errors=(), online={}, known={})))
+        self.box._native_startup = mock.Mock(return_value=(
+            SimpleNamespace(evidence={}, errors=(), online={}, known={})))
         observed = []
-        self.box._initialize_rfid = lambda: observed.append(
+        self.box._initialize_rfid = lambda evidence: observed.append(
             self.box.drivers_ready)
         self.box._serial_ready()
         self.printer.reactor.callbacks[-1](100.)
@@ -992,8 +1148,8 @@ class CFSLifecycleTests(unittest.TestCase):
         self.box.klippy_ready = True
         self.box.path_owner = 2
         self.printer.send_event('serial_485:disconnect', 'test')
-        self.box.address_manager.enumerate = mock.Mock(return_value=(
-            SimpleNamespace(errors=(), online={}, known={})))
+        self.box._native_startup = mock.Mock(return_value=(
+            SimpleNamespace(evidence={}, errors=(), online={}, known={})))
         self.box._initialize_rfid = mock.Mock()
         self.box.next_idle_snapshot = 105.
         self.printer.send_event('serial_485:ready')
@@ -1019,13 +1175,42 @@ class CFSLifecycleTests(unittest.TestCase):
         self.box.change_engine.mapping_filename = 'external.gcode'
         self.box.change_engine.tool_map = {0: 0}
         uid = bytes(range(1, 13))
-        self.box.address_manager.enumerate = mock.Mock(return_value=(
-            SimpleNamespace(errors=(), online={1: uid}, known={1: uid})))
+        self.box._native_startup = mock.Mock(return_value=(
+            SimpleNamespace(evidence={}, errors=(), online={1: uid},
+                            known={1: uid})))
         self.box._initialize_rfid = mock.Mock()
         self.box._serial_ready()
         self.printer.reactor.callbacks[-1](100.)
         self.assertEqual(self.box.external_slot, 0)
         self.assertEqual(self.box.drivers, {})
+
+    def test_retained_native_observation_preserves_inlet_baseline(self):
+        self.box.klippy_ready = True
+        self.box.change_engine.mapping_filename = 'synthetic.gcode'
+        uid = bytes(range(1, 13))
+        self.box.box_ids = {1: uid}
+        fact = k2_hardware_bus_cfs.DeviceEvidence(4, 2, 4, 4, 3, 0, b"")
+        self.box._native_startup = mock.Mock(return_value=SimpleNamespace(
+            errors=(), online={1: uid}, known={1: uid}, evidence={1: fact}))
+        self.box._initialize_rfid = mock.Mock()
+        self.box._serial_ready()
+        self.printer.reactor.callbacks[-1](100.)
+        self.assertEqual(self.box._native_startup.call_args.args[1], {1: uid})
+        self.assertEqual(self.box.rfid_presence, {1: 3})
+        self.box._initialize_rfid.assert_not_called()
+
+    def test_retained_native_identity_conflict_stops_job(self):
+        self.box.klippy_ready = True
+        self.box.change_engine.mapping_filename = 'synthetic.gcode'
+        uid = bytes(range(1, 13))
+        self.box.box_ids = {1: uid}
+        self.box._native_startup = mock.Mock(return_value=SimpleNamespace(
+            errors=(k2_hardware_bus_cfs.IDENTITY_CHANGED,),
+            online={}, known={1: uid}, evidence={}))
+        self.box._serial_ready()
+        self.printer.reactor.callbacks[-1](100.)
+        self.assertIn("CFS identity changed", self.printer.shutdown)
+        self.assertFalse(self.box.drivers_ready)
 
     def test_job_enumeration_rejects_controller_identity_replacement(self):
         self.box.klippy_ready = True
@@ -1033,8 +1218,8 @@ class CFSLifecycleTests(unittest.TestCase):
         self.box.box_ids = {1: bytes(range(1, 13))}
         self.box.drivers = {1: mock.Mock()}
         replacement = bytes(range(13, 25))
-        self.box.address_manager.enumerate = mock.Mock(return_value=(
-            SimpleNamespace(errors=(), online={1: replacement},
+        self.box._native_startup = mock.Mock(return_value=(
+            SimpleNamespace(evidence={}, errors=(), online={1: replacement},
                             known={1: replacement})))
         self.box._initialize_rfid = mock.Mock()
         self.box._serial_ready()

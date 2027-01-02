@@ -5,7 +5,7 @@ from unittest import mock
 
 import greenlet
 import test_cfs_pipeline as pipeline
-import test_serial_485 as transport_tests
+from hardware_bus_native_fixture import Fixture
 from extras import box, box_protocol as protocol, serial_485
 from extras.print_watch_motion import PrintWatchMotion
 from reactor import SelectReactor
@@ -69,15 +69,12 @@ class OvertakenReadTests(unittest.TestCase):
         self.box.snapshot = box.replace(self.box.snapshot)
 
     def test_real_transport_poll_can_overtake_a_foreground_read(self):
-        # Real reactor, request and reader workers, frame codec, and
-        # BoxDriver; only the serial device and firmware are simulated.
+        # Real reactor, native C daemon, IPC client, frame codec, and
+        # BoxDriver; only the PTY device/firmware responses are synthetic.
         loop = SelectReactor()
         self.printer.reactor = self.box.reactor = loop
-        serial_printer = transport_tests.Printer()
-        serial_printer.reactor = loop
-        bus = serial_485.Serial_485_Wrapper(
-            transport_tests.Config(serial_printer))
-        device = transport_tests.SerialDevice()
+        fixture = Fixture(loop=loop)
+        bus, device = fixture.bus, fixture.device
         self.box.drivers = {1: protocol.BoxDriver(bus, 1)}
         self.box.serial = bus
         self.box.last_rfid_refresh = self.box.last_reconnect = loop.monotonic()
@@ -118,26 +115,165 @@ class OvertakenReadTests(unittest.TestCase):
                 device.rx.put(result)
 
         def poll(now):
-            bus._handle_connect()
+            fixture.connect()
+            fixture.verify_cfs(1)
+            device.on_write = reply
             results['poll'] = self.box._poll(now)
 
-        device.on_write = reply
         loop.register_callback(poll)
         loop.register_callback(lambda _now: finish(),
                                loop.monotonic() + 3.)
         try:
-            with mock.patch('serial.Serial', return_value=device):
-                loop.run()
+            loop.run()
         finally:
+            fixture.close()
             loop.finalize()
         self.assertIn('snapshot', results, results)
         self.assertIn('poll', results, results)
         self.assertTrue(results['snapshot'].data_ready)
-        self.assertEqual(bus.get_status(0.)['timeouts'], 0)
+        self.assertEqual(bus.get_status(0.)['admitted_timeouts'], 0)
+        self.assertEqual(bus.get_status(0.)['ipc_errors'], 0)
         self.assertEqual([wire[4] for wire in device.writes],
                          [protocol.CMD_SLOT_MASK, protocol.CMD_BOX_STATE,
                           protocol.CMD_BUFFER, protocol.CMD_BOX_STATE,
                           protocol.CMD_BOX_STATE, protocol.CMD_BUFFER])
+
+    def test_native_missing_required_state_fences_and_pauses_once(self):
+        loop = SelectReactor()
+        self.printer.reactor = self.box.reactor = loop
+        fixture = Fixture(loop=loop)
+        bus, device = fixture.bus, fixture.device
+        self.box.drivers = {1: protocol.BoxDriver(bus, 1)}
+        self.box.serial = bus
+        self.controller.sensor = self.controller.path_present = True
+        self.controller.tracking = True
+        self.box.pause_print = mock.Mock()
+        self.printer.objects['print_stats'].state = 'printing'
+        results = {}
+        drop = False
+
+        def reply(wire):
+            if drop and wire[4] == protocol.CMD_BOX_STATE:
+                return
+            response = self.send(wire[1:-1], .5)
+            if response is not None:
+                device.rx.put(response)
+
+        def run(_now):
+            nonlocal drop
+            try:
+                fixture.connect()
+                fixture.verify_cfs(1)
+                device.on_write = reply
+                self.box.read_live_state(include_topology=False)
+                device.writes.clear()
+                drop = True
+                for _ in range(2):
+                    snap = self.box.read_live_state(
+                        include_topology=False, strict=False, retry=False)
+                    self.assertFalse(self.box._box_online(1))
+                    self.assertEqual(self.box.path_owner, 0)
+                    self.assertIsNone(snap.loaded_slot)
+                    self.box._watch_loaded_box_offline(snap)
+                    self.box.pause_print.assert_called_once()
+                results['complete'] = True
+            except BaseException as exc:
+                results['error'] = exc
+            finally:
+                loop.end()
+
+        loop.register_callback(run)
+        loop.register_callback(lambda now: loop.end(), loop.monotonic()+4.)
+        try:
+            loop.run()
+        finally:
+            fixture.close()
+            loop.finalize()
+        self.assertTrue(results.get('complete'), results)
+        self.assertEqual(sum(w[4] == protocol.CMD_BOX_STATE
+                             for w in device.writes), 1)
+        self.assertEqual(self.box.box_misses[1], 1)
+        self.assertFalse(self.box._box_online(1))
+        self.assertEqual(self.box.path_owner, 0)
+        self.assertFalse(self.box.snapshot.data_ready)
+        self.box.pause_print.assert_called_once()
+
+    def test_native_optional_unit_state_fence_preserves_required_feeder(self):
+        from extras.k2_hardware_bus_cfs import initialize
+        loop = SelectReactor()
+        self.printer.reactor = self.box.reactor = loop
+        fixture = Fixture(loop=loop)
+        bus, device = fixture.bus, fixture.device
+        uids = {a: bytes([a])+bytes(11) for a in (1, 2)}
+        self.box.drivers = {a: protocol.BoxDriver(bus, a) for a in uids}
+        self.box.box_ids = uids
+        self.box.serial = bus
+        self.controller.sensor = self.controller.path_present = True
+        self.controller.tracking = True
+        self.box.pause_print = mock.Mock()
+        self.printer.objects['print_stats'].state = 'printing'
+        results = {}
+        drop = False
+
+        def reply(wire):
+            address, fn = wire[1], wire[4]
+            if fn == 0xa2:
+                payload = bytes([1,0])+uids[address]
+            elif fn == 0x0d:
+                payload = b""
+            elif fn == 0x08:
+                payload = b"\x00"
+            elif address == 2 and fn == protocol.CMD_BOX_STATE:
+                if drop:
+                    return
+                payload = bytes((32,55,0,0,0,1))
+            else:
+                response = self.send(wire[1:-1], .5)
+                if response is not None:
+                    device.rx.put(response)
+                return
+            device.rx.put(serial_485.build_485_frame(address,fn,payload))
+
+        def run(_now):
+            nonlocal drop
+            try:
+                fixture.connect()
+                device.on_write = reply
+                result = initialize(bus, 2, uids, False, False)
+                assert result.online == uids, result
+                self.box.read_live_state(include_topology=False)
+                device.writes.clear()
+                drop = True
+                for _ in range(2):
+                    snap = self.box.read_live_state(
+                        include_topology=False, strict=False, retry=False)
+                    self.assertFalse(self.box._box_online(2))
+                    self.assertTrue(snap.tracking)
+                    self.assertEqual(self.box.path_owner, 0)
+                    self.box._watch_loaded_box_offline(snap)
+                    self.box.pause_print.assert_not_called()
+                results['complete'] = True
+            except BaseException as exc:
+                results['error'] = exc
+            finally:
+                loop.end()
+
+        loop.register_callback(run)
+        loop.register_callback(lambda now: loop.end(), loop.monotonic()+5.)
+        try:
+            loop.run()
+        finally:
+            fixture.close()
+            loop.finalize()
+        self.assertTrue(results.get('complete'), results)
+        self.assertEqual(sum(w[1] == 2 and w[4] == protocol.CMD_BOX_STATE
+                             for w in device.writes), 1)
+        self.assertEqual(self.box.box_misses[2], 1)
+        self.assertTrue(self.box._box_online(1))
+        self.assertFalse(self.box._box_online(2))
+        self.assertEqual(self.box.path_owner, 0)
+        self.assertTrue(self.box.snapshot.tracking)
+        self.box.pause_print.assert_not_called()
 
     def test_poll_overtakes_the_read_after_a_load(self):
         command = pipeline.CFSPipelineTests.configure_hotend(self)
@@ -412,9 +548,9 @@ class OvertakenReadTests(unittest.TestCase):
     def test_reclaim_never_starts_during_an_existing_operation(self):
         self.box.box_misses[1] = box.OFFLINE_POLLS
         self.box.operation_depth = 1
-        self.box.address_manager.reclaim = mock.Mock()
+        self.box._native_reclaim = mock.Mock()
         self.box._reconnect_lost_boxes(20.)
-        self.box.address_manager.reclaim.assert_not_called()
+        self.box._native_reclaim.assert_not_called()
 
     def test_reclaim_result_cannot_initialize_after_transport_disconnect(self):
         self.box.box_misses[1] = box.OFFLINE_POLLS
@@ -422,9 +558,9 @@ class OvertakenReadTests(unittest.TestCase):
 
         def reclaim(*args, **kwargs):
             self.box._invalidate_transport()
-            return 1, ()
+            return (1,), ()
 
-        self.box.address_manager.reclaim = mock.Mock(side_effect=reclaim)
+        self.box._native_reclaim = mock.Mock(side_effect=reclaim)
         self.box._initialize_box_rfid = mock.Mock()
         self.box._reconnect_lost_boxes(20.)
         self.box._initialize_box_rfid.assert_not_called()
@@ -439,9 +575,9 @@ class OvertakenReadTests(unittest.TestCase):
         self.box._initialize_box_rfid = mock.Mock()
         def reclaim(*args, **kwargs):
             self.box.operation_depth = 1
-            return 1, ()
+            return (1,), ()
 
-        self.box.address_manager.reclaim = mock.Mock(side_effect=reclaim)
+        self.box._native_reclaim = mock.Mock(side_effect=reclaim)
         self.box._reconnect_lost_boxes(20.)
         self.assertEqual(self.box._connection_generation, old_conn + 1)
         self.assertEqual(self.box.fault_generation, old_fault + 1)

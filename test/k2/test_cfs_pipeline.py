@@ -14,7 +14,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'klippy'))
 from extras import box, box_gcode, box_protocol as protocol
 from extras.box_change import ChangeRequest
-from extras.serial_485 import build_485_frame
+from extras.serial_485 import (build_485_frame, BusDeferred,
+                               BusReadAmbiguous, BusReadFenced, BusReadTimeout)
 from gcode import CommandError, Coord, GCodeCommand, GCodeDispatch
 import test_cfs_lifecycle as lifecycle
 
@@ -42,6 +43,18 @@ class LoadController:
         self.bad_state = False
         self.on_feed = lambda: None
 
+    def authority_transition(self, kind):
+        pass  # synthetic controller has no cross-process authority
+
+    def authority_commit(self, kind):
+        pass
+
+    def authority_observed(self, kind):
+        pass
+
+    def cfs_global_reclaim_available(self):
+        return True
+
     def request_session(self):
         return nullcontext(self)
 
@@ -52,6 +65,11 @@ class LoadController:
             self.tracking = bool(payload[0])
             self.tracking_requests.append(self.tracking)
             self.tracking_modes.append((address, payload[0], payload[1]))
+        elif command == protocol.AUTO_QUERY:
+            uid = self.box_ref.box_ids.get(address)
+            if uid is None:
+                return None
+            response = bytes([1, 0]) + uid
         elif command == protocol.CMD_ENCODER:
             response = struct.pack('>f', self.encoder)
         elif command == protocol.CMD_SLOT_MASK:
@@ -102,6 +120,7 @@ class CFSPipelineTests(unittest.TestCase):
     def setUp(self):
         lifecycle.CFSLifecycleTests.setUp(self)
         self.controller = controller = LoadController()
+        controller.box_ref = self.box
         self.box.drivers_ready = True
         self.box.serial = controller
         self.box.drivers = {1: protocol.BoxDriver(controller, 1)}
@@ -246,17 +265,17 @@ class CFSPipelineTests(unittest.TestCase):
     def test_superseded_enumeration_cannot_clear_new_connection(self):
         b = self.box
         ids = {1: bytes(range(1, 13))}
-        result = SimpleNamespace(errors=[], online=ids, known=ids)
+        result = SimpleNamespace(evidence={}, errors=[], online=ids, known=ids)
         entered = []
 
-        def initialize():
+        def initialize(evidence):
             if not entered:
                 entered.append(True)
                 b._connection_generation += 1
                 b._enumerate(100., b._connection_generation)
                 self.assertTrue(b.drivers_ready)
 
-        with mock.patch.object(b.address_manager, 'enumerate',
+        with mock.patch.object(b, '_native_startup',
                                return_value=result), mock.patch.object(
                     b, '_initialize_rfid', side_effect=initialize):
             b._enumerate(100., b._connection_generation)
@@ -2027,6 +2046,339 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertEqual(self.controller.tracking_requests, [])
         self.assertFalse(self.box.snapshot.data_ready)
 
+    def test_pre_tx_defer_is_not_a_miss_or_recovered_state(self):
+        b=self.box
+        del b.read_live_state
+        self.controller.sensor=self.controller.path_present=True
+        self.controller.tracking=True
+        b.read_live_state(include_topology=False)
+        self.assertEqual(b.path_owner,0)
+        b.box_misses[1]=1
+        b.pause_print=mock.Mock()
+        self.printer.objects['print_stats'].state='printing'
+        with mock.patch.object(b,'_query_box_snapshot',
+                               side_effect=BusDeferred("busy")):
+            snap=b.read_live_state(
+                include_topology=False,strict=False,retry=False)
+        self.assertFalse(snap.data_ready)
+        self.assertIsNone(snap.loaded_slot)
+        self.assertEqual(b.path_owner,0)
+        self.assertEqual(b.box_misses[1],1)
+        self.assertTrue(b._box_online(1))
+        status=b._boxes_status()[0]
+        self.assertTrue(status['online'])
+        self.assertIsNone(status['state_code'])
+        b._watch_loaded_box_offline(snap)
+        b.pause_print.assert_not_called()
+
+    def test_sustained_defer_pauses_only_after_active_freshness_budget(self):
+        b=self.box
+        del b.read_live_state
+        self.controller.sensor=self.controller.path_present=True
+        self.controller.tracking=True
+        b.pause_print=mock.Mock()
+        self.printer.objects['print_stats'].state='printing'
+        clock=100.
+        with mock.patch.object(b.reactor,'monotonic',side_effect=lambda:clock):
+            b.read_live_state(include_topology=False)
+            budget=box.ACTIVE_POLL * box.OFFLINE_POLLS
+            with mock.patch.object(b,'_query_box_snapshot',
+                                   side_effect=BusDeferred("busy")):
+                for elapsed in (0.5, budget-0.01):
+                    clock=100.+elapsed
+                    snap=b.read_live_state(
+                        include_topology=False,strict=False,retry=False)
+                    b._watch_loaded_box_offline(snap)
+                    b.pause_print.assert_not_called()
+                for elapsed in (budget, budget+1):
+                    clock=100.+elapsed
+                    snap=b.read_live_state(
+                        include_topology=False,strict=False,retry=False)
+                    b._watch_loaded_box_offline(snap)
+            # Event-only communication does not make the path current or
+            # end the outstanding protective-pause episode.
+            with mock.patch.object(b,'_query_box_snapshot',
+                                   return_value=box._DRAINING):
+                b.read_live_state(
+                    include_topology=False,strict=False,retry=False)
+            self.assertIn(1,b.offline_handled)
+            self.assertEqual(b.box_misses[1],0)
+            self.assertEqual(b.path_owner,0)
+            self.assertFalse(snap.data_ready)
+            self.assertIsNone(snap.loaded_slot)
+            b.pause_print.assert_called_once()
+            recovery=b.change_engine.resume_recovery
+            self.assertIn("Required CFS path unverified",recovery.reason)
+            b.read_live_state(include_topology=False)
+            self.assertNotIn(1,b._state_defer_since)
+            self.assertIs(b.change_engine.resume_recovery,recovery)
+
+    def test_owned_path_operation_suspends_normal_poll_freshness(self):
+        b=self.box
+        del b.read_live_state
+        self.controller.sensor=self.controller.path_present=True
+        self.controller.tracking=True
+        b.pause_print=mock.Mock()
+        self.printer.objects['print_stats'].state='printing'
+        clock=100.
+        budget=box.ACTIVE_POLL * box.OFFLINE_POLLS
+        with mock.patch.object(b.reactor,'monotonic',side_effect=lambda:clock):
+            b.read_live_state(include_topology=False)
+            with b._operation():
+                clock=130.
+                with mock.patch.object(b,'_query_box_snapshot') as query:
+                    b._poll(clock)
+                query.assert_not_called()
+                b._watch_loaded_box_offline(b.snapshot)
+                b.pause_print.assert_not_called()
+            with mock.patch.object(b,'_query_box_snapshot',
+                                   side_effect=BusDeferred("busy")):
+                clock=130.5
+                snap=b.read_live_state(
+                    include_topology=False,strict=False,retry=False)
+                b._watch_loaded_box_offline(snap)
+                b.pause_print.assert_not_called()
+                self.assertTrue(b._required_poll_owed())
+                clock=130.+budget
+                snap=b.read_live_state(
+                    include_topology=False,strict=False,retry=False)
+                b._watch_loaded_box_offline(snap)
+        b.pause_print.assert_called_once()
+        self.assertEqual(b.box_misses[1],0)
+        self.assertEqual(b.path_owner,0)
+
+    def test_unrelated_sustained_defer_never_pauses_verified_source(self):
+        b=self.box
+        del b.read_live_state
+        self.controller.sensor=self.controller.path_present=True
+        self.controller.tracking=True
+        b.drivers[2]=protocol.BoxDriver(self.controller,2)
+        b.box_ids[2]=b"b"*12
+        original=b._query_box_snapshot
+        def query(address,driver,topology):
+            if address==2:
+                raise BusDeferred("optional")
+            return original(address,driver,topology)
+        b.pause_print=mock.Mock()
+        self.printer.objects['print_stats'].state='printing'
+        clock=100.
+        with mock.patch.object(b.reactor,'monotonic',side_effect=lambda:clock):
+            with mock.patch.object(b,'_query_box_snapshot',side_effect=query):
+                for elapsed in (0.5, 30):
+                    clock=100.+elapsed
+                    snap=b.read_live_state(
+                        include_topology=False,strict=False,retry=False)
+                    b._watch_loaded_box_offline(snap)
+        self.assertEqual(b.path_owner,0)
+        self.assertTrue(snap.tracking)
+        self.assertIsNone(b._boxes_status()[1]['state_code'])
+        self.assertEqual(b.box_misses.get(2,0),0)
+        b.pause_print.assert_not_called()
+
+    def test_actual_ambiguity_then_fenced_required_source_pauses_once(self):
+        b=self.box
+        del b.read_live_state
+        self.controller.sensor=self.controller.path_present=True
+        self.controller.tracking=True
+        b.read_live_state(include_topology=False)
+        b.pause_print=mock.Mock()
+        self.printer.objects['print_stats'].state='printing'
+        with mock.patch.object(b,'_query_box_snapshot',side_effect=[
+                BusReadAmbiguous("transmitted uncertain"),
+                BusReadFenced("no tx")]):
+            first=b.read_live_state(
+                include_topology=False,strict=False,retry=False)
+            b._watch_loaded_box_offline(first)
+            second=b.read_live_state(
+                include_topology=False,strict=False,retry=False)
+            b._watch_loaded_box_offline(second)
+        self.assertEqual(b.box_misses[1],1)
+        self.assertFalse(b._box_online(1))
+        self.assertEqual(b.path_owner,0)
+        self.assertIsNone(second.loaded_slot)
+        self.assertFalse(second.data_ready)
+        b.pause_print.assert_called_once()
+        self.assertIn("Required CFS path unverified",
+                      b.change_engine.resume_recovery.reason)
+
+    def test_unrelated_fenced_unit_degrades_without_pausing_feeder(self):
+        b=self.box
+        del b.read_live_state
+        self.controller.sensor=self.controller.path_present=True
+        self.controller.tracking=True
+        b.read_live_state(include_topology=False)
+        b.drivers[2]=protocol.BoxDriver(self.controller,2)
+        b.box_ids[2]=b"b"*12
+        original=b._query_box_snapshot
+        def query(address,driver,topology):
+            if address==2:
+                raise BusReadFenced("optional unit no tx")
+            return original(address,driver,topology)
+        b.pause_print=mock.Mock()
+        self.printer.objects['print_stats'].state='printing'
+        with mock.patch.object(b,'_query_box_snapshot',side_effect=query):
+            snap=b.read_live_state(
+                include_topology=False,strict=False,retry=False)
+        self.assertFalse(snap.data_ready)
+        self.assertEqual(b.path_owner,0)
+        self.assertTrue(snap.tracking)
+        self.assertTrue(b._box_online(1))
+        self.assertFalse(b._box_online(2))
+        self.assertEqual(b.box_misses.get(2,0),0)
+        b._watch_loaded_box_offline(snap)
+        b.pause_print.assert_not_called()
+
+    def test_first_admitted_timeout_retains_active_source_even_if_other_lane(
+            self):
+        b=self.box
+        del b.read_live_state
+        self.controller.sensor=self.controller.path_present=True
+        self.controller.tracking=True
+        b.read_live_state(include_topology=False)
+        old=b.tracking_owner
+        b.drivers[2]=protocol.BoxDriver(self.controller,2)
+        b.box_ids[2]=b"b"*12
+        original=b._query_box_snapshot
+        def query(address,driver,topology):
+            if address==1:
+                raise BusReadTimeout("admitted state timed out")
+            return original(address,driver,topology)
+        b.pause_print=mock.Mock()
+        self.printer.objects['print_stats'].state='printing'
+        with mock.patch.object(b,'_query_box_snapshot',side_effect=query):
+            snap=b.read_live_state(
+                include_topology=False,strict=False,retry=False)
+        self.assertEqual(b.path_owner,0)
+        self.assertEqual(b.tracking_owner,old)
+        self.assertEqual(b.box_misses[1],1)
+        self.assertFalse(snap.data_ready)
+        self.assertIsNone(snap.loaded_slot)
+        b._watch_loaded_box_offline(snap)
+        b.pause_print.assert_called_once()
+
+    def test_unknown_retained_owner_is_not_rebound_to_other_box(self):
+        b=self.box
+        del b.read_live_state
+        self.controller.sensor=self.controller.path_present=True
+        self.controller.tracking=True
+        b.read_live_state(include_topology=False)
+        old=b.tracking_owner
+        b.drivers[2]=protocol.BoxDriver(self.controller,2)
+        b.box_ids[2]=b"b"*12
+        original=b._query_box_snapshot
+        def query(address,driver,topology):
+            if address==1:
+                raise BusReadFenced("required owner")
+            return original(address,driver,topology)
+        with mock.patch.object(b,'_query_box_snapshot',side_effect=query):
+            snap=b.read_live_state(
+                include_topology=False,strict=False,retry=False)
+        self.assertEqual(b.path_owner,0)
+        self.assertEqual(b.tracking_owner,old)
+        self.assertIsNone(snap.loaded_slot)
+        with mock.patch.object(b,'_release_box') as release:
+            b._release_unused_boxes()
+        release.assert_not_called()
+
+    def test_fence_not_cleared_by_event_only_reply(self):
+        b=self.box
+        del b.read_live_state
+        b._state_fenced.add(1)
+        with mock.patch.object(b,'_query_box_snapshot',
+                               return_value=box._DRAINING):
+            b.read_live_state(include_topology=False,strict=False,retry=False)
+        self.assertFalse(b._box_online(1))
+        b.read_live_state(include_topology=False,strict=False,retry=False)
+        self.assertTrue(b._box_online(1))
+
+    def test_presence_fence_blocks_stale_rfid_application(self):
+        b=self.box
+        driver=mock.Mock()
+        b.drivers[1]=driver
+        b.rfid_presence[1]=1
+        b.rfid_pending.add(0)
+        b.rfid_identified.add(0)
+        b.set_profile(0,dict(material='PLA',color='#112233'))
+        driver.query_slot_mask.side_effect=BusReadFenced("presence")
+        with self.assertRaises(BusReadFenced):
+            b._query_presence(1,driver)
+        self.assertNotIn(1,b.rfid_presence)
+        self.assertNotIn(0,b.rfid_identified)
+        self.assertIn(0,b.rfid_pending)
+        b._watch_pending_rfid(1,driver)
+        b._finish_pending_rfid(1,SimpleNamespace(box_state=0))
+        b._handle_slot_events(1,(1,0,0,0))
+        driver.query_rfid_records.assert_not_called()
+        self.assertEqual(b.profile(0)['color'],'#112233')
+
+    def test_admitted_presence_timeout_cannot_apply_stale_pending_metadata(
+            self):
+        b=self.box
+        driver=mock.Mock()
+        b.drivers[1]=driver
+        b.rfid_presence[1]=1
+        b.rfid_pending.add(0)
+        b.rfid_identified.add(0)
+        b.set_profile(0,dict(material='PLA',color='#112233'))
+        key=b._runtime_slot_key(0)
+        b.spoolman_tokens[key]=10
+        driver.query_slot_mask.side_effect=BusReadTimeout("presence")
+        with self.assertRaises(BusReadTimeout):
+            b._query_presence(1,driver)
+        self.assertEqual(b.spoolman_tokens[key],11)
+        self.assertNotIn(1,b.rfid_presence)
+        self.assertNotIn(0,b.rfid_identified)
+        b._watch_pending_rfid(1,driver)
+        b._mirror_rfid_remaining(1,driver,1)
+        driver.query_rfid_records.assert_not_called()
+        self.assertEqual(b.profile(0)['color'],'#112233')
+
+    def test_admitted_cache_timeout_invalidates_live_tokens_and_no_repeat(self):
+        b=self.box
+        driver=mock.Mock()
+        b.drivers[1]=driver
+        b.rfid_presence[1]=1
+        b.rfid_pending.add(0)
+        b.rfid_identified.add(0)
+        b.rfid_percent[0]=50
+        b.set_profile(0,dict(material='PLA',color='#112233'))
+        key=b._runtime_slot_key(0)
+        b.spoolman_tokens[key]=10
+        driver.query_rfid_records.side_effect=BusReadTimeout("records")
+        b._mirror_rfid_remaining(1,driver,1)
+        self.assertIn(1,b._rfid_cache_fenced)
+        self.assertEqual(b.spoolman_tokens[key],11)
+        self.assertNotIn(0,b.rfid_percent)
+        self.assertNotIn(0,b.rfid_identified)
+        b._watch_pending_rfid(1,driver)
+        b._finish_pending_rfid(1,SimpleNamespace(box_state=0))
+        b._mirror_rfid_remaining(1,driver,1)
+        driver.query_rfid_records.assert_called_once()
+        driver.query_rfid_remaining.assert_not_called()
+        self.assertIn(0,b.rfid_pending)
+        self.assertEqual(b.profile(0)['color'],'#112233')
+
+    def test_admitted_remaining_timeout_fences_only_percentage(self):
+        b=self.box
+        driver=mock.Mock()
+        b.drivers[1]=driver
+        b.rfid_presence[1]=1
+        b.rfid_identified.add(0)
+        b.rfid_percent[0]=50
+        b.set_profile(0,dict(material='PLA',color='#112233'))
+        name=protocol.RFID_SLOT_NAMES[0]
+        driver.query_rfid_records.return_value=SimpleNamespace(
+            status=protocol.STATUS_OK,records={name:'R'*40})
+        driver.query_rfid_remaining.side_effect=BusReadTimeout("remaining")
+        b._mirror_rfid_remaining(1,driver,1)
+        self.assertIn(1,b._rfid_remaining_fenced)
+        self.assertNotIn(1,b._rfid_cache_fenced)
+        self.assertIn(0,b.rfid_identified)
+        self.assertNotIn(0,b.rfid_percent)
+        b._mirror_rfid_remaining(1,driver,1)
+        driver.query_rfid_remaining.assert_called_once()
+        self.assertEqual(b.profile(0)['color'],'#112233')
+
     def test_offline_loaded_box_uses_retained_owner(self):
         self.box.path_owner = 0
         self.box._box_online = lambda address: False
@@ -2892,8 +3244,8 @@ class CFSPipelineTests(unittest.TestCase):
         self.box.pause_print = mock.Mock()
         self.printer.objects['print_stats'].state = 'printing'
         self.printer.send_event('serial_485:disconnect', 'test')
-        self.box.address_manager.enumerate = mock.Mock(return_value=(
-            SimpleNamespace(errors=(), online={}, known={1: uid})))
+        self.box._native_startup = mock.Mock(return_value=(
+            SimpleNamespace(evidence={}, errors=(), online={}, known={1: uid})))
         self.box._initialize_rfid = mock.Mock()
         self.printer.objects['serial_485 serial485'] = self.controller
         self.printer.send_event('serial_485:ready')
@@ -2911,11 +3263,11 @@ class CFSPipelineTests(unittest.TestCase):
         self.assertIsNotNone(engine.resume_recovery)
         self.assertEqual(engine.tool_map, {0: 0})
         self.assertEqual(self.controller.stages, [])
-        self.box.address_manager.reclaim = mock.Mock(return_value=(None, ()))
+        self.box._native_reclaim = mock.Mock(return_value=((), ()))
         self.box._homing = lambda: False
         self.box._reconnect_lost_boxes(101.)
         self.assertEqual(
-            self.box.address_manager.reclaim.call_args.args[1], {1: uid})
+            self.box._native_reclaim.call_args.args[0], {1: uid})
 
 
     def test_load_sensor_failure_attempts_stop_before_returning_error(self):

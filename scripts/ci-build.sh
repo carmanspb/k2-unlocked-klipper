@@ -71,6 +71,10 @@ finish_test klippy "Test klippy import (Python3)"
 
 start_test k2 "Test K2 host extensions (Python3)"
 $PYTHON -m unittest discover -s test/k2 -v
+export K2_KLIPPY_SOURCE="$PWD/klippy"
+$PYTHON test/hardware_bus/test_cfs_lifecycle_client.py
+$PYTHON test/hardware_bus/test_motor_client.py
+$PYTHON test/hardware_bus/test_motor_native_client.py
 finish_test k2 "Test K2 host extensions (Python3)"
 
 start_test klippy "Test invoke klippy (Python3)"

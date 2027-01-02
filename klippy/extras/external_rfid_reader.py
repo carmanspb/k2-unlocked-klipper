@@ -9,7 +9,8 @@
 import logging
 
 from . import box_protocol
-from .serial_485 import build_485_body
+from .serial_485 import (build_485_body, BusDeferred, BusReadAmbiguous,
+                         BusReadFenced)
 
 
 READER_ADDRESS = 0x11
@@ -54,6 +55,7 @@ class ExternalRfidReader:
         self.boot_notify = False
         self.notify_asserted = None
         self.needs_drain = False
+        self.read_fenced = False
         self.drain_only = False
         self.pending = None
         self.last_record = None
@@ -94,7 +96,9 @@ class ExternalRfidReader:
         return {
             "notification_asserted": self.notify_asserted,
             "deferred_cache_drain": self.needs_drain,
-            "scan_pending": self.pending is not None,
+            "scan_pending": self.pending is not None or
+                            (self.read_fenced and self.needs_drain),
+            "read_scope_fenced": self.read_fenced,
         }
 
     def _context(self):
@@ -120,7 +124,7 @@ class ExternalRfidReader:
         self._maybe_drain()
 
     def _maybe_drain(self, *args):
-        if (not self.needs_drain or not self.notify_asserted
+        if (self.read_fenced or not self.needs_drain or not self.notify_asserted
                 or self.serial is None or self.pending is not None
                 or self.reading):
             return
@@ -156,6 +160,12 @@ class ExternalRfidReader:
 
     def _notify(self, _eventtime, state):
         self.notify_asserted = bool(state)
+        if self.read_fenced:
+            # A new physical edge is useful intent, not proof that the
+            # earlier read's wire ambiguity closed. Preserve it without TX
+            # or reapplying the reader cache.
+            self.needs_drain = bool(state)
+            return
         if not state:
             self.needs_drain = False
         if (self.serial is None
@@ -207,6 +217,10 @@ class ExternalRfidReader:
             if record is None:
                 return "no recognized tag in reader cache", None
             return "tag record received", record
+        except BusDeferred:
+            return "bus busy", None
+        except (BusReadAmbiguous, BusReadFenced):
+            return "reader response scope fenced", None
         except (OSError, RuntimeError, ValueError) as error:
             logging.warning("Side RFID read failed: %s", error)
             return "read failed (see klippy.log)", None
@@ -281,6 +295,15 @@ class ExternalRfidReader:
         if generation != self.generation:
             # A new notification after reconnect has its own scan window.
             return self.reactor.NOW
+        if message == "reader response scope fenced":
+            self.read_fenced = True
+            self.needs_drain = bool(self.notify_asserted)
+            self.pending = None
+            # Optional side reader failure never stops printing. No timer
+            # or readiness event can prove recovery of this same wire key.
+            logging.warning(
+                "Side RFID cache read unavailable until verified recovery")
+            return self.reactor.NEVER
         if message == "bus busy":
             if drain_only and self.pending is request and _attempt == 0:
                 # No command was admitted. Keep the stale latch intent for
@@ -342,6 +365,8 @@ class ExternalRfidReader:
         context = self._context()
         if self.serial is None:
             message = "transport unavailable"
+        elif self.read_fenced:
+            message = "reader response scope fenced; verified recovery required"
         elif context is None:
             message = "reader unavailable during current printer activity"
         elif self.reading or self.pending is not None:
@@ -353,7 +378,12 @@ class ExternalRfidReader:
                 message, record = self._query(
                     REQUEST_TIMEOUT, REQUEST_ATTEMPTS,
                     background=context[0] == "cfs")
-                if generation != self.generation or context != self._context():
+                if message == "reader response scope fenced":
+                    self.read_fenced = True
+                    self.needs_drain = bool(self.notify_asserted)
+                    self.pending = None
+                elif (generation != self.generation or
+                      context != self._context()):
                     message = "printer state changed"
                 elif self.pending is None:
                     if (record is not None or

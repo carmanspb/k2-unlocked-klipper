@@ -853,13 +853,40 @@ class MotorFirmwareClient:
         response_timeout: float | None = None,
         label: str = "command",
         frame_validator=None,
+        periodic=False,
+        event_verify=False,
     ) -> tuple[dict, dict | None]:
         packet = self._packet(addr, func, payload)
         attempts = self._coerce_attempts(attempts)
+        if not self.framed:
+            # The native shared-bus service classifies mutations as one-shot.
+            # A failed application-level ACK validator cannot independently
+            # replay a write; only observed/read operations remain retryable.
+            read_only = (
+                (func == FUNC_SYS_PARAM and payload[:1] == b"\x02")
+                or (func == FUNC_FLASH_PARAM and payload[:1] == b"\x06")
+                or (func == FUNC_CONTROL and payload == b"\x04")
+                or (func == FUNC_PROTECTION and payload == b"\x0b")
+                or func == FUNC_GET
+                or (func == FUNC_READ_ADDR and payload == b"\x02")
+                or (func == FUNC_STALL_MODE and payload == b"\x04"))
+            if not read_only:
+                attempts = 1
+        if periodic or event_verify:
+            if (self.framed or func != FUNC_PROTECTION or payload != b"\x0b"
+                    or not 0x81 <= addr <= 0x84 or response_timeout is not None
+                    or (periodic and event_verify)):
+                raise RuntimeError("invalid scoped protection read")
+            attempts = 1
         for attempt in range(attempts):
             # The firmware client owns retry policy; transports get one wire
             # transaction per client attempt so serial and nozzle stay aligned.
-            if response_timeout is None:
+            if event_verify:
+                response = self.transport.send_event_protection(packet, timeout)
+            elif periodic:
+                response = self.transport.send_periodic_protection(
+                    packet, timeout)
+            elif response_timeout is None:
                 response = self.transport.send(
                     packet, timeout=timeout, attempts=1
                 )
@@ -946,6 +973,8 @@ class MotorFirmwareClient:
         response_timeout: float | None = None,
         label: str = "command",
         frame_validator=None,
+        periodic=False,
+        event_verify=False,
     ) -> tuple[dict, dict | None]:
         return self._transact_command(
             addr,
@@ -956,6 +985,7 @@ class MotorFirmwareClient:
             response_timeout=response_timeout,
             label=label,
             frame_validator=frame_validator,
+            periodic=periodic, event_verify=event_verify,
         )
 
     @staticmethod
@@ -1169,7 +1199,8 @@ class MotorFirmwareClient:
         }
 
     def protection(
-        self, addr: int, data: int = 11, timeout: float = MOTOR_COMMAND_TIMEOUT
+        self, addr: int, data: int = 11, timeout: float = MOTOR_COMMAND_TIMEOUT,
+        *, periodic=False, event_verify=False
     ) -> dict:
         def validate(frame):
             decode_protection_payload(frame["payload"], frame["status"])
@@ -1181,6 +1212,7 @@ class MotorFirmwareClient:
             timeout=timeout,
             label="protection",
             frame_validator=validate,
+            periodic=periodic, event_verify=event_verify,
         )
         frame, public = self._validated_frame_result(
             result, frame, "protection"
@@ -1232,6 +1264,28 @@ class MotorFirmwareClient:
             "controller_enabled": bool(payload[1]),
             "driver_enabled": bool(payload[2]),
         }
+
+    def wait_driver_ready(self, addr: int,
+                          timeout: float = MOTOR_COMMAND_TIMEOUT) -> dict:
+        # The service owns the immutable readiness deadline and all samples.
+        # Do not fall back to a raw query or retry an unverified outcome.
+        if self.framed or addr not in (0x81, 0x82):
+            raise RuntimeError(
+                "driver readiness requires a shared-bus XY motor")
+        packet = self._packet(addr, FUNC_CONTROL, bytes([CONTROL_OP_QUERY]))
+        response = self.transport.wait_motor_driver_ready(packet, timeout)
+        if not response:
+            raise RuntimeError("missing verified XY driver readiness response")
+        frame = self._parse_validated_response(
+            bytes(response), addr, FUNC_CONTROL, "driver readiness")
+        if frame["status"] != 0 or frame["payload"] != b"\x00\x01\x01":
+            raise RuntimeError(
+                "XY driver did not enable or readiness was unverified")
+        public = self._public_frame_result({
+            "addr": addr, "packet_hex": packet.hex(),
+            "response_hex": bytes(response).hex()}, frame)
+        return {**public, "enable_pin": 0, "controller_enabled": True,
+                "driver_enabled": True}
 
     def read_addr(
         self, addr: int, timeout: float = MOTOR_COMMAND_TIMEOUT
@@ -1774,7 +1828,7 @@ class MotorControlDebugSurfaceMixin:
             self._require_service_idle()
             self._require_startup_not_running()
             self._invalidate_axes_homing(self.kinematic_axes, strict=True)
-            self._begin_startup(force=True, allow_auto_retry=False)
+            self._begin_startup(force=True, automatic=False)
         except Exception as exc:
             raise gcmd.error(str(exc))
         gcmd.respond_info("motor control startup retry scheduled")
@@ -2262,6 +2316,15 @@ class Serial485TransportAdapter:
         """Send requests made inside this block ahead of queued bus traffic."""
         return self.serial485.priority_requests()
 
+    def send_periodic_protection(self, packet, timeout):
+        return self.serial485.send_periodic_protection(packet, timeout)
+
+    def send_event_protection(self, packet, timeout):
+        return self.serial485.send_event_protection(packet, timeout)
+
+    def wait_motor_driver_ready(self, packet, timeout):
+        return self.serial485.wait_motor_driver_ready(packet, timeout)
+
     def is_configured(self) -> bool:
         return bool(self.serial485._status_fields()["connected"])
 
@@ -2387,10 +2450,13 @@ class MotorAxisTarget:
         )
 
     def protection(
-        self, data: int, timeout: float = MOTOR_COMMAND_TIMEOUT
+        self, data: int, timeout: float = MOTOR_COMMAND_TIMEOUT, *,
+        periodic=False,
+        event_verify=False
     ) -> dict:
         return self._with_axis(
-            self.client.protection(self.addr, data=data, timeout=timeout)
+            self.client.protection(self.addr, data=data, timeout=timeout,
+                                   periodic=periodic, event_verify=event_verify)
         )
 
     def clear_err_warn_code(
@@ -2407,6 +2473,11 @@ class MotorAxisTarget:
     def control_query(self, timeout: float = MOTOR_COMMAND_TIMEOUT) -> dict:
         return self._with_axis(
             self.client.control_query(self.addr, timeout=timeout)
+        )
+
+    def wait_driver_ready(self, timeout: float = MOTOR_COMMAND_TIMEOUT) -> dict:
+        return self._with_axis(
+            self.client.wait_driver_ready(self.addr, timeout=timeout)
         )
 
     def set_stall_mode(
@@ -2683,10 +2754,13 @@ class MotorAxisController:
         return self.target(axis).set_stall_mode_raw(raw_mode, timeout=timeout)
 
     def check_protection(
-        self, axes, data: int = 11, timeout: float = MOTOR_COMMAND_TIMEOUT
+        self, axes, data: int = 11, timeout: float = MOTOR_COMMAND_TIMEOUT,
+        *, periodic=False, event_verify=False
     ) -> dict:
         return {
-            axis: self.target(axis).protection(data=data, timeout=timeout)
+            axis: self.target(axis).protection(data=data, timeout=timeout,
+                                              periodic=periodic,
+                                              event_verify=event_verify)
             for axis in axes
         }
 
@@ -3108,6 +3182,7 @@ class MotorPinManager:
               "deadline=%.6f levels=%s", start, deadline, tuple(sequence))
 
     def set_motor_pin_dir(self):
+        self.printer.send_event("motor_control:bus_strap_state", "unknown")
         self.normal_sequence = self._read_pin_levels()
         steppers = {
             stepper.get_name(): stepper
@@ -3124,7 +3199,12 @@ class MotorPinManager:
               self.normal_sequence, cached, self.dir_sequence)
         self._require_transport()
         self._strapped = True
-        return self._schedule_sequence(self.dir_sequence)
+        result = self._schedule_sequence(self.dir_sequence)
+        if self._read_pin_levels() != self.dir_sequence:
+            raise RuntimeError(
+                "motor discovery strap did not match requested MCU levels")
+        self.printer.send_event("motor_control:bus_strap_state", "held")
+        return result
 
     def set_motor_pin_normal(self):
         if not self._strapped:
@@ -3142,6 +3222,7 @@ class MotorPinManager:
             raise RuntimeError("motor discovery pin restore did not match "
                                "the pre-wake MCU levels")
         self._strapped = False
+        self.printer.send_event("motor_control:bus_strap_state", "restored")
         return result
 
 
@@ -3164,10 +3245,8 @@ def _klog(msg, *args, level=logging.info):
 
 
 DEFAULT_REGISTRY_PATH = Path(__file__).parent / "motor_map.json"
-STARTUP_AUTO_RETRY_DELAY = 2.0
 STARTUP_DISCOVERY_WINDOW = 10.0
 STARTUP_DISCOVERY_PROBE_TIMEOUT = 0.1
-STARTUP_AUTO_RETRY_LIMIT = 3
 PROTECTION_QUERY_DATA = 11
 STALL_EVENT_MIN_INTERVAL = 0.100
 FAULT_CLEANUP_RETRY_DELAY = 0.100
@@ -3253,7 +3332,6 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self.is_homing = False
         self.is_ready = False
         self.motor_params_init = False
-        self.auto_retry = True
         self.cut_pos_offset = self.config_model.cut_pos_offset
         self.position_min_cut_x = -10.0
         self.cut_state = False
@@ -3292,11 +3370,12 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self._startup_fault_clear_ok = None
         self._startup_fault_clear_result = ""
         self._startup_protection_active = {}
-        self._startup_auto_retry_count = 0
-        self._startup_allow_auto_retry = True
+        self._startup_automatic = True
         self._startup_restart_pending = False
         self._startup_transport_stopped = False
         self._startup_step_completion = None
+        self._startup_motion_waiting = None
+        self._homing_startup_waiters = []
         self._startup_timer = self.reactor.register_timer(
             self._startup_handler
         )
@@ -4050,6 +4129,16 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             ("xy_driver_ready", self._startup_prepare_xy_drivers),
         )
 
+    def _wait_xy_mcu_boundary(self, toolhead):
+        # Klipper owns the standard MCU motion/enable schedule. The bus
+        # knows driver status but cannot infer queued MCU GPIO completion.
+        toolhead.wait_moves()
+        print_time, estimated, empty = toolhead.check_busy(
+            self.reactor.monotonic())
+        if not empty or print_time > estimated or self.printer.is_shutdown():
+            raise RuntimeError(
+                "XY enable motion boundary could not be verified")
+
     def _startup_prepare_xy_drivers(self):
         # The first CoreXY step after startup must not race driver enable.
         toolhead = self.printer.lookup_object("toolhead")
@@ -4057,15 +4146,16 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         xy_steppers = ["stepper_x", "stepper_y"]
         try:
             stepper_enable.set_motors_enable(xy_steppers, True)
-            toolhead.dwell(0.250)
-            toolhead.wait_moves()
+            # Wait for the scheduled standard-MCU enable GPIO, not a
+            # fixed dwell. The bus service then proves driver readiness.
+            self._wait_xy_mcu_boundary(toolhead)
             endstop = toolhead.get_kinematics().rails[1].get_endstops()[0][0]
             steppers = {stepper.get_name()
                         for stepper in endstop.get_steppers()}
             if not set(xy_steppers) <= steppers:
                 raise RuntimeError("Y endstop does not cover both XY motors")
             endstop.reset_steppers(toolhead.get_last_move_time())
-            toolhead.wait_moves()
+            self._wait_xy_mcu_boundary(toolhead)
             snapshot = self._xy_pin_snapshot()
             _klog("startup XY stepper state reset: %s", snapshot)
             pins = snapshot["mcu_pins"]
@@ -4076,7 +4166,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                 raise RuntimeError(
                     "XY direction pins did not reset with MCU steppers")
             for axis in ("x", "y"):
-                state = self.axes.target(axis).control_query(
+                state = self.axes.target(axis).wait_driver_ready(
                     timeout=MOTOR_COMMAND_TIMEOUT)
                 _klog("startup %s driver state: enable_pin=%s controller=%s "
                       "driver=%s", axis, state["enable_pin"],
@@ -4091,12 +4181,11 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                 _klog("startup XY pin snapshot failed",
                       level=logging.exception)
         except Exception:
-            # The next attempt begins with serial discovery, which requires
-            # disabled motors. Keep a transient query failure retryable.
+            # Keep the motors disabled on an unverified driver outcome.
+            # A new startup requires explicit authority and safe admission.
             try:
                 stepper_enable.set_motors_enable(xy_steppers, False)
             except Exception:
-                self._startup_allow_auto_retry = False
                 _klog("failed disabling XY motors after startup error",
                       level=logging.exception)
             raise
@@ -4105,10 +4194,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self._require_service_idle()
         self._invalidate_axes_homing(self.kinematic_axes, strict=True)
         start = time.monotonic()
-        deadline = start + STARTUP_DISCOVERY_WINDOW
         result = {}
         errors = {}
-        passes = 0
         try:
             self.pin_manager.set_motor_pin_dir()
             if self._startup_stopping():
@@ -4118,33 +4205,28 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             if self._startup_stopping():
                 return
             with self.transport.priority():
-                while True:
-                    passes += 1
-                    prepared = self.axes.prepare_serial_bus()
+                # The broadcast changes readiness/address state and has no
+                # remote acknowledgement. Do not repeat it merely because a
+                # later unicast was unverified: existing observations could
+                # then belong to a prior arm and a late reply has no nonce.
+                prepared = self.axes.prepare_serial_bus()
+                if self._startup_stopping():
+                    return
+                self.reactor.pause(self.reactor.monotonic() + 2.2)
+                for addr in self.axes.serial_target_addrs():
                     if self._startup_stopping():
                         return
-                    self.reactor.pause(self.reactor.monotonic() + 2.2)
-                    for addr in self.axes.serial_target_addrs():
-                        if self._startup_stopping():
-                            return
-                        key = f"0x{addr:02X}"
-                        if key in result:
-                            continue
-                        try:
-                            result[key] = self.axes.poll_serial_addr(
-                                addr, timeout=STARTUP_DISCOVERY_PROBE_TIMEOUT)
-                            errors.pop(key, None)
-                        except RuntimeError as exc:
-                            errors[key] = exc
-                    if self._startup_stopping():
-                        return
-                    if not errors or time.monotonic() >= deadline:
-                        break
+                    key = f"0x{addr:02X}"
+                    try:
+                        result[key] = self.axes.poll_serial_addr(
+                            addr, timeout=STARTUP_DISCOVERY_PROBE_TIMEOUT)
+                    except RuntimeError as exc:
+                        errors[key] = exc
         finally:
             self.pin_manager.set_motor_pin_normal()
         _klog("serial discovery: %d/%d motor(s) in %.2fs, %d pass(es)",
               len(result), len(result) + len(errors),
-              time.monotonic() - start, passes)
+              time.monotonic() - start, 1)
         for axis in ("x", "y"):
             key = "0x%02X" % self.axes.target(axis).addr
             detail = result.get(key)
@@ -4443,8 +4525,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             self.temp_sensors.start()
             _klog("startup complete")
             self.gcode.respond_info(
-                "Motor control startup succeeded on attempt %d."
-                % (self._startup_auto_retry_count + 1,)
+                "Motor control startup succeeded on attempt 1."
             )
             self._notify_startup_settled()
             return self.reactor.NEVER
@@ -4453,6 +4534,15 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self._startup_step_completion = completion
         stopped_cleanly = False
         try:
+            # Automatic discovery has not acquired the pins or sent any
+            # motor command yet. A settled lookahead with a future MCU
+            # scheduling watermark is not a failed hardware attempt.
+            if (step_name == "serial_target_discovery"
+                    and self._startup_automatic):
+                wake = self._startup_motion_boundary()
+                if wake is not None:
+                    stopped_cleanly = True
+                    return wake
             _klog(
                 "startup step %d/%d %s",
                 self._startup_step_index + 1,
@@ -4469,6 +4559,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             self._startup_step_index += 1
             return self.reactor.monotonic()
         except Exception as exc:
+            self._startup_motion_waiting = None
             if self._startup_transport_stopped or self.printer.is_shutdown():
                 return self.reactor.NEVER
             failure = self._format_startup_failure(step_name, exc)
@@ -4480,39 +4571,16 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             _klog(
                 "startup step failed: %s", step_name, level=logging.exception
             )
-            attempt_label = self._startup_attempt_label()
-            if (
-                self.auto_retry
-                and self._startup_allow_auto_retry
-                and self._startup_auto_retry_count < STARTUP_AUTO_RETRY_LIMIT
-            ):
-                next_retry = self._startup_auto_retry_count + 1
-                try:
-                    self.gcode.respond_info(
-                        "motor control %s %s. "
-                        "Retrying in %.0fs. Attempt %d/%d next."
-                        % (
-                            attempt_label,
-                            failure,
-                            STARTUP_AUTO_RETRY_DELAY,
-                            next_retry,
-                            STARTUP_AUTO_RETRY_LIMIT,
-                        )
-                    )
-                except Exception:
-                    _klog(
-                        "failed emitting startup auto-retry warning",
-                        level=logging.exception,
-                    )
-                self._startup_auto_retry_count = next_retry
-                self._reset_startup_state(reset_retry_state=False)
-                return self.reactor.monotonic() + STARTUP_AUTO_RETRY_DELAY
+            # A failure is not proof that an earlier admitted operation
+            # had no effect. Do not re-arm or restart the whole startup on a
+            # timer. The bus owns operation-specific proven recovery; a
+            # terminal error must preserve disabled/not-ready motion authority.
             self._startup_complete = True
             self.is_ready = False
             self.motor_params_init = False
             try:
                 self.gcode.respond_raw(
-                    "!! motor control %s %s" % (attempt_label, failure)
+                    "!! motor control startup %s" % (failure,)
                 )
             except Exception:
                 _klog(
@@ -4556,31 +4624,30 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             details += ", function 0x%02X" % (func,)
         return "failed while %s (%s): %s" % (action, details, reason)
 
-    def _startup_attempt_label(self) -> str:
-        if self._startup_auto_retry_count <= 0:
-            return "startup"
-        return "retry %d/%d" % (
-            self._startup_auto_retry_count,
-            STARTUP_AUTO_RETRY_LIMIT,
-        )
-
     def startup_completion_token(self):
         # Terminal failure also releases startup ownership; it does not make
-        # the motors ready for movement. A retry starts a different epoch.
+        # the motors ready for movement. A new startup starts another epoch.
         if self._startup_complete and not self._startup_stopping():
             return self._startup_generation
         return None
 
     def _notify_startup_settled(self):
         if self.startup_completion_token() is not None:
+            self._complete_homing_startup_waiters(True)
             try:
                 self.printer.send_event("motor_control:startup_settled")
             except Exception:
                 _klog("startup completion listener failed",
                       level=logging.exception)
 
-    def _reset_startup_state(self, reset_retry_state: bool = True):
+    def _complete_homing_startup_waiters(self, settled):
+        for waiter in self._homing_startup_waiters:
+            waiter.complete(settled)
+        self._homing_startup_waiters.clear()
+
+    def _reset_startup_state(self):
         self._startup_generation += 1
+        self.printer.send_event("motor_control:bus_strap_state", "invalidated")
         self._startup_started = True
         self._startup_complete = False
         self.is_ready = False
@@ -4588,6 +4655,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self.temp_sensors.stop()
         self._startup_error = ""
         self._startup_step_index = 0
+        self._startup_motion_waiting = None
         self._fault_cleanup_pending = False
         self._fault_cleanup_axes = set()
         self._fault_cleanup_homing_fault = False
@@ -4595,9 +4663,6 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         self._startup_fault_clear_ok = None
         self._startup_fault_clear_result = ""
         self._startup_protection_active = {}
-        if reset_retry_state:
-            self._startup_auto_retry_count = 0
-            self._startup_allow_auto_retry = True
         self.reactor.update_timer(
             self._fault_cleanup_timer, self.reactor.NEVER
         )
@@ -4610,7 +4675,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             raise MotorServiceUnavailable("Motor startup is already running")
 
     def _begin_startup(
-        self, force: bool = False, allow_auto_retry: bool = True
+        self, force: bool = False, automatic: bool = True
     ):
         if self._startup_restart_pending:
             return
@@ -4620,8 +4685,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             self._require_startup_not_running()
         self._startup_transport_stopped = False
         self.pin_manager.transport_started()
-        self._reset_startup_state(reset_retry_state=True)
-        self._startup_allow_auto_retry = allow_auto_retry
+        self._reset_startup_state()
+        self._startup_automatic = automatic
         when = self.reactor.monotonic()
         _klog("scheduling startup sequence at %.3f", when)
         self.reactor.update_timer(self._startup_timer, when)
@@ -4635,7 +4700,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         # handler yields. The native pre-restart event only runs when ready.
         if self.printer.get_state_message()[1] != "ready":
             return
-        self._begin_startup(force=False, allow_auto_retry=True)
+        self._begin_startup(force=False, automatic=True)
 
     def _handle_transport_disconnect(self, reason):
         self._handle_shutdown()
@@ -4676,6 +4741,8 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                     "Motor discovery pins have not been safely restored")
 
     def _handle_shutdown(self):
+        self._startup_motion_waiting = None
+        self._complete_homing_startup_waiters(False)
         self._startup_transport_stopped = True
         self.pin_manager.transport_stopped()
         self.is_ready = False
@@ -4763,9 +4830,12 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         axes=None,
         data: int = PROTECTION_QUERY_DATA,
         timeout: float = MOTOR_COMMAND_TIMEOUT,
+        *, periodic=False, event_verify=False,
     ):
         axes = self.managed_axes if axes is None else tuple(axes)
-        result = self.axes.check_protection(axes, data=data, timeout=timeout)
+        result = self.axes.check_protection(axes, data=data, timeout=timeout,
+                                            periodic=periodic,
+                                            event_verify=event_verify)
         for axis, detail in result.items():
             if detail.get("active"):
                 self._update_fault_state(axis, detail)
@@ -4882,22 +4952,54 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             "abort_in_progress": bool(homing.is_homing_abort_in_progress()),
         }
 
-    def _require_service_idle(self, require_disabled=True):
+    def _require_service_context_idle(self, now):
         if self.printer.is_shutdown():
             raise MotorServiceUnavailable(
                 "Motor service is unavailable after shutdown")
         if self._is_homing_context_active() or self._fault_cleanup_pending:
             raise MotorServiceUnavailable(
                 "Motor service is unavailable during homing")
-        now = self.reactor.monotonic()
         stats = self.printer.lookup_object("print_stats", None)
         if stats is not None and stats.get_status(now).get("state") in (
                 "printing", "paused"):
             raise MotorServiceUnavailable(
                 "Motor service is unavailable during a print")
+
+    def _startup_motion_boundary(self):
+        now = self.reactor.monotonic()
+        self._require_service_context_idle(now)
+        toolhead = self.printer.lookup_object("toolhead")
+        print_time, estimated, empty = toolhead.check_busy(now)
+        if empty and print_time > estimated:
+            enabled = self.printer.lookup_object(
+                "stepper_enable").get_status(now)
+            if not any(enabled["steppers"].values()):
+                if self._startup_motion_waiting is None:
+                    self._startup_motion_waiting = now
+                    _klog("startup awaiting MCU motion queue boundary: "
+                          "print_time=%.6f estimated=%.6f",
+                          print_time, estimated)
+                # The estimate can move as clocksync updates or another
+                # client reserves a later watermark. Recheck all facts at
+                # the predicted completion, never assume a timer proves idle.
+                return now + (print_time - estimated)
+        if self._startup_motion_waiting is not None:
+            _klog("startup motion queue boundary rechecked after %.6fs",
+                  now - self._startup_motion_waiting)
+            self._startup_motion_waiting = None
+        # Nonempty lookahead, enabled motors and every other guard remain
+        # hard failures in the original service check before pin changes.
+        return None
+
+    def _require_service_idle(self, require_disabled=True):
+        now = self.reactor.monotonic()
+        self._require_service_context_idle(now)
         toolhead = self.printer.lookup_object("toolhead")
         print_time, estimated, empty = toolhead.check_busy(now)
         if not empty or print_time > estimated:
+            _klog("motor service idle guard: lookahead_empty=%s "
+                  "print_time=%.6f estimated=%.6f",
+                  empty, print_time, estimated)
             raise MotorServiceUnavailable(
                 "Motor service requires an idle motion queue")
         toolhead.flush_step_generation()
@@ -5058,6 +5160,26 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                         " before retrying.")
         return message
 
+    def _restore_xy_enable_after_readiness_refusal(
+            self, hmove, newly_enabled, toolhead, stepper_enable):
+        # The standard MCU owns the enable GPIOs. Restore only this
+        # preflight's changes, and only while the same homing move still
+        # owns an idle queue. Shutdown/abort or transferred ownership must
+        # be handled by their existing cleanup paths, never a stale write.
+        if self.printer.is_shutdown():
+            return
+        homing = self.printer.lookup_object("homing", None)
+        if (getattr(homing, "active_hmove", None) is not hmove
+                or getattr(hmove, "force_stop_requested", False)
+                or not homing.has_active_homing_session()
+                or not self.is_ready or not self.motor_params_init):
+            return
+        print_time, estimated, empty = toolhead.check_busy(
+            self.reactor.monotonic())
+        if not empty or print_time > estimated or self.printer.is_shutdown():
+            return
+        stepper_enable.set_motors_enable(newly_enabled, False)
+
     def _guard_xy_homing_move(self, hmove):
         if hmove is None:
             return
@@ -5071,24 +5193,36 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         stepper_enable = self.printer.lookup_object("stepper_enable")
         enabled = stepper_enable.get_status(
             self.reactor.monotonic())["steppers"]
-        if not all(enabled.get("stepper_" + name, False)
-                   for name in ("x", "y")):
+        newly_enabled = tuple("stepper_" + name for name in ("x", "y")
+                              if not enabled.get("stepper_" + name, False))
+        if newly_enabled:
             stepper_enable.set_motors_enable(
                 ("stepper_x", "stepper_y"), True)
             toolhead = self.printer.lookup_object("toolhead")
-            toolhead.dwell(0.250)
-            toolhead.wait_moves()
+            self._wait_xy_mcu_boundary(toolhead)
+        readiness_verified = not newly_enabled
         try:
             controls = {
-                name: self.axes.target(name).control_query(timeout=0.3)
+                name: (self.axes.target(name).wait_driver_ready(timeout=0.3)
+                       if newly_enabled else
+                       self.axes.target(name).control_query(timeout=0.3))
                 for name in ("x", "y")
             }
+            readiness_verified = True
             protections = {
                 name: self.axes.target(name).protection(
                     data=PROTECTION_QUERY_DATA, timeout=0.3)
                 for name in ("x", "y")
             }
         except Exception as error:
+            if newly_enabled and not readiness_verified:
+                try:
+                    self._restore_xy_enable_after_readiness_refusal(
+                        hmove, newly_enabled, toolhead, stepper_enable)
+                except Exception:
+                    _klog("failed restoring new XY enables after "
+                          "readiness refusal",
+                          level=logging.exception)
             _klog("xy homing preflight query failed axis=%s pass=%d",
                   axis, pass_number, level=logging.exception)
             raise self.printer.command_error(
@@ -5397,27 +5531,36 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         return None
 
     def wait_for_homing_ready(self, timeout=20.0):
-        """Let the asynchronous motor startup finish before a K2 G28."""
+        """Wait on actual startup settlement, not a 50ms polling loop."""
         deadline = self.reactor.monotonic() + timeout
-        while self._startup_started and not self._startup_complete:
-            now = self.reactor.monotonic()
-            if now >= deadline:
-                raise self.printer.command_error(
-                    "Motor control startup timed out before homing")
+        if self._startup_started and not self._startup_complete:
             if self.printer.is_shutdown():
                 raise self.printer.command_error(
                     "Printer shut down while motor control was starting")
-            self.reactor.pause(min(now + 0.05, deadline))
+            waiter = self.reactor.completion()
+            self._homing_startup_waiters.append(waiter)
+            try:
+                result = waiter.wait(deadline)
+            finally:
+                if waiter in self._homing_startup_waiters:
+                    self._homing_startup_waiters.remove(waiter)
+            if result is None:
+                raise self.printer.command_error(
+                    "Motor control startup timed out before homing")
+            if not result or self.printer.is_shutdown():
+                raise self.printer.command_error(
+                    "Printer shut down while motor control was starting")
         blocker = self.get_homing_fault_blocker()
         if blocker is not None:
             raise self.printer.command_error(blocker)
 
     def _query_protection_axes(
-        self, axes, data: int, timeout: float, source: str
+        self, axes, data: int, timeout: float, source: str, *,
+        event_verify=False
     ) -> dict:
         axes = tuple(axes)
         details = self.query_protection_status(
-            axes=axes, data=data, timeout=timeout
+            axes=axes, data=data, timeout=timeout, event_verify=event_verify
         )
         return {"source": source, "axes": details}
 
@@ -5925,6 +6068,16 @@ class MotorControl(MotorControlDebugSurfaceMixin):
             return
         source = f"stall_pin:{active}"
         during_homing = was_homing or self._is_homing_context_active()
+        # Only the unexpected ready-time kinematic edge uses the
+        # specialized no-long-lease admission. Expected homing inputs,
+        # cut-position detection and the separate nozzle transport retain
+        # their existing verification/cleanup behavior.
+        event_verify = (
+            axis in self.kinematic_axes and not during_homing
+            and self._startup_complete and self.is_ready
+            and self.motor_params_init
+            and not (axis == "x" and self.is_check_cut_pos_start)
+        )
         try:
             # The one query that needs an answer now: ahead of queued
             # bus traffic, never behind it.
@@ -5933,7 +6086,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                     axis=axis,
                     data=PROTECTION_QUERY_DATA,
                     timeout=MOTOR_STALL_EVENT_VERIFY_TIMEOUT,
-                    source=source,
+                    source=source, event_verify=event_verify,
                 )
             _klog(
                 "stall singleton query axis=%s active=%s "
@@ -5949,6 +6102,15 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                     self.reactor.monotonic(),
                     during_homing=during_homing,
                 )
+        except serial_485.BusProtectionLeaseConflict as exc:
+            # No protection read crossed the wire. This does not confirm
+            # a motor error; it is unsafe to continue without verification.
+            # The existing unverified kinematic fault independently shuts
+            # down Klipper/its standard MCUs, not the autonomous feeder.
+            self._handle_unverified_axis_fault(
+                axis, source + ":lease_conflict", exc,
+                during_homing=during_homing
+            )
         except Exception as exc:
             _klog(
                 "stall query failed axis=%s active=%s",
@@ -5978,6 +6140,7 @@ class MotorControl(MotorControlDebugSurfaceMixin):
                             axes=(axis,),
                             data=PROTECTION_QUERY_DATA,
                             timeout=MOTOR_COMMAND_TIMEOUT,
+                            periodic=axis in self.kinematic_axes,
                         )
                     )
                 except Exception as exc:
@@ -6009,19 +6172,21 @@ class MotorControl(MotorControlDebugSurfaceMixin):
         data: int = PROTECTION_QUERY_DATA,
         timeout: float = MOTOR_COMMAND_TIMEOUT,
         source: str = "manual",
+        *, event_verify=False,
     ):
         if axis is None:
             return self._query_protection_axes(
                 axes=self.managed_axes,
                 data=data,
                 timeout=timeout,
-                source=source,
+                source=source, event_verify=event_verify,
             )
         axis_name = (
             axis if isinstance(axis, str) else self._axis_from_num(int(axis))
         )
         return self._query_protection_axes(
-            axes=(axis_name,), data=data, timeout=timeout, source=source
+            axes=(axis_name,), data=data, timeout=timeout, source=source,
+            event_verify=event_verify
         )
 
     def cmd_MOTOR_CLEAR_ERROR(self, gcmd):
