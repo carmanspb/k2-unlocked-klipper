@@ -1,4 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2027 Simon P. <219259732+carmanspb@users.noreply.github.com>
+#
+# This file may be distributed under the terms of the GNU General Public
+# License version 3 or later.
+#
+# Part of K2 Unlocked Hardware Bus client.
+# Source: https://github.com/carmanspb/k2-unlocked-klipper
 """Capture authoritative Klippy facts for the native daemon.
 
 No wire access or scheduling lives here. Unknown facts are conservative;

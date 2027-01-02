@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Pure RS485 codec/status names derived from the GPL Klipper baseline:
-# carmanspb/k2-unlocked-klipper@85761ed3d, originally Jacob10383/kalico
-# ae3c05e7449bfa6343ae26e9a7fe59dafed14350.
+# Copyright (C) 2027 Simon P. <219259732+carmanspb@users.noreply.github.com>
+#
+# This file may be distributed under the terms of the GNU General Public
+# License version 3 or later.
+#
+# Part of K2 Unlocked Hardware Bus client.
+# Source: https://github.com/carmanspb/k2-unlocked-klipper
 """Klippy reactor client for the local K2 hardware-bus daemon.
 
 This module never opens a UART. The independent daemon enforces typed wire

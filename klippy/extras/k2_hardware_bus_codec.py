@@ -1,7 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Pure RS485 codec/status names derived from the GPL Klipper baseline:
-# carmanspb/k2-unlocked-klipper@85761ed3d, originally Jacob10383/kalico
-# ae3c05e7449bfa6343ae26e9a7fe59dafed14350.
+# Copyright (C) 2027 Simon P. <219259732+carmanspb@users.noreply.github.com>
+# Copyright (C) 2026  36573259+Jacob10383@users.noreply.github.com
+#
+# This file may be distributed under the terms of the GNU General Public
+# License version 3 or later.
+#
+# Part of K2 Unlocked Hardware Bus client.
+# Source: https://github.com/carmanspb/k2-unlocked-klipper
+#
+# Compatibility frame helpers retained from K2 Unlocked Klipper
+# 85761ed3d (klippy/extras/serial_485.py), originally ported from
+# Jacob10383/kalico ae3c05e7449bfa6343ae26e9a7fe59dafed14350
+# (klippy/extras/serial_485.py), modified for K2 Unlocked on 2026-11-27.
 """Compatibility frame helpers; no physical transport or process state."""
 
 PACK_HEAD = 0xF7
