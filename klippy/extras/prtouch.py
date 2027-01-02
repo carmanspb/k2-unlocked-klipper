@@ -1277,7 +1277,11 @@ class PRTouchEndstopWrapper:
         gcmd.get_int("SCAN_REFERENCE", 0, minval=0, maxval=1)
         tilt_available = self.printer.lookup_object("z_tilt", None) is not None
         tilt = gcmd.get_int("TILT", int(tilt_available), minval=0, maxval=1)
-        if tilt and not tilt_available:
+        if print_warmup:
+            # A saved bottom-alignment correction is rough prealignment only.
+            # Measure the actual bed tilt before every print when supported.
+            tilt = tilt_available
+        elif tilt and not tilt_available:
             raise gcmd.error("TILT=1 requires Z tilt support")
         clean_temp = gcmd.get_float("CLEAN_TEMP", None,
                                     minval=self.touch_temperature)
@@ -1308,7 +1312,7 @@ class PRTouchEndstopWrapper:
         prepare = partial(
             self._complete_z_preparation, gcmd, clean_temp=clean_temp,
             bed_temp=bed_temp, tilt=bool(tilt),
-            reuse_tilt=print_warmup)
+            keep_touch_temperature=print_warmup)
         if print_warmup:
             warmup.warmup(gcmd, print_bed_temp, chamber_temp, True, prepare,
                           initial_bed_temp=initial_bed_temp)
@@ -1316,7 +1320,8 @@ class PRTouchEndstopWrapper:
             prepare()
 
     def _complete_z_preparation(self, gcmd, wait_at_wastebin=None, *,
-                                clean_temp, bed_temp, tilt, reuse_tilt):
+                                clean_temp, bed_temp, tilt,
+                                keep_touch_temperature):
         """Prepare the nozzle and establish one final Z reference."""
         if bed_temp is not None:
             # Wait off the bed before the pad contact and tilt measurements.
@@ -1328,23 +1333,11 @@ class PRTouchEndstopWrapper:
         with self._nozzle_ready_for_touch(
                 gcmd, clean_temp=clean_temp,
                 wait_at_wastebin=wait_at_wastebin,
-                keep_touch_temperature=reuse_tilt):
+                keep_touch_temperature=keep_touch_temperature):
             if tilt:
-                self._prepare_z_tilt(gcmd, reuse_tilt)
+                self._run_native_z_tilt(gcmd)
             # The nozzle is already prepared. Never start a second clean.
             self.gcode.run_script_from_command("HOME_Z_PRECISE CLEAN=0")
-
-    def _prepare_z_tilt(self, gcmd, reuse_tilt):
-        if reuse_tilt and gcmd.get_command_parameters().keys() <= {
-                "BED_TEMP", "CHAMBER_TEMP", "CLEAN_TEMP", "SCAN_REFERENCE",
-                "INITIAL_BED_TEMP"}:
-            status = self.printer.lookup_object("z_tilt").z_status
-            toolhead = self.printer.lookup_object("toolhead")
-            homed = toolhead.get_status(self.reactor.monotonic())["homed_axes"]
-            if status.applied and "z" in homed:
-                gcmd.respond_info("Reusing the applied Z tilt correction.")
-                return
-        self._run_native_z_tilt(gcmd)
 
     def _run_native_z_tilt(self, gcmd):
         """Correct mechanical tilt without entering the public Z macro."""

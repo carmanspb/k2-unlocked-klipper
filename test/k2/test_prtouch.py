@@ -1047,7 +1047,7 @@ class PRTouchTests(unittest.TestCase):
                 self.assertEqual(run.call_args.args[0],
                                  'M104 S0' if fail else 'M104 S140')
 
-    def test_print_z_reuses_applied_tilt_even_when_targets_change(self):
+    def test_print_z_fresh_tilt_even_when_already_applied(self):
         printer = self.printer
         status = z_tilt.ZAdjustStatus(printer)
         printer.objects['z_tilt'] = mock.Mock(z_status=status)
@@ -1059,34 +1059,47 @@ class PRTouchTests(unittest.TestCase):
         run_script = printer.gcode.run_script_from_command
 
         def run(script):
-            if script == 'Z_TILT_ADJUST_BASE SAMPLES=3':
+            head = printer.objects['toolhead']
+            if (script == 'HOME_IF_NEEDED AXIS=XYZ'
+                    and 'z' not in head.get_status.return_value['homed_axes']):
+                # Cold homing restores the saved bottom-alignment bias and
+                # marks it applied before PREPARE_PRINT_Z prepares the nozzle.
+                head.get_status.return_value = {'homed_axes': 'xyz'}
+                status.check_retry_result('done')
+            elif script == 'Z_TILT_ADJUST_BASE SAMPLES=3':
                 status.reset()
                 status.check_retry_result('done')
 
         run_script.side_effect = run
 
-        def prepare(should_probe, bed='60', chamber='0', **params):
+        def prepare(bed='60', chamber='0', **params):
             run_script.reset_mock()
             command = GCodeCommand(printer.gcode, 'PREPARE_PRINT_Z', '',
                                    dict(params, BED_TEMP=bed,
                                         CHAMBER_TEMP=chamber), False)
             self.wrapper.cmd_PREPARE_PRINT_Z(command)
             scripts = [call.args[0] for call in run_script.call_args_list]
-            self.assertEqual('Z_TILT_ADJUST_BASE SAMPLES=3' in scripts,
-                             should_probe)
-            self.assertIn('HOME_Z_PRECISE CLEAN=0', scripts)
+            tilt = 'Z_TILT_ADJUST_BASE SAMPLES=3'
+            self.assertEqual(scripts.count(tilt), 1)
+            self.assertEqual(scripts.count('HOME_Z_PRECISE CLEAN=0'), 1)
+            self.assertLess(scripts.index(tilt),
+                            scripts.index('HOME_Z_PRECISE CLEAN=0'))
+            self.assertEqual(scripts[-1], 'M104 S140')
 
-        prepare(True)
-        prepare(False)
-        prepare(False, bed='70')
-        prepare(False, bed='70', chamber='40')
+        printer.objects['toolhead'].get_status.return_value = {
+            'homed_axes': ''}
+        prepare()  # cold, with saved bias restored during HOME_IF_NEEDED
+        prepare()  # warm, with freshly applied tilt
+        prepare(bed='70')
+        prepare(bed='70', chamber='40')
         printer.send_event('stepper_enable:motor_off')
-        prepare(True, bed='70', chamber='40')
+        prepare(bed='70', chamber='40')
         status.stepper_enable_changed(0., False)
-        prepare(True, bed='70', chamber='40')
-        prepare(True, bed='70', chamber='40', TILT='1')
+        prepare(bed='70', chamber='40')
+        prepare(bed='70', chamber='40', TILT='1')
+        prepare(bed='70', chamber='40', TILT='0')
 
-    def test_print_z_initial_bed_temperature_does_not_force_tilt(self):
+    def test_print_z_initial_bed_temperature_always_probes_tilt(self):
         # START_PRINT supplies INITIAL_BED_TEMP in both probe profiles.
         for primary in (True, False):
             with self.subTest(primary=primary):
@@ -1102,7 +1115,8 @@ class PRTouchTests(unittest.TestCase):
                 run = printer.gcode.run_script_from_command
                 for applied, extra, expected in (
                         (False, {}, 'Z_TILT_ADJUST_BASE SAMPLES=3'),
-                        (True, {}, None),
+                        (True, {}, 'Z_TILT_ADJUST_BASE SAMPLES=3'),
+                        (True, {'TILT': '0'}, 'Z_TILT_ADJUST_BASE SAMPLES=3'),
                         (True, {'TILT': '1'}, 'Z_TILT_ADJUST_BASE SAMPLES=3'),
                         (True, {'SAMPLES': '5'},
                          'Z_TILT_ADJUST_BASE SAMPLES=5')):
@@ -1120,8 +1134,43 @@ class PRTouchTests(unittest.TestCase):
                         self.assertEqual([s for s in scripts
                                           if s.startswith(
                                               'Z_TILT_ADJUST_BASE')],
-                                         [expected] if expected else [])
-                        self.assertIn('HOME_Z_PRECISE CLEAN=0', scripts)
+                                         [expected])
+                        self.assertEqual(
+                            scripts.count('HOME_Z_PRECISE CLEAN=0'), 1)
+                        self.assertLess(scripts.index(expected),
+                                        scripts.index('HOME_Z_PRECISE CLEAN=0'))
+
+    def test_print_z_without_tilt_support_never_invokes_tilt(self):
+        warmup = self.printer.objects['k2_print_warmup'] = mock.Mock(
+            max_chamber_target=60.)
+        warmup.warmup.side_effect = lambda *args, **kwargs: args[-1]()
+        run = self.printer.gcode.run_script_from_command
+        for flag in (None, '0', '1'):
+            with self.subTest(tilt=flag):
+                run.reset_mock()
+                params = {'BED_TEMP': '45'}
+                if flag is not None:
+                    params['TILT'] = flag
+                command = GCodeCommand(self.printer.gcode, 'PREPARE_PRINT_Z',
+                                       '', params, False)
+                self.wrapper.cmd_PREPARE_PRINT_Z(command)
+                scripts = [call.args[0] for call in run.call_args_list]
+                self.assertFalse(any(s.startswith('Z_TILT_ADJUST_BASE')
+                                     for s in scripts))
+                self.assertEqual(scripts.count('HOME_Z_PRECISE CLEAN=0'), 1)
+                self.assertEqual(scripts[-1], 'M104 S140')
+
+    def test_standalone_prepare_z_honors_explicit_no_tilt(self):
+        self.printer.objects['z_tilt'] = mock.Mock()
+        command = GCodeCommand(self.printer.gcode, 'PREPARE_Z', '',
+                               {'TILT': '0'}, False)
+        self.wrapper.cmd_PREPARE_Z(command)
+        scripts = [call.args[0] for call in
+                   self.printer.gcode.run_script_from_command.call_args_list]
+        self.assertFalse(any(s.startswith('Z_TILT_ADJUST_BASE')
+                             for s in scripts))
+        self.assertEqual(scripts.count('HOME_Z_PRECISE CLEAN=0'), 1)
+        self.assertEqual(scripts[-1], 'M104 S0')
 
     def test_current_xy_requires_known_xyz_before_cleaning(self):
         self.printer.objects['toolhead'].get_status.return_value = {
