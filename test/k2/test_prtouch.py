@@ -1086,6 +1086,41 @@ class PRTouchTests(unittest.TestCase):
         prepare(True, bed='70', chamber='40')
         prepare(True, bed='70', chamber='40', TILT='1')
 
+    def test_print_z_initial_bed_temperature_does_not_force_tilt(self):
+        # START_PRINT supplies INITIAL_BED_TEMP in both probe profiles.
+        for primary in (True, False):
+            with self.subTest(primary=primary):
+                self.build(primary=primary)
+                printer = self.printer
+                status = z_tilt.ZAdjustStatus(printer)
+                printer.objects['z_tilt'] = mock.Mock(z_status=status)
+                printer.objects['toolhead'].get_status.return_value = {
+                    'homed_axes': 'xyz'}
+                warmup = printer.objects['k2_print_warmup'] = mock.Mock(
+                    max_chamber_target=60.)
+                warmup.warmup.side_effect = lambda *args, **kwargs: args[-1]()
+                run = printer.gcode.run_script_from_command
+                for applied, extra, expected in (
+                        (False, {}, 'Z_TILT_ADJUST_BASE SAMPLES=3'),
+                        (True, {}, None),
+                        (True, {'TILT': '1'}, 'Z_TILT_ADJUST_BASE SAMPLES=3'),
+                        (True, {'SAMPLES': '5'}, 'Z_TILT_ADJUST_BASE SAMPLES=5')):
+                    with self.subTest(applied=applied, extra=extra):
+                        status.reset()
+                        if applied:
+                            status.check_retry_result('done')
+                        run.reset_mock()
+                        params = dict(extra, BED_TEMP='60', CHAMBER_TEMP='0',
+                                      INITIAL_BED_TEMP='25')
+                        command = GCodeCommand(printer.gcode, 'PREPARE_PRINT_Z',
+                                               '', params, False)
+                        self.wrapper.cmd_PREPARE_PRINT_Z(command)
+                        scripts = [call.args[0] for call in run.call_args_list]
+                        self.assertEqual([s for s in scripts
+                                          if s.startswith('Z_TILT_ADJUST_BASE')],
+                                         [expected] if expected else [])
+                        self.assertIn('HOME_Z_PRECISE CLEAN=0', scripts)
+
     def test_current_xy_requires_known_xyz_before_cleaning(self):
         self.printer.objects['toolhead'].get_status.return_value = {
             'homed_axes': 'xy'}

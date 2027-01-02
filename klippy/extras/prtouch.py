@@ -1336,7 +1336,8 @@ class PRTouchEndstopWrapper:
 
     def _prepare_z_tilt(self, gcmd, reuse_tilt):
         if reuse_tilt and gcmd.get_command_parameters().keys() <= {
-                "BED_TEMP", "CHAMBER_TEMP", "CLEAN_TEMP", "SCAN_REFERENCE"}:
+                "BED_TEMP", "CHAMBER_TEMP", "CLEAN_TEMP", "SCAN_REFERENCE",
+                "INITIAL_BED_TEMP"}:
             status = self.printer.lookup_object("z_tilt").z_status
             toolhead = self.printer.lookup_object("toolhead")
             homed = toolhead.get_status(self.reactor.monotonic())["homed_axes"]
@@ -1351,7 +1352,8 @@ class PRTouchEndstopWrapper:
         args = ["%s=%s" % (key, value)
                 for key, value in params.items()
                 if key not in ("TILT", "CLEAN_TEMP", "BED_TEMP",
-                               "CHAMBER_TEMP", "SCAN_REFERENCE")]
+                               "CHAMBER_TEMP", "SCAN_REFERENCE",
+                               "INITIAL_BED_TEMP")]
         if "SAMPLES" not in params:
             args.append("SAMPLES=3")
         self.gcode.run_script_from_command(
