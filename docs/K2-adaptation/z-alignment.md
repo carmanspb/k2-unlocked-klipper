@@ -69,6 +69,11 @@ bias after successful tilt adjustment. A changed bias is saved as
 `SAVE_CONFIG RESTART=0`, so calibration persists without a restart.
 Invalid or excessive learned values are ignored.
 
+The restored bias is a rough prealignment after bottom-switch homing. Every
+print on a multi-Z model with Z tilt configured measures and corrects the
+actual bed tilt after nozzle preparation, then establishes the precise Z
+reference. A single-Z model skips the tilt measurement.
+
 Reference-frame helpers validate motor count, finite positions, travel range
 and the allowed differential before restoring a prior bottom reference.
 Measured bottom anchors can adjust the Z limit within the bounded allowance.
