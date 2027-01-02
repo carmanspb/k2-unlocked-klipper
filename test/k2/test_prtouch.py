@@ -1104,7 +1104,8 @@ class PRTouchTests(unittest.TestCase):
                         (False, {}, 'Z_TILT_ADJUST_BASE SAMPLES=3'),
                         (True, {}, None),
                         (True, {'TILT': '1'}, 'Z_TILT_ADJUST_BASE SAMPLES=3'),
-                        (True, {'SAMPLES': '5'}, 'Z_TILT_ADJUST_BASE SAMPLES=5')):
+                        (True, {'SAMPLES': '5'},
+                         'Z_TILT_ADJUST_BASE SAMPLES=5')):
                     with self.subTest(applied=applied, extra=extra):
                         status.reset()
                         if applied:
@@ -1117,7 +1118,8 @@ class PRTouchTests(unittest.TestCase):
                         self.wrapper.cmd_PREPARE_PRINT_Z(command)
                         scripts = [call.args[0] for call in run.call_args_list]
                         self.assertEqual([s for s in scripts
-                                          if s.startswith('Z_TILT_ADJUST_BASE')],
+                                          if s.startswith(
+                                              'Z_TILT_ADJUST_BASE')],
                                          [expected] if expected else [])
                         self.assertIn('HOME_Z_PRECISE CLEAN=0', scripts)
 
